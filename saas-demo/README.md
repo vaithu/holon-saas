@@ -33,6 +33,37 @@ Then open <http://localhost:8080>. The database is in-memory, so every restart s
 
 Because there is no mail server, invitation links are displayed directly on the Team page.
 
+### Mail automation (F28–F33)
+
+Sign in as the owner and open **Mail automation**. Four buttons each drop a different message into
+this workspace's mailbox: a request for a quotation, a supplier invoice, a payment chase, and one
+that is deliberately unrecognisable. Nothing happens on delivery — the automation runs on a
+schedule, so **Run the automation now** triggers exactly the code path the scheduler would.
+
+What to look at afterwards:
+
+- The **quotation request** was priced from the quantity the classifier extracted from the body,
+  answered with a threaded reply, labelled `Quoted`, and given a reference like `Q-0001`.
+- The **invoice** was booked and labelled but deliberately *not* answered. Replying to every
+  invoice would be noise; the owner is still told, in the activity log.
+- The **payment chase** was acknowledged, so the sender knows it landed.
+- The **unrecognisable** message was still recorded and still labelled. Nothing is dropped
+  silently — that is the part worth checking, because it is the part most automations get wrong.
+
+Press **Run the automation now** a second time: nothing happens. The processed label keeps those
+messages out of the fetch entirely, and the activity log would catch them even if it did not. That
+is what makes a poller safe to leave running every minute.
+
+Then sign in as a different workspace's owner. The mailbox, the replies and the activity log are
+all empty — not filtered, genuinely separate, because the activity table lives in each workspace's
+own schema.
+
+The demo plugs an in-memory `DemoMailbox` into the same `MailProvider` interface the Gmail module
+implements, so all of this runs offline with no credentials. See `FEATURES.md` on why Gmail is
+deliberately left unwired.
+
+`SaasDemoMailAutomationTest` asserts all of the above against a real H2 database.
+
 An automated version of exactly this walkthrough lives in `SaasDemoFlowTest`, which drives the
 services directly, and in `e2e/SignupToPermissionsE2ETest`, which drives the same journey through
 a real browser. The browser journey now runs 26 ordered steps, from sign-up through per-role

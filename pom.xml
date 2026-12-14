@@ -53,6 +53,8 @@
             regardless of who inherits or imports this pom.
         -->
         <holon-multi-tenancy.version>1.0.0</holon-multi-tenancy.version>
+        <!-- Provider-agnostic mailbox automation framework, released from its own repository. -->
+        <holon-mail.version>1.0.0</holon-mail.version>
 
         <!--
             Flyway is the one deliberate override of a Spring-Boot-managed version; see the
@@ -85,6 +87,7 @@
         <module>tenant-billing</module>
         <module>tenant-admin</module>
         <module>tenant-whatsapp</module>
+        <module>tenant-mail</module>
         <module>tenant-permissions</module>
         <module>tenant-invitations</module>
         <module>tenant-quotas</module>
@@ -145,6 +148,22 @@
             <dependency>
                 <groupId>com.holon-platform.jpa</groupId>
                 <artifactId>holon-datastore-jpa-bom</artifactId>
+                <version>${holon-core.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!--
+                holon-datastore-jdbc BOM  manages holon-datastore-jdbc and its spring/spring-boot
+                companions. The saas-demo uses it for exactly one thing: the mail activity log.
+                That table is addressed by column name through DataTarget.named("mail_activity"),
+                which a JPA Datastore resolves as an *entity* name and therefore cannot serve
+                without a hand-written adapter entity; a JDBC Datastore addresses the table
+                directly. See MailActivityStoreConfig in saas-demo for the full rationale.
+            -->
+            <dependency>
+                <groupId>com.holon-platform.jdbc</groupId>
+                <artifactId>holon-datastore-jdbc-bom</artifactId>
                 <version>${holon-core.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
@@ -247,6 +266,11 @@
             <dependency>
                 <groupId>com.holon-platform.multi-tenancy</groupId>
                 <artifactId>holon-multi-tenant-whatsapp</artifactId>
+                <version>${holon-multi-tenancy.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.holon-platform.multi-tenancy</groupId>
+                <artifactId>holon-multi-tenant-mail</artifactId>
                 <version>${holon-multi-tenancy.version}</version>
             </dependency>
             <dependency>

@@ -58,6 +58,14 @@ holon:
     security:
       isolation-enforced: true
       principal-fallback-enabled: true
+    mail:
+      # Off by default in the framework, because a module that starts polling mailboxes merely
+      # by being on the classpath would be a nasty surprise. The demo opts in explicitly.
+      enabled: true
+      # The demo drives the pipeline from a button so that what happens is visibly tied to a
+      # click. Leaving the scheduler on as well would reprocess nothing (idempotency makes a
+      # second pass a no-op) but would make the cause of each activity row ambiguous.
+      scheduling-enabled: false
   saas:
     invitations:
       accept-base-url: http://localhost:8080/accept-invite

@@ -64,6 +64,9 @@ public class MainLayout extends AppLayout implements BeforeEnterObserver {
             if (permissionService.currentUserHasPermission(DemoRoles.SETTINGS_MANAGE)) {
                 nav.addItem(new SideNavItem("Settings", SettingsView.class));
             }
+            if (permissionService.currentUserHasPermission(DemoRoles.MAILBOX_VIEW)) {
+                nav.addItem(new SideNavItem("Mail automation", MailboxView.class));
+            }
             if (permissionService.currentUserHasPermission(DemoRoles.AUDIT_VIEW)) {
                 nav.addItem(new SideNavItem("Audit log", AuditView.class));
             }

@@ -14,6 +14,7 @@ import com.holonplatform.multitenant.demo.ui.AccountingView;
 import com.holonplatform.multitenant.demo.ui.AuditView;
 import com.holonplatform.multitenant.demo.ui.DashboardView;
 import com.holonplatform.multitenant.demo.ui.InternalsView;
+import com.holonplatform.multitenant.demo.ui.MailboxView;
 import com.holonplatform.multitenant.demo.ui.PlanView;
 import com.holonplatform.multitenant.demo.ui.RolesView;
 import com.holonplatform.multitenant.demo.ui.SalesView;
@@ -64,6 +65,7 @@ public class DemoViewRegistration implements ApplicationRunner {
             AuditView.class,
             PlanView.class,
             RolesView.class,
+            MailboxView.class,
             InternalsView.class);
 
     private final ViewRegistry                    viewRegistry;

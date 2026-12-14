@@ -60,3 +60,25 @@ Status values:
 | F25 | WhatsApp Business messaging, conversation windows and webhooks | `tenant-whatsapp` | Skipped |
 | F26 | Tenant onboarding events and failure handling | `tenant-onboarding` | Done |
 | F27 | Entity mapping validation for tenant-aware entities | `tenant-core` (`HolonEntityMappingValidator`) | Done |
+
+## Batch 6 — mail automation (done)
+
+Reading a mailbox, working out what each message is, acting on it, and leaving the owner an
+account of what was done. The pipeline itself lives in a separate repository
+(`holon-mail`) and knows nothing about tenancy; `tenant-mail` is the bridge that runs it once
+per workspace, inside that workspace's own schema.
+
+| # | Feature | Module | Status |
+|---|---------|--------|--------|
+| F28 | Provider-agnostic mail pipeline: fetch, classify, route, reply, label, record | `holon-mail-core` | Done |
+| F29 | Pluggable classification — keyword rules by default, any implementation instead | `holon-mail-core` (`MailClassifier`) | Done |
+| F30 | Gmail as a provider, over the Gmail API with labels and threaded replies | `holon-mail-gmail` | Done (not wired into the demo) |
+| F31 | Per-tenant pipelines, accounts and activity logs, with failure isolation | `tenant-mail` | Done |
+| F32 | Cross-node mailbox lease, so scaling out does not double-process | `tenant-mail` (`JdbcTenantMailLock`) | Done |
+| F33 | Owner-facing activity log: what arrived, what it was taken for, what was done, when | `holon-mail-core` (`ProcessedMessageStore`) | Done |
+
+**F30 is deliberately not wired in.** The demo plugs an in-memory `DemoMailbox` into the same
+`MailProvider` interface the Gmail module implements, so the whole feature runs offline with no
+credentials. Swapping in Gmail is a dependency and a credentials file; no automation code changes.
+That substitution *is* the demonstration — if the demo needed Gmail to work, the abstraction would
+not have been worth having.

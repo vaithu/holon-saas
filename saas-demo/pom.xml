@@ -90,6 +90,29 @@
             <artifactId>spring-data-jpa</artifactId>
         </dependency>
 
+        <!--
+            F28-F30: per-tenant mailbox automation. tenant-mail brings holon-mail-core with it;
+            the Gmail provider is deliberately NOT declared, because the demo drives the pipeline
+            through an in-memory DemoMailbox instead of a real Google account. Adding
+            holon-mail-gmail here would also switch its auto-configuration on, which fails the
+            context unless holon.mail.gmail.credentials-location is set.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-mail</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--
+            Used by MailActivityStoreConfig alone, to address the mail_activity table by column
+            name. Not a second application Datastore: the instance is created inside that
+            configuration and never exposed as a bean, so framework modules injecting Datastore
+            still see exactly one candidate (the JPA one).
+        -->
+        <dependency>
+            <groupId>com.holon-platform.jdbc</groupId>
+            <artifactId>holon-datastore-jdbc</artifactId>
+        </dependency>
+
         <!-- Vaadin Flow UI -->
         <dependency>
             <groupId>com.vaadin</groupId>

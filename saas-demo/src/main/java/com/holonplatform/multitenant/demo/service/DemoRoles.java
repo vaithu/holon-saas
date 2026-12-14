@@ -59,6 +59,15 @@ public final class DemoRoles {
     public static final String ROLES_MANAGE = "ROLES_MANAGE";
 
     /**
+     * Grants entry to the Mail automation view, and the right to run the pipeline by hand.
+     *
+     * <p>Deliberately a single key rather than a view/run pair: in this demo anyone who may look
+     * at the mailbox may also trigger a poll, because triggering one is idempotent — already
+     * processed messages are skipped, so the worst a curious user can do is confirm that.
+     */
+    public static final String MAILBOX_VIEW = "MAILBOX_VIEW";
+
+    /**
      * Permission for exporting from the Sales view — and the one key in the demo that is
      * deliberately <em>not</em> a flat permission.
      *

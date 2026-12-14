@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.holon-platform.multi-tenancy</groupId>
+        <artifactId>holon-multi-tenancy-root</artifactId>
+        <version>1.0.0</version>
+    </parent>
+
+    <artifactId>holon-multi-tenant-mail</artifactId>
+    <name>Holon SaaS :: Mailbox Automation</name>
+    <description>
+        Multi-tenant bridge for the Holon Mail framework. Resolves each tenant's mailbox
+        credentials, builds and caches a per-tenant MailProcessor, and polls every active tenant
+        inside its own TenantContext so that the activity log and all business writes land in the
+        correct tenant schema. UI-agnostic — exposes only backend services.
+    </description>
+
+    <dependencies>
+
+        <!--  Holon SaaS core modules  -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-core</artifactId>
+        </dependency>
+        <!-- TenantAdminService backs the default "which tenants should be polled" selector. -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-admin</artifactId>
+        </dependency>
+
+        <!--  The provider-agnostic mailbox automation framework being made tenant-aware  -->
+        <dependency>
+            <groupId>com.holon-platform.mail</groupId>
+            <artifactId>holon-mail-core</artifactId>
+            <version>${holon-mail.version}</version>
+        </dependency>
+        <!-- The Gmail provider is optional: an application may supply its own MailProvider. -->
+        <dependency>
+            <groupId>com.holon-platform.mail</groupId>
+            <artifactId>holon-mail-gmail</artifactId>
+            <version>${holon-mail.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!--  Spring Boot  -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+        </dependency>
+        <!-- Only needed for the JDBC cross-node mailbox lease; the module runs without it. -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-jdbc</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-configuration-processor</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!--  Logging  -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <!--  Test  -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Exercises the lease table against a real database rather than a mocked template. -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <archive>
+                        <manifestEntries>
+                            <Automatic-Module-Name>com.holonplatform.multitenant.mail</Automatic-Module-Name>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

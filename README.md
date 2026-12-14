@@ -29,6 +29,7 @@ REST, or mobile front end on top of it.
 | `tenant-invitations` | `holon-multi-tenant-invitations` | Tenant invitation workflows |
 | `tenant-quotas` | `holon-multi-tenant-quotas` | Per-tenant quota enforcement |
 | `tenant-whatsapp` | `holon-multi-tenant-whatsapp` | WhatsApp Business API integration |
+| `tenant-mail` | `holon-multi-tenant-mail` | Per-tenant mailbox automation on top of [holon-mail](../holon-mail) |
 | `starter-saas` | `holon-starter-multi-tenancy` | Spring Boot auto-configuration starter for all modules |
 | `bom` | `holon-multi-tenancy-bom` | Bill of Materials — import to manage all module versions |
 
