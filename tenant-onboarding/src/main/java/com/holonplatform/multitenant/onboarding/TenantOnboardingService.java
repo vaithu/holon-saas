@@ -1,5 +1,8 @@
 package com.holonplatform.multitenant.onboarding;
 
+import java.util.List;
+import java.util.function.BooleanSupplier;
+
 /**
  * Orchestrates the complete lifecycle of bringing a new tenant into service:
  * create tenant record → provision database schema → run Flyway → activate.
@@ -98,6 +101,33 @@ public interface TenantOnboardingService {
     default int cleanupStaleProvisioning(java.time.Duration maxAge) {
         throw new UnsupportedOperationException(
                 "cleanupStaleProvisioning is not implemented by " + getClass().getName());
+    }
+
+    /**
+     * Variant of {@link #cleanupStaleProvisioning(java.time.Duration)} that stops before each
+     * tenant when {@code lockHeld} reports the caller's job-lock lease has been lost.
+     *
+     * <p>Used by the scheduled reaper so a run that outlives its {@code JobLock} lease does not
+     * keep deleting schemas while another instance may already have taken over the job.
+     *
+     * @param maxAge   minimum age of a {@code PROVISIONING} row before it is considered stale
+     * @param lockHeld returns {@code false} once the lock lease is no longer believed held; may be
+     *                 {@code null} to mean "always held"
+     * @return the number of stale tenants cleaned up before stopping
+     */
+    default int cleanupStaleProvisioning(java.time.Duration maxAge, BooleanSupplier lockHeld) {
+        return cleanupStaleProvisioning(maxAge);
+    }
+
+    /**
+     * Returns the recorded provisioning history for the tenant, oldest first. Returns an empty
+     * list when the tenant does not exist or no history was recorded (for example an existing
+     * tenant created before history recording was introduced).
+     *
+     * @param tenantId the tenant ID; must not be null
+     */
+    default List<ProvisioningHistoryEntry> provisioningHistory(String tenantId) {
+        return List.of();
     }
 }
 

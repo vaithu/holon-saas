@@ -1,21 +1,42 @@
 package com.holonplatform.multitenant.quotas.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantDetailsRepository;
+import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
+import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy;
+import com.holonplatform.multitenant.quotas.QuotaMetricsRecorder;
+import com.holonplatform.multitenant.quotas.QuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.QuotaUsageProvider;
 import com.holonplatform.multitenant.quotas.TenantQuotaService;
+import com.holonplatform.multitenant.quotas.internal.DataSourceQuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.internal.DefaultTenantQuotaService;
+import com.holonplatform.multitenant.quotas.internal.MicrometerQuotaMetricsRecorder;
 import com.holonplatform.multitenant.quotas.internal.QuotaAspect;
+import com.holonplatform.multitenant.quotas.internal.QuotaReconciliationJob;
+import com.holonplatform.multitenant.quotas.internal.QuotaReconciliationScheduler;
+import com.holonplatform.multitenant.quotas.internal.QuotaUsageStoreHealthIndicator;
 import com.holonplatform.multitenant.quotas.internal.UserCountQuotaProvider;
 import com.holonplatform.multitenant.users.TenantUserService;
+import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.persistence.EntityManagerFactory;
+import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.AutoConfigureAfter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
+import javax.sql.DataSource;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * Spring Boot auto-configuration for the tenant quota subsystem.
@@ -60,6 +81,28 @@ import java.util.List;
  *       {@code @EnforceQuota} is bypassed)</td></tr>
  * </table>
  *
+ * <h2>Shared, multi-instance-safe usage counters</h2>
+ * <p>When a {@link DataSource} bean exists, a {@link DataSourceQuotaUsageCounterStore} is
+ * registered over the {@code tenant_quota_usage} table (created by
+ * {@code V1.6__operations.sql}). Admissions then happen as a single conditional
+ * {@code UPDATE} in the database, so two instances cannot both admit the last unit — the
+ * per-JVM in-flight counter alone cannot prevent that. Without a {@code DataSource} the service
+ * keeps the original single-instance behaviour. The counters are an admission ledger and can
+ * drift; {@link QuotaReconciliationJob} resets them to the provider-derived counts.
+ *
+ * <table>
+ *   <caption>Reconciliation properties</caption>
+ *   <tr><th>Property</th><th>Default</th><th>Meaning</th></tr>
+ *   <tr><td>{@code holon.tenant.quotas.reconciliation.enabled}</td><td>{@code false}</td>
+ *       <td>Registers {@link QuotaReconciliationScheduler} (needs {@code @EnableScheduling} and a
+ *       {@link JobLock} bean). Safe on every instance: the job takes the
+ *       {@code quota.reconciliation} lock first.</td></tr>
+ *   <tr><td>{@code holon.tenant.quotas.reconciliation.interval-ms}</td><td>{@code 900000}</td>
+ *       <td>Fixed delay between reconciliation passes.</td></tr>
+ *   <tr><td>{@code holon.tenant.quotas.metrics-enabled}</td><td>{@code true}</td>
+ *       <td>Registers the Micrometer recorder when a {@code MeterRegistry} bean exists.</td></tr>
+ * </table>
+ *
  * <h2>Providing custom usage counts</h2>
  * <pre>{@code
  * @Component
@@ -75,6 +118,23 @@ import java.util.List;
  * }</pre>
  */
 @AutoConfiguration
+// The shared counter store conditions on a DataSource and the metrics recorder on a MeterRegistry,
+// and the reconciliation job on the JobLock. @ConditionalOnBean is evaluated in
+// auto-configuration order, so without this the conditions would be tested before those beans
+// exist and the beans would be silently absent. Referenced by name: the data/jdbc/metrics
+// packages moved between Boot 3 and Boot 4 and unknown names are simply ignored.
+@AutoConfigureAfter(name = {
+        "com.holonplatform.multitenant.data.config.TenantDataAutoConfiguration",
+        "com.holonplatform.multitenant.job.JobLockAutoConfiguration",
+        "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration",
+        "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
+        "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
+        "org.springframework.boot.micrometer.metrics.autoconfigure.CompositeMeterRegistryAutoConfiguration",
+        "org.springframework.boot.micrometer.metrics.autoconfigure.export.simple.SimpleMetricsExportAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.export.simple.SimpleMetricsExportAutoConfiguration"
+})
 public class TenantQuotaAutoConfiguration {
 
     @Bean
@@ -104,10 +164,79 @@ public class TenantQuotaAutoConfiguration {
     @ConditionalOnMissingBean(TenantQuotaService.class)
     public DefaultTenantQuotaService tenantQuotaService(
             @Autowired(required = false) List<QuotaUsageProvider> usageProviders,
-            ObjectProvider<QuotaEnforcementPolicy> policy) {
+            ObjectProvider<QuotaEnforcementPolicy> policy,
+            ObjectProvider<QuotaUsageCounterStore> counterStore,
+            ObjectProvider<QuotaMetricsRecorder> metricsRecorder) {
         return new DefaultTenantQuotaService(usageProviders, true,
                 DefaultTenantQuotaService.DEFAULT_CACHE_TTL_MS,
-                policy.getIfAvailable(QuotaEnforcementPolicy::strict));
+                policy.getIfAvailable(QuotaEnforcementPolicy::strict),
+                counterStore.getIfAvailable(),
+                metricsRecorder.getIfAvailable(QuotaMetricsRecorder::noop));
+    }
+
+    /**
+     * Shared admission ledger. Registered as soon as a {@link DataSource} bean exists — the
+     * ledger is a single table in the database every instance already talks to, so this is the
+     * default multi-instance-safe configuration rather than an opt-in. Applications that want
+     * the old single-instance behaviour can declare their own {@link TenantQuotaService} bean.
+     */
+    @Bean
+    @ConditionalOnMissingBean(QuotaUsageCounterStore.class)
+    @ConditionalOnBean(DataSource.class)
+    public DataSourceQuotaUsageCounterStore quotaUsageCounterStore(DataSource dataSource) {
+        return new DataSourceQuotaUsageCounterStore(dataSource);
+    }
+
+    /**
+     * Drift repair for the shared counters. Needs the lock (cluster safety) and the store (there
+     * is nothing to repair without it); the tenant list is read from the platform schema inside
+     * {@link TenantContext#callInPlatformScope}, with the transaction opened there.
+     */
+    @Bean
+    @ConditionalOnMissingBean(QuotaReconciliationJob.class)
+    @ConditionalOnBean({JobLock.class, QuotaUsageCounterStore.class})
+    public QuotaReconciliationJob quotaReconciliationJob(
+            JobLock jobLock,
+            TenantQuotaService tenantQuotaService,
+            @Autowired(required = false) List<QuotaUsageProvider> usageProviders,
+            QuotaUsageCounterStore counterStore,
+            ObjectProvider<TenantDetailsRepository> tenantDetailsRepository,
+            ObjectProvider<EntityManagerFactory> entityManagerFactory,
+            BeanFactory beanFactory) {
+        return new QuotaReconciliationJob(jobLock, tenantQuotaService, usageProviders, counterStore,
+                tenantsSupplier(tenantDetailsRepository, entityManagerFactory, beanFactory));
+    }
+
+    /**
+     * Opt-in schedule for {@link QuotaReconciliationJob}
+     * ({@code holon.tenant.quotas.reconciliation.enabled=true}). Safe on every instance: the job
+     * itself holds the cluster-wide lock.
+     */
+    @Bean
+    @ConditionalOnMissingBean(QuotaReconciliationScheduler.class)
+    @ConditionalOnBean(QuotaReconciliationJob.class)
+    @ConditionalOnProperty(prefix = "holon.tenant.quotas.reconciliation", name = "enabled",
+            havingValue = "true")
+    public QuotaReconciliationScheduler quotaReconciliationScheduler(QuotaReconciliationJob job) {
+        return new QuotaReconciliationScheduler(job);
+    }
+
+    private static Supplier<List<TenantDetails>> tenantsSupplier(
+            ObjectProvider<TenantDetailsRepository> tenantDetailsRepository,
+            ObjectProvider<EntityManagerFactory> entityManagerFactory,
+            BeanFactory beanFactory) {
+        return () -> TenantContext.callInPlatformScope(() -> {
+            TenantDetailsRepository repository = tenantDetailsRepository.getIfAvailable();
+            if (repository == null) {
+                EntityManagerFactory emf = entityManagerFactory.getIfAvailable();
+                if (emf == null) {
+                    throw new IllegalStateException("Quota reconciliation cannot enumerate tenants: "
+                            + "no TenantDetailsRepository and no EntityManagerFactory bean is available");
+                }
+                repository = TenantDetailsRepositoryFactory.create(emf, beanFactory);
+            }
+            return repository.findAll();
+        });
     }
 
     @Bean
@@ -117,6 +246,45 @@ public class TenantQuotaAutoConfiguration {
                                    ObjectProvider<QuotaEnforcementPolicy> policy) {
         return new QuotaAspect(tenantQuotaService,
                 policy.getIfAvailable(QuotaEnforcementPolicy::strict));
+    }
+
+    // ── Metrics (optional) ────────────────────────────────────────────────────
+
+    /**
+     * Nested so Micrometer is never resolved when it is not on the classpath.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(MeterRegistry.class)
+    static class QuotaMetricsConfiguration {
+
+        @Bean
+        @ConditionalOnBean(MeterRegistry.class)
+        @ConditionalOnMissingBean(QuotaMetricsRecorder.class)
+        @ConditionalOnProperty(prefix = "holon.tenant.quotas", name = "metrics-enabled",
+                havingValue = "true", matchIfMissing = true)
+        public QuotaMetricsRecorder micrometerQuotaMetricsRecorder(MeterRegistry meterRegistry) {
+            return new MicrometerQuotaMetricsRecorder(meterRegistry);
+        }
+    }
+
+    // ── Health (optional) ─────────────────────────────────────────────────────
+
+    /**
+     * Nested so Spring Boot's health API is never resolved when the health module is not on the
+     * classpath. The indicator reports whether the shared quota ledger is reachable; it never
+     * throws.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.boot.health.contributor.HealthIndicator")
+    static class QuotaHealthConfiguration {
+
+        @Bean
+        @ConditionalOnBean(QuotaUsageCounterStore.class)
+        @ConditionalOnMissingBean(QuotaUsageStoreHealthIndicator.class)
+        public QuotaUsageStoreHealthIndicator quotaUsageStoreHealthIndicator(
+                QuotaUsageCounterStore counterStore) {
+            return new QuotaUsageStoreHealthIndicator(counterStore);
+        }
     }
 }
 

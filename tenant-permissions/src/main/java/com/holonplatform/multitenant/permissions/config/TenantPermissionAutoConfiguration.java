@@ -4,6 +4,8 @@ import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.internal.*;
+import com.holonplatform.multitenant.permissions.provisioning.DefaultPermissionProvisioner;
+import com.holonplatform.multitenant.permissions.provisioning.PlanPermissionDefaultsProvider;
 import com.holonplatform.multitenant.permissions.view.SystemDefaultPermissionRegistry;
 import com.holonplatform.multitenant.permissions.view.TenantRoleManagementService;
 import com.holonplatform.multitenant.permissions.view.TenantViewAccessChecker;
@@ -12,11 +14,15 @@ import com.holonplatform.multitenant.permissions.view.ViewRegistry;
 import com.holonplatform.multitenant.permissions.view.internal.DefaultSystemDefaultPermissionRegistry;
 import com.holonplatform.multitenant.permissions.view.internal.DefaultTenantRoleManagementService;
 import com.holonplatform.multitenant.permissions.view.internal.DefaultViewRegistry;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 
 /**
@@ -130,8 +136,10 @@ public class TenantPermissionAutoConfiguration {
             TenantRoleManagementDatastoreHelper datastoreHelper,
             ViewRegistry viewRegistry,
             SystemDefaultPermissionRegistry defaultPermissionRegistry,
-            TenantUserRoleResolver tenantUserRoleResolver) {
-        return new DefaultTenantRoleManagementService(datastoreHelper, viewRegistry, defaultPermissionRegistry, tenantUserRoleResolver);
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ApplicationEventPublisher eventPublisher) {
+        return new DefaultTenantRoleManagementService(datastoreHelper, viewRegistry,
+                defaultPermissionRegistry, tenantUserRoleResolver, eventPublisher);
     }
 
     @Bean
@@ -155,9 +163,11 @@ public class TenantPermissionAutoConfiguration {
             TenantPermissionDatastoreHelper datastoreHelper,
             TenantUserRoleResolver tenantUserRoleResolver,
             org.springframework.beans.factory.ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
-            SystemDefaultPermissionRegistry defaultPermissionRegistry) {
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            ApplicationEventPublisher eventPublisher) {
         return new VirtualThreadOptimizedTenantPermissionService(
-                datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider, defaultPermissionRegistry);
+                datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                defaultPermissionRegistry, eventPublisher);
     }
 
     @Bean
@@ -165,6 +175,29 @@ public class TenantPermissionAutoConfiguration {
     @ConditionalOnClass(name = "org.aspectj.lang.annotation.Aspect")
     public PermissionAspect permissionAspect(TenantPermissionService tenantPermissionService) {
         return new PermissionAspect(tenantPermissionService);
+    }
+
+    /**
+     * Default permission provisioning on tenant activation.
+     *
+     * <p>Nested and conditional on the onboarding event class so apps that use
+     * tenant-permissions without tenant-onboarding do not load the onboarding event type. The
+     * provisioner backs off if the application defines its own bean, and can be disabled with
+     * {@code holon.tenant.permissions.plan-provisioning-enabled=false}.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "com.holonplatform.multitenant.onboarding.event.TenantOnboardingCompletedEvent")
+    static class DefaultPermissionProvisioningConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(DefaultPermissionProvisioner.class)
+        @ConditionalOnProperty(name = "holon.tenant.permissions.plan-provisioning-enabled",
+                havingValue = "true", matchIfMissing = true)
+        public DefaultPermissionProvisioner defaultPermissionProvisioner(
+                ObjectProvider<TenantPermissionService> permissionServiceProvider,
+                ObjectProvider<PlanPermissionDefaultsProvider> planDefaultsProvider) {
+            return new DefaultPermissionProvisioner(permissionServiceProvider, planDefaultsProvider);
+        }
     }
 }
 

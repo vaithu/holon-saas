@@ -49,6 +49,26 @@
             <artifactId>spring-boot-configuration-processor</artifactId>
             <optional>true</optional>
         </dependency>
+        <!-- Optional: counts rate-limit rejections (holon.tenant.rate-limit.rejections).
+             Absent, the metrics recorder interface is simply not registered. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- Optional: backs RateLimitExceptionHandler, which turns a rejection into a 429 with the
+             standard Retry-After / X-RateLimit-* headers. Absent (non-web application), the
+             exception propagates untouched. -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-webmvc</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <optional>true</optional>
+        </dependency>
         <!-- Test -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

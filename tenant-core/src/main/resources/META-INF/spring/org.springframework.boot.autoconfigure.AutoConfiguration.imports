@@ -1,2 +1,4 @@
 com.holonplatform.multitenant.config.TenantCoreAutoConfiguration
-
+com.holonplatform.multitenant.job.JobLockAutoConfiguration
+com.holonplatform.multitenant.cache.CacheInvalidationAutoConfiguration
+com.holonplatform.multitenant.plan.PlanCatalogueAutoConfiguration

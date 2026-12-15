@@ -110,6 +110,29 @@
             <artifactId>mockito-core</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+            Test-only: SchemaPerTenantIsolationPostgresTest proves the per-tenant pool /
+            search_path isolation contract against a real PostgreSQL server. Declared here (not
+            only in the root pom's postgres-it profile) because the test source must COMPILE in
+            every build; the test itself is @Testcontainers(disabledWithoutDocker = true), so
+            without Docker it skips rather than failing. The postgres-it profile is what turns
+            "skipped" into "must have run" by failing the build when Docker is missing.
+        -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
     <build>
         <plugins>

@@ -1,6 +1,8 @@
 package com.holonplatform.multitenant.limits.internal;
 
 import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.limits.RateLimitScope;
+import com.holonplatform.multitenant.limits.RateLimitSubjectResolver;
 import com.holonplatform.multitenant.limits.TenantRateLimiter;
 import com.holonplatform.multitenant.limits.annotation.RateLimit;
 import org.aspectj.lang.ProceedingJoinPoint;
@@ -46,9 +48,16 @@ public class RateLimitAspect {
     private static final Logger log = LoggerFactory.getLogger(RateLimitAspect.class);
 
     private final TenantRateLimiter rateLimiter;
+    /** Null when no resolver bean exists: scoped annotations then charge the tenant bucket. */
+    private final RateLimitSubjectResolver subjectResolver;
 
     public RateLimitAspect(TenantRateLimiter rateLimiter) {
+        this(rateLimiter, null);
+    }
+
+    public RateLimitAspect(TenantRateLimiter rateLimiter, RateLimitSubjectResolver subjectResolver) {
         this.rateLimiter = rateLimiter;
+        this.subjectResolver = subjectResolver;
     }
 
     @Around("@annotation(rateLimit)")
@@ -60,8 +69,47 @@ public class RateLimitAspect {
             return pjp.proceed();
         }
         String key = rateLimit.key();
-        log.trace("@RateLimit check tenant='{}' key='{}'", tenantId, key);
-        rateLimiter.acquireOrThrow(tenantId, key);
+        RateLimitScope scope = rateLimit.scope();
+        if (scope == null || scope == RateLimitScope.TENANT) {
+            log.trace("@RateLimit check tenant='{}' key='{}'", tenantId, key);
+            rateLimiter.acquireOrThrow(tenantId, key);
+            return pjp.proceed();
+        }
+        String subject = resolveSubject(scope, tenantId, key, pjp);
+        if (subject == null) {
+            // No subject to charge (no authenticated user / no bound request): fall back to the
+            // tenant bucket. Skipping the check would turn a missing subject into a bypass.
+            log.debug("@RateLimit(scope={}) on {} has no resolvable subject for tenant '{}' — "
+                    + "charging the tenant bucket for key '{}'", scope,
+                    pjp.getSignature().toShortString(), tenantId, key);
+        }
+        log.trace("@RateLimit check tenant='{}' key='{}' scope={} subject='{}'",
+                tenantId, key, scope, subject);
+        rateLimiter.acquireOrThrow(tenantId, key, scope, subject);
         return pjp.proceed();
+    }
+
+    /**
+     * Resolves the subject for a scoped {@code @RateLimit}. Returns {@code null} when there is no
+     * resolver or nothing to resolve, which makes the caller charge the tenant bucket.
+     */
+    private String resolveSubject(RateLimitScope scope, String tenantId, String key, ProceedingJoinPoint pjp) {
+        if (subjectResolver == null) {
+            return null;
+        }
+        try {
+            java.util.Optional<String> resolved = switch (scope) {
+                case USER -> subjectResolver.currentUser();
+                case IP -> subjectResolver.currentIpAddress();
+                default -> java.util.Optional.<String>empty();
+            };
+            return resolved.filter(s -> !s.isBlank()).orElse(null);
+        } catch (RuntimeException e) {
+            // A broken resolver must not fail the business call, and must not bypass the limit:
+            // fall back to the tenant bucket.
+            log.warn("Rate-limit subject resolver failed for tenant '{}' key '{}' ({} scope) — "
+                    + "charging the tenant bucket: {}", tenantId, key, scope, e.getMessage());
+            return null;
+        }
     }
 }

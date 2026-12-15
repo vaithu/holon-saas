@@ -1,17 +1,41 @@
 package com.holonplatform.multitenant.audit.config;
 
-import com.holonplatform.core.datastore.Datastore;
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantDetailsLoader;
+import com.holonplatform.multitenant.TenantDetailsRepository;
+import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
 import com.holonplatform.multitenant.audit.ActorResolver;
+import com.holonplatform.multitenant.audit.AuditErasureService;
+import com.holonplatform.multitenant.audit.AuditExportService;
+import com.holonplatform.multitenant.audit.AuditIntegrityService;
+import com.holonplatform.multitenant.audit.AuditMetricsRecorder;
+import com.holonplatform.multitenant.audit.AuditRetentionService;
+import com.holonplatform.multitenant.audit.CriticalAuditNotifier;
 import com.holonplatform.multitenant.audit.IpAddressResolver;
 import com.holonplatform.multitenant.audit.SecurityContextActorResolver;
 import com.holonplatform.multitenant.audit.TenantAuditService;
+import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.audit.internal.*;
+import com.holonplatform.multitenant.job.JobLock;
+import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.persistence.EntityManagerFactory;
+import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.AutoConfigureAfter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * Spring Boot auto-configuration for the tenant audit subsystem.
@@ -30,12 +54,52 @@ import org.springframework.context.annotation.Import;
  *       {@code AuditorAware}. {@link SystemActorResolver} (always {@code "system"}, no Spring
  *       Security lookup at all) remains available for explicit use if preferred.</li>
  *   <li>{@link AuditAspect} — conditionally, only when AspectJ is on the classpath</li>
- *   <li>{@link com.holonplatform.multitenant.audit.IpAddressResolver} —
+ *   <li>{@link IpAddressResolver} —
  *       {@link HttpRequestIpAddressResolver}, which records the current servlet request's
  *       remote address when Spring Web is on the classpath and nothing otherwise</li>
+ *   <li>{@link CriticalAuditNotifier} — {@link LoggingCriticalAuditNotifier} by default;
+ *       replace it with a pager/SIEM integration to be told about CRITICAL entries</li>
+ *   <li>{@link AuditMetricsRecorder} — registered only when Micrometer and a
+ *       {@code MeterRegistry} bean are present ({@link MicrometerAuditMetricsRecorder});
+ *       otherwise the audit service falls back to the no-op recorder</li>
+ *   <li>{@link AuditIntegrityService}, {@link AuditExportService}, {@link AuditErasureService},
+ *       {@link AuditRetentionService} — the audit hardening services</li>
+ *   <li>{@link AuditRetentionJob} — only when a {@link JobLock} bean exists (the default
+ *       {@code JobLockAutoConfiguration} always contributes one), because purging must be
+ *       cluster-safe. Its schedule is opt-in: see {@link #auditRetentionScheduler}.</li>
  * </ul>
+ *
+ * <h2>Properties</h2>
+ * <table>
+ *   <caption>Audit retention properties</caption>
+ *   <tr><th>Property</th><th>Default</th><th>Meaning</th></tr>
+ *   <tr><td>{@code holon.tenant.audit.retention.enabled}</td><td>{@code false}</td>
+ *       <td>Registers {@link AuditRetentionScheduler}. The application also needs
+ *       {@code @EnableScheduling}. Safe to enable on every instance: the job takes the
+ *       {@code audit.retention} {@link JobLock} before touching a single row.</td></tr>
+ *   <tr><td>{@code holon.tenant.audit.retention.interval-ms}</td><td>{@code 3600000}</td>
+ *       <td>Fixed delay between retention passes.</td></tr>
+ *   <tr><td>{@code holon.tenant.audit.retention.period}</td><td>{@code P90D}</td>
+ *       <td>How long entries are kept. Accepts an ISO-8601 duration ({@code P90D}) or a simple
+ *       one ({@code 90d}). Shorter values are not a compliance decision the framework can make
+ *       for you — set it explicitly.</td></tr>
+ * </table>
  */
 @AutoConfiguration
+// Two conditions below depend on beans contributed by other auto-configurations — a
+// MeterRegistry (metrics section) and the JobLock (retention job). @ConditionalOnBean is
+// evaluated in auto-configuration order, so without this ordering both conditions would be
+// tested before those beans exist and the beans would be silently absent. Referenced by name;
+// the metrics package moved between Boot 3 and Boot 4 and unknown names are ignored.
+@AutoConfigureAfter(name = {
+        "com.holonplatform.multitenant.job.JobLockAutoConfiguration",
+        "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
+        "org.springframework.boot.micrometer.metrics.autoconfigure.CompositeMeterRegistryAutoConfiguration",
+        "org.springframework.boot.micrometer.metrics.autoconfigure.export.simple.SimpleMetricsExportAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.export.simple.SimpleMetricsExportAutoConfiguration"
+})
 @Import(TenantAuditEntityScanRegistrar.class)
 public class TenantAuditAutoConfiguration {
 
@@ -52,8 +116,28 @@ public class TenantAuditAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean(TenantAuditService.class)
-    public TenantAuditService databaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper) {
-        return new DatabaseTenantAuditService(datastoreHelper);
+    public TenantAuditService databaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper,
+                                                        ObjectProvider<CriticalAuditNotifier> notifier,
+                                                        ObjectProvider<AuditMetricsRecorder> metricsRecorder) {
+        return new DatabaseTenantAuditService(datastoreHelper,
+                notifier.getIfAvailable(LoggingCriticalAuditNotifier::new),
+                metricsRecorder.getIfAvailable(AuditMetricsRecorder::noop));
+    }
+
+    /**
+     * Default alerting: every CRITICAL entry is written to the application log at ERROR level,
+     * which is what existing log-based alerting already picks up. Replace this bean to page,
+     * mail or forward to a SIEM.
+     *
+     * <p>The default is deliberately a local one: an unreachable alert channel must not be able
+     * to roll back the audit write it is alerting about, so
+     * {@link DatabaseTenantAuditService} invokes the notifier <em>after</em> the row is
+     * persisted and swallows any exception it throws (logging it).
+     */
+    @Bean
+    @ConditionalOnMissingBean(CriticalAuditNotifier.class)
+    public CriticalAuditNotifier criticalAuditNotifier() {
+        return new LoggingCriticalAuditNotifier();
     }
 
     /**
@@ -85,5 +169,166 @@ public class TenantAuditAutoConfiguration {
                                    ObjectProvider<IpAddressResolver> ipAddressResolver) {
         return new AuditAspect(auditService, actorResolver, ipAddressResolver.getIfAvailable());
     }
-}
 
+    // ── Audit hardening services ──────────────────────────────────────────────
+
+    @Bean
+    @ConditionalOnMissingBean(AuditIntegrityService.class)
+    public AuditIntegrityService auditIntegrityService(AuditEntryDatastoreHelper datastoreHelper) {
+        return new DatabaseAuditIntegrityService(datastoreHelper);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AuditExportService.class)
+    public AuditExportService auditExportService(TenantAuditService auditService) {
+        return new DefaultAuditExportService(auditService);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AuditErasureService.class)
+    public AuditErasureService auditErasureService(AuditEntryDatastoreHelper datastoreHelper,
+                                                   TenantAuditService auditService) {
+        return new DefaultAuditErasureService(datastoreHelper, auditService);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AuditRetentionService.class)
+    public AuditRetentionService auditRetentionService(AuditEntryDatastoreHelper datastoreHelper) {
+        return new DefaultAuditRetentionService(datastoreHelper);
+    }
+
+    /**
+     * The cluster-safe retention job. Registered only when a {@link JobLock} bean exists, so a
+     * context that does not pull in {@code JobLockAutoConfiguration} (a slice test, a
+     * non-scheduled deployment) still starts — the job is the only audit bean that needs the
+     * lock. Without the lock there is no job rather than an unlocked job: purging from every
+     * instance at once is exactly what the lock exists to prevent.
+     *
+     * <p>The tenant list is read from the platform schema inside
+     * {@link TenantContext#callInPlatformScope} — the Spring Data repository call opens its
+     * transaction there, so the connection is checked out in platform scope. A
+     * {@link TenantDetailsRepository} bean is used when present (it is in any application that
+     * runs {@code tenant-onboarding}); otherwise one is built from the
+     * {@code EntityManagerFactory}, which is how every other framework module obtains it.
+     */
+    @Bean
+    @ConditionalOnMissingBean(AuditRetentionJob.class)
+    @ConditionalOnBean(JobLock.class)
+    public AuditRetentionJob auditRetentionJob(
+            JobLock jobLock,
+            AuditRetentionService auditRetentionService,
+            ObjectProvider<TenantDetailsRepository> tenantDetailsRepository,
+            ObjectProvider<EntityManagerFactory> entityManagerFactory,
+            BeanFactory beanFactory,
+            @Value("${holon.tenant.audit.retention.period:P90D}") String retentionPeriod) {
+        return new AuditRetentionJob(jobLock, auditRetentionService,
+                tenantsSupplier(tenantDetailsRepository, entityManagerFactory, beanFactory),
+                parseRetentionPeriod(retentionPeriod));
+    }
+
+    /**
+     * Parses {@code holon.tenant.audit.retention.period} explicitly rather than letting
+     * {@code @Value} convert it to a {@link Duration}.
+     *
+     * <p>Two reasons: a plain {@code ApplicationContext} (slice tests, {@code ApplicationContextRunner})
+     * has no String→Duration converter, so binding the property straight to a Duration made the
+     * context fail to start outside a full Boot application; and the documented property also
+     * accepts the simple style ({@code 90d}, {@code 12h}, {@code 30m}), which ISO-8601 parsing
+     * rejects. An unparseable value fails the context instead of silently retaining nothing.
+     */
+    static Duration parseRetentionPeriod(String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("holon.tenant.audit.retention.period must not be blank");
+        }
+        String trimmed = value.trim();
+        try {
+            return Duration.parse(trimmed);
+        } catch (java.time.format.DateTimeParseException ignored) {
+            // not ISO-8601 — try the simple style below
+        }
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("^(\\d+)\\s*(ms|s|m|h|d)$")
+                .matcher(trimmed.toLowerCase(java.util.Locale.ROOT));
+        if (!matcher.matches()) {
+            throw new IllegalArgumentException("holon.tenant.audit.retention.period must be an "
+                    + "ISO-8601 duration (P90D) or a simple one (90d, 12h, 30m, 45s, 500ms), but was: "
+                    + value);
+        }
+        long amount = Long.parseLong(matcher.group(1));
+        return switch (matcher.group(2)) {
+            case "ms" -> Duration.ofMillis(amount);
+            case "s" -> Duration.ofSeconds(amount);
+            case "m" -> Duration.ofMinutes(amount);
+            case "h" -> Duration.ofHours(amount);
+            default -> Duration.ofDays(amount);
+        };
+    }
+
+    /**
+     * Opt-in schedule for {@link AuditRetentionJob}. Off by default: scheduling is deployment
+     * policy, and the application has to enable it explicitly
+     * ({@code holon.tenant.audit.retention.enabled=true} plus {@code @EnableScheduling}). It is
+     * safe to enable on every instance because the job itself takes the cluster-wide lock.
+     */
+    @Bean
+    @ConditionalOnMissingBean(AuditRetentionScheduler.class)
+    @ConditionalOnBean(JobLock.class)
+    @ConditionalOnProperty(prefix = "holon.tenant.audit.retention", name = "enabled",
+            havingValue = "true")
+    public AuditRetentionScheduler auditRetentionScheduler(AuditRetentionJob auditRetentionJob) {
+        return new AuditRetentionScheduler(auditRetentionJob);
+    }
+
+    private static Supplier<List<TenantDetails>> tenantsSupplier(
+            ObjectProvider<TenantDetailsRepository> tenantDetailsRepository,
+            ObjectProvider<EntityManagerFactory> entityManagerFactory,
+            BeanFactory beanFactory) {
+        return () -> TenantContext.callInPlatformScope(() -> {
+            TenantDetailsRepository repository = tenantDetailsRepository.getIfAvailable();
+            if (repository == null) {
+                EntityManagerFactory emf = entityManagerFactory.getIfAvailable();
+                if (emf == null) {
+                    throw new IllegalStateException("Audit retention cannot enumerate tenants: no "
+                            + "TenantDetailsRepository and no EntityManagerFactory bean is available");
+                }
+                repository = TenantDetailsRepositoryFactory.create(emf, beanFactory);
+            }
+            return repository.findAll();
+        });
+    }
+
+    /**
+     * Closes the audit loop for access-control changes: {@code tenant-permissions} publishes
+     * {@code TenantAccessChangeEvent} for every role, permission and user-membership mutation
+     * (it cannot call {@link TenantAuditService} itself without a reactor cycle), and this
+     * listener records them. Without it, permission grants and role deletions leave no audit
+     * trail at all.
+     */
+    @Bean
+    @ConditionalOnMissingBean(TenantAccessChangeAuditListener.class)
+    public TenantAccessChangeAuditListener tenantAccessChangeAuditListener(
+            TenantAuditService auditService,
+            ObjectProvider<TenantDetailsLoader> tenantDetailsLoader) {
+        return new TenantAccessChangeAuditListener(auditService, tenantDetailsLoader);
+    }
+
+    // ── Metrics (optional) ────────────────────────────────────────────────────
+
+    /**
+     * Isolated in its own nested {@code @Configuration} class gated by {@code @ConditionalOnClass}
+     * at the class level, so that {@code io.micrometer.core.instrument.MeterRegistry} is never
+     * resolved when Micrometer is not on the application's classpath — the outer configuration
+     * (and therefore the whole audit subsystem) still loads without it.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(MeterRegistry.class)
+    static class AuditMetricsConfiguration {
+
+        @Bean
+        @ConditionalOnBean(MeterRegistry.class)
+        @ConditionalOnMissingBean(AuditMetricsRecorder.class)
+        public AuditMetricsRecorder micrometerAuditMetricsRecorder(MeterRegistry meterRegistry) {
+            return new MicrometerAuditMetricsRecorder(meterRegistry);
+        }
+    }
+}

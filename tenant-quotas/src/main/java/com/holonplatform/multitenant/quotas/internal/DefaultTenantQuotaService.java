@@ -87,6 +87,17 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
     private final long cacheTtlMs;
     private final QuotaEnforcementPolicy policy;
 
+    /**
+     * Shared admission ledger, or {@code null} for the single-instance behaviour (in-JVM pending
+     * units only). See {@link QuotaUsageCounterStore} for what it buys: the admission decision
+     * becomes one conditional UPDATE, which is the only way two instances cannot both admit the
+     * last unit.
+     */
+    private final QuotaUsageCounterStore counterStore;
+
+    /** Observation hook; no-op unless the auto-configuration supplies a Micrometer recorder. */
+    private final QuotaMetricsRecorder metricsRecorder;
+
     /** Creates a service with the default 30-second usage cache and the strict policy. */
     public DefaultTenantQuotaService(List<QuotaUsageProvider> usageProviders) {
         this(usageProviders, true, DEFAULT_CACHE_TTL_MS, QuotaEnforcementPolicy.strict());
@@ -117,10 +128,33 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
                                      boolean cacheEnabled,
                                      long cacheTtlMs,
                                      QuotaEnforcementPolicy policy) {
+        this(usageProviders, cacheEnabled, cacheTtlMs, policy, null, QuotaMetricsRecorder.noop());
+    }
+
+    /**
+     * Creates a service with explicit cache configuration, enforcement policy, shared usage
+     * counter store and metrics hook.
+     *
+     * @param usageProviders  providers that compute live counts
+     * @param cacheEnabled    {@code false} for strict per-call enforcement
+     * @param cacheTtlMs      cache time-to-live in milliseconds (ignored when disabled)
+     * @param policy          what to do when a check cannot be answered; {@code null} means strict
+     * @param counterStore    shared atomic usage counters, or {@code null} to reserve against
+     *                        this JVM's in-flight units only (single-instance mode)
+     * @param metricsRecorder observation hook; {@code null} means no metrics
+     */
+    public DefaultTenantQuotaService(List<QuotaUsageProvider> usageProviders,
+                                     boolean cacheEnabled,
+                                     long cacheTtlMs,
+                                     QuotaEnforcementPolicy policy,
+                                     QuotaUsageCounterStore counterStore,
+                                     QuotaMetricsRecorder metricsRecorder) {
         this.usageProviders = usageProviders != null ? List.copyOf(usageProviders) : List.of();
         this.cacheEnabled   = cacheEnabled;
         this.cacheTtlMs     = cacheTtlMs;
         this.policy         = policy != null ? policy : QuotaEnforcementPolicy.strict();
+        this.counterStore   = counterStore;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : QuotaMetricsRecorder.noop();
         this.usageCache     = Caffeine.newBuilder()
                 .maximumSize(DEFAULT_CACHE_MAX_SIZE)
                 .expireAfterWrite(Math.max(1L, cacheTtlMs), TimeUnit.MILLISECONDS)
@@ -215,6 +249,12 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
         }
         final long limit = requireLimit(def, tenant.plan());
 
+        if (counterStore != null) {
+            // Shared ledger: one conditional UPDATE decides admission, so the decision is correct
+            // across instances instead of per JVM.
+            return reserveWithStore(tenantId, key, units, limit);
+        }
+
         String ck = cacheKey(tenantId, key);
         boolean[] admitted = {false};
         long[] observed = {0L};
@@ -246,8 +286,10 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
         });
 
         if (!admitted[0]) {
+            recordMetrics(tenantId, key, false, observed[0], limit);
             throw new QuotaExceededException(key, limit, observed[0]);
         }
+        recordMetrics(tenantId, key, true, observed[0], limit);
         log.trace("Reserved {} unit(s) of '{}' for tenant '{}' (usage={}, limit={})",
                 units, key.key(), tenantId, seenUsage[0], limit);
         return new DefaultQuotaReservation(tenantId, key, units, ck);
@@ -381,6 +423,57 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
         @Override public boolean supports(QuotaKey key) { return false; }
         @Override public long getCurrentUsage(String tenantId, QuotaKey key) { return 0L; }
     };
+
+    // ── Shared-ledger reservation ─────────────────────────────────────────────
+
+    /**
+     * Reserves against the shared counter store.
+     *
+     * <p>The seed handed to the store is the provider-derived usage, read once when the counter
+     * row is first created; from then on the stored counter is the ledger, and the periodic
+     * reconciliation job keeps it equal to the provider count.
+     */
+    private QuotaReservation reserveWithStore(String tenantId, QuotaKey key, long units, long limit) {
+        long seed = resolveUsageCached(tenantId, key);
+        boolean admitted;
+        try {
+            admitted = counterStore.tryReserve(tenantId, key.key(), units, limit, seed);
+        } catch (RuntimeException e) {
+            // Fail closed: an unreachable ledger must never become "unlimited".
+            recordMetrics(tenantId, key, false, seed, limit);
+            throw e;
+        }
+        if (!admitted) {
+            long observed = observedUsage(tenantId, key, seed);
+            recordMetrics(tenantId, key, false, observed, limit);
+            throw new QuotaExceededException(key, limit, observed);
+        }
+        recordMetrics(tenantId, key, true, seed + units, limit);
+        log.trace("Reserved {} unit(s) of '{}' for tenant '{}' against the shared counter store "
+                + "(limit={})", units, key.key(), tenantId, limit);
+        return new StoreBackedQuotaReservation(tenantId, key, units);
+    }
+
+    /** Reads the counter for a denial message, falling back to the last known usage. */
+    private long observedUsage(String tenantId, QuotaKey key, long fallback) {
+        try {
+            return counterStore.currentUsage(tenantId, key.key());
+        } catch (RuntimeException e) {
+            log.debug("Could not read the quota counter for '{}' in tenant '{}': {}",
+                    key.key(), tenantId, e.getMessage());
+            return fallback;
+        }
+    }
+
+    private void recordMetrics(String tenantId, QuotaKey key, boolean admitted, long usage, long limit) {
+        try {
+            metricsRecorder.recordReservation(tenantId, key, admitted, usage, limit);
+        } catch (RuntimeException e) {
+            // Metrics are an observation aid; they must never change the outcome of a reservation.
+            log.warn("Could not record quota metric for '{}' in tenant '{}': {}",
+                    key != null ? key.key() : "?", tenantId, e.getMessage());
+        }
+    }
 
     private QuotaConfigurationException unknownDefinition(String quotaKey) {
         return new QuotaConfigurationException(quotaKey,
@@ -531,6 +624,75 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
             }
             finalized = true;
             decrementPending(cacheKey, units);
+            log.trace("Released {} unit(s) of '{}' for tenant '{}'", units, key.key(), tenantId);
+        }
+    }
+
+    /**
+     * Reservation backed by the shared counter store.
+     *
+     * <p>There is no pending-units bookkeeping here and nothing to do on {@link #commit()}: the
+     * store counted the units at admission, so a commit only has to drop the cached usage (the
+     * provider-derived count now includes them). {@link #release()} is the only path that gives
+     * units back, and it must reach the shared store — otherwise the leaked unit would deny a
+     * later request on <em>every</em> instance, not just this one.
+     */
+    private final class StoreBackedQuotaReservation implements QuotaReservation {
+
+        private final String tenantId;
+        private final QuotaKey key;
+        private final long units;
+        private volatile boolean committed;
+        private volatile boolean finalized;
+
+        StoreBackedQuotaReservation(String tenantId, QuotaKey key, long units) {
+            this.tenantId = tenantId;
+            this.key = key;
+            this.units = units;
+        }
+
+        @Override
+        public QuotaKey key() {
+            return key;
+        }
+
+        @Override
+        public long units() {
+            return units;
+        }
+
+        @Override
+        public boolean isCommitted() {
+            return committed;
+        }
+
+        @Override
+        public void commit() {
+            if (finalized) {
+                return;
+            }
+            finalized = true;
+            committed = true;
+            // The store already holds the units; evict so the next check sees the new count.
+            invalidateUsageCache(tenantId, key);
+            log.trace("Committed {} unit(s) of '{}' for tenant '{}'", units, key.key(), tenantId);
+        }
+
+        @Override
+        public void release() {
+            if (finalized) {
+                return;
+            }
+            finalized = true;
+            try {
+                counterStore.release(tenantId, key.key(), units);
+            } catch (RuntimeException e) {
+                // The store's release() already logs; a leaked unit is conservative and the
+                // reconciliation job repairs it.
+                log.debug("Could not release {} unit(s) of '{}' for tenant '{}': {}",
+                        units, key.key(), tenantId, e.getMessage());
+            }
+            invalidateUsageCache(tenantId, key);
             log.trace("Released {} unit(s) of '{}' for tenant '{}'", units, key.key(), tenantId);
         }
     }

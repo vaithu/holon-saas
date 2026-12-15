@@ -13,6 +13,8 @@ import com.holonplatform.multitenant.quotas.config.TenantQuotaAutoConfiguration;
 import com.holonplatform.multitenant.security.config.TenantSecurityAutoConfiguration;
 import com.holonplatform.multitenant.settings.config.TenantSettingsAutoConfiguration;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
+import com.holonplatform.multitenant.security.session.TenantSessionRevocationHooks;
+import com.holonplatform.multitenant.users.TenantUserService;
 import com.holonplatform.multitenant.signup.config.SignupAutoConfiguration;
 import com.holonplatform.multitenant.users.config.TenantUserAutoConfiguration;
 import org.slf4j.Logger;
@@ -149,6 +151,21 @@ public class HolonSaasAutoConfiguration {
     public TenantPermissionSeedingListener tenantPermissionSeedingListener(
             TenantPermissionService permissionService) {
         return new TenantPermissionSeedingListener(permissionService);
+    }
+
+    /**
+     * Revokes a user's live sessions when their password changes.
+     *
+     * <p>Wires {@code tenant-signup}'s {@code PasswordChangedEvent} to {@code tenant-security}'s
+     * revocation hooks. Registered only when both sides are present, so a partial deployment
+     * (password reset without session tracking, or the reverse) still starts.
+     */
+    @Bean
+    @ConditionalOnBean({ TenantSessionRevocationHooks.class, TenantUserService.class })
+    @ConditionalOnMissingBean(PasswordChangedSessionRevocationListener.class)
+    public PasswordChangedSessionRevocationListener passwordChangedSessionRevocationListener(
+            TenantSessionRevocationHooks revocationHooks, TenantUserService userService) {
+        return new PasswordChangedSessionRevocationListener(revocationHooks, userService);
     }
 
     /**

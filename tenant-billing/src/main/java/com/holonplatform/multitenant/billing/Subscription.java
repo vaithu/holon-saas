@@ -193,6 +193,23 @@ public class Subscription {
                 trialEnd, cancelledAt, externalRef);
     }
 
+    /**
+     * Returns a copy with a new billing period and status.
+     *
+     * <p>Used by renewal, which only moves the period forward after payment for the new period
+     * has been confirmed: advancing the period speculatively would grant another paid cycle
+     * without money.
+     *
+     * @param newPeriodStart start of the renewed period
+     * @param newPeriodEnd   end of the renewed period
+     * @param newStatus      status to write with the new period (normally {@link SubscriptionStatus#ACTIVE})
+     * @return the updated copy
+     */
+    public Subscription withBillingPeriod(Instant newPeriodStart, Instant newPeriodEnd, SubscriptionStatus newStatus) {
+        return new Subscription(tenantId, plan, newStatus, newPeriodStart, newPeriodEnd,
+                trialEnd, cancelledAt, externalRef);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;

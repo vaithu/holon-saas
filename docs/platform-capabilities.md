@@ -1,0 +1,182 @@
+# Platform capabilities
+
+Everything the framework provides beyond tenant isolation, onboarding and the module basics.
+Each capability names the module that owns it, the type you program against, and the property
+that turns it off or tunes it. **Every capability fails closed by default** — a missing secret,
+an unknown key or an unreachable store refuses the operation instead of silently allowing it.
+
+> Added on the `feat/saas-platform-completeness` line of work. Public APIs are add-only; the
+> pre-existing services, entities and tests are unchanged.
+
+---
+
+## 1. Identity & access
+
+### Passwords (`tenant-signup`)
+
+| Type | Purpose |
+|---|---|
+| `PasswordPolicy` | The single password-strength validator (min 8 / max 128). Applied by sign-up, reset and change. Do not write a second validator. |
+| `PasswordResetService` | `requestReset` / `confirmReset` / `changePassword`. Tokens are single-use and stored as a SHA-256 digest only. |
+| `PasswordResetSender` | SPI for delivering the raw token (mail, SMS, …). Without a bean the token is only returned to the caller. |
+| `AccountCredentialsStore` | Additively extended with `findEncodedPassword` / `updatePassword` (defaults, so existing implementations keep compiling). |
+| `PasswordChangedEvent` | Published after every successful change. The starter listens for it and revokes the user's live sessions — a password change that leaves old sessions alive is not a password change. |
+
+Reset tokens live in the tenant schema; the credential row is application-owned in the platform
+schema. They are deliberately **not** one distributed transaction: the token is consumed first, so
+a later credential failure leaves the token burned (fail closed) rather than replayable.
+
+### Email verification and login lockout (`tenant-users`)
+
+- `EmailVerificationService` (`requestVerification` / `confirmVerification`), single-use hashed
+  tokens; accepting an invitation marks the email verified.
+- Lockout: `holon.tenant.users.lockout.max-attempts` and
+  `holon.tenant.users.lockout.duration`. A locked user resolves **no role**, so it loses
+  authorization immediately rather than at the next cache expiry.
+
+### API keys / service accounts (`tenant-security`)
+
+`TenantApiKeyService` issues keys shaped `hsk_<prefix>.<tenantId>.<secret>`; only the SHA-256
+hash is stored. Keys carry scopes (plain permission strings), optional expiry, rotation and
+revocation, and last-used tracking. `TenantApiKeyAuthenticationFilter` (order `-80`) accepts
+`X-API-Key` or `Authorization: Bearer hsk_…` and installs a principal whose authorities are
+exactly the key's scopes. Malformed, unknown, expired, revoked, inactive-tenant and cross-tenant
+keys are all refused with 401.
+
+### Sessions (`tenant-security`)
+
+`TenantSessionRegistry` (register / find / isActive / touch / revoke / revokeAllForUser /
+revokeAllForTenant) with in-memory and datastore implementations, `TenantSessionPolicy`
+(30 min idle, 12 h absolute, 5 concurrent by default) and `TenantSessionFixationPolicy`.
+`TenantSessionValidationFilter` (order `-70`) refuses revoked, expired or principal-switched
+sessions. `TenantSessionRevocationHooks` revokes on password change, role change, user
+suspension and — automatically, via `TenantStatusChangedEvent` — any transition away from ACTIVE.
+
+### MFA (`tenant-security`)
+
+`TenantMfaService` (enrol / confirm / verify / backup codes / per-tenant requirement) and
+`MfaStepUpService` for step-up checks. TOTP is RFC 6238 over the JDK's `HmacSHA1` — no extra
+dependency — and is tested against the RFC vectors.
+
+### Per-tenant identity providers (`tenant-security`)
+
+`TenantIdentityProvider` + `TenantIdentityProviderRegistry` + `TenantIdentityProviderService`
+model a tenant's IdP (storing a *secret reference*, never a secret) and gate every read/write on
+`TenantFeature.SSO`. This is the extension point for OIDC/SAML, not a client implementation.
+
+### Default permissions and access-change audit (`tenant-permissions`, `tenant-audit`)
+
+`DefaultPermissionProvisioner` seeds default role→permission grants when a tenant is activated,
+with per-plan extras supplied through the `PlanPermissionDefaultsProvider` SPI (the framework
+cannot invent an application's permission vocabulary, so no default adapter ships). Every
+permission, role and membership mutation publishes `TenantAccessChangeEvent`;
+`TenantAccessChangeAuditListener` in `tenant-audit` records it. Disable with
+`holon.tenant.permissions.plan-provisioning-enabled=false`.
+
+Identity configuration lives under `holon.tenant.identity.*` (`api-key`, `session`, `mfa`,
+`identity-provider`, each with `store: auto|memory|datastore`); `api-key.enabled`,
+`session.enabled` and `mfa.enabled` default to `true` and can be switched off.
+
+---
+
+## 2. Tenant lifecycle
+
+### Plan / entitlement catalogue (`tenant-core`)
+
+`PlanCatalogue` holds plans, features, quota values and rate limits in one place, with
+per-tenant overrides (`TenantPlanOverride`). `DefaultPlanCatalogue.withTenantPlanDefaults()`
+seeds one definition per `TenantPlan`. **A missing plan, quota key or rate-limit key resolves to
+empty — never to "unlimited".**
+
+### Offboarding (`tenant-admin`)
+
+`TenantOffboardingService` drives an explicit, resumable state machine
+(REQUESTED → SUSPENDING → TERMINATING → TERMINATED) with stages for data export
+(`TenantDataExporter` SPI, JSONL and CSV implementations), disposition
+(`DataDisposition.DELETE` — purge, schema drop, pool eviction, tombstone — or `ANONYMISE`),
+retention window and tombstoning, so a re-created tenant id can never inherit old data. Export is
+fail-closed unless `holon.tenant.lifecycle.export-required=false`. Cache invalidation and status
+events are published **after commit** only. `TenantOffboardingReaper` resumes interrupted runs
+under a cluster-wide `JobLock`.
+
+### Stale provisioning recovery (`tenant-onboarding`)
+
+`StaleProvisioningReaper` recovers tenants stranded in PROVISIONING (a crash between
+PROVISIONING and ACTIVE used to strand them forever), and provisioning history is recorded per
+tenant.
+
+### Cross-instance cache invalidation
+
+`TenantCacheInvalidationPublisher` (default: local Spring events, with a startup warning) plus
+the Redis transport in `tenant-cache-redis`. Suspension and offboarding evict only after commit.
+
+---
+
+## 3. Billing & monetisation (`tenant-billing`)
+
+| Capability | Type(s) |
+|---|---|
+| Payment provider | `PaymentGateway` SPI + a clearly labelled sandbox implementation. No `PaymentGateway` bean exists unless `holon.tenant.billing.payment.sandbox-enabled=true`; otherwise every charge returns `NOT_CONFIGURED`. |
+| Webhooks | `PaymentWebhookService` — HMAC signature verification, persisted event-id de-duplication, safe to replay and out of order. Unverified or unknown events are refused; a blank secret refuses everything. |
+| Trials & proration | `SubscriptionLifecycleService.startTrial` / `changePlan`, `ProrationCalculator`. |
+| Dunning | `DunningService` + `DunningPolicy` — retry schedule (1d/3d/5d), grace period, suspension signal. |
+| Renewal / expiry | `SubscriptionRenewalJob`, `DunningJob`, `UsageReconciliationJob` — each requires a `JobLock` bean and can be disabled with `holon.tenant.billing.<job>.enabled=false`. |
+| Usage metering | `UsageMeteringService.record(...)`, `UsageInvoiceService.issueInvoice(tenantId, from, to)`; usage records carry an idempotency key. |
+| Tax & numbering | `TaxCalculator` (explicit rounding mode), `InvoiceNumberGenerator` (gap-free sequence). |
+| Pricing | `PlanPriceProvider` / `UsagePriceProvider` are application-supplied; their absence **fails** proration, renewal and usage invoicing instead of billing zero. |
+
+The existing subscription/invoice ledger API is unchanged; `markPastDue`, `reactivate` and
+`renewPeriod` were added as defaults.
+
+---
+
+## 4. Operations
+
+- **Health & metrics** — Actuator health indicators for the quota store and the distributed lock,
+  plus Micrometer metrics for quota usage, rate-limit rejections and audit entries. Per-tenant
+  Hikari pool metrics already existed.
+- **Audit hardening (`tenant-audit`)** — hash-chained entries with an integrity-verification API
+  (tamper evidence), JSONL/CSV export, a working bulk erasure path, retention
+  (`holon.tenant.audit.retention.enabled|interval-ms|period`, off by default) and a
+  `CriticalAuditNotifier` SPI (logging default) for CRITICAL entries.
+- **Atomic usage counters (`tenant-quotas`)** — a DB-backed ledger makes quota reserve/commit
+  safe under concurrency and across instances, with a reconciliation job
+  (`holon.tenant.quotas.reconciliation.enabled`). An app schema without `tenant_quota_usage`
+  fails closed.
+- **Rate limiting (`tenant-limits`)** — `RateLimitScope` TENANT / USER / IP via
+  `@RateLimit(scope = …)`; an unresolved subject falls back to the tenant bucket, never to a
+  bypass. `RateLimitExceptionHandler` turns a rejection into **429** with `Retry-After`,
+  `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`.
+- **Cluster-safe jobs** — `com.holonplatform.multitenant.job.JobLock` with a JDBC implementation
+  in `tenant-core` and a Redis implementation in `tenant-cache-redis`
+  (`holon.tenant.job-lock.type`). Every framework job takes the lock; `NoOpJobLock` is
+  single-JVM only and exists so jobs work out of the box.
+- **Cache invalidation broadcast** — Redis transport in `tenant-cache-redis` for cross-instance
+  invalidation.
+
+---
+
+## 5. Verification
+
+```bash
+mvn -B -ntp verify                 # unit suite (H2)
+mvn -B -ntp -Ppostgres-it verify   # same reactor + real PostgreSQL via Testcontainers
+```
+
+The `postgres-it` profile adds the Testcontainers/PostgreSQL test dependencies to every module
+and **fails the build at `validate` when no Docker daemon is reachable** — without that guard
+the `@Testcontainers(disabledWithoutDocker = true)` tests would silently skip and a green build
+would claim PostgreSQL coverage it never ran. CI runs both (`build` and `postgres` jobs).
+
+## 6. Known gaps
+
+- Global connection budget for per-tenant pools is still a startup warning, not a hard cap.
+- No health indicator for the tenant pool registry / migration state (needs a `tenant-data` read
+  API that does not exist yet).
+- `PlanCatalogue` is not yet wired into quota definition lookup (it changes the documented
+  fail-on-unknown-definition behaviour).
+- MFA step-up grants are per-JVM, and there is no TOTP replay protection within a time step.
+- No real payment-provider adapter ships; `PaymentWebhookEventParser` and the price providers
+  are application-supplied SPIs.
+- The datastore-backed identity stores (API keys, sessions, MFA, IdP) have unit coverage through
+  their in-memory twins only — no H2-backed integration test yet.

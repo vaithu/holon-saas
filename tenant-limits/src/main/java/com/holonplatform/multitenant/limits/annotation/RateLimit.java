@@ -44,5 +44,22 @@ public @interface RateLimit {
      * {@link com.holonplatform.multitenant.limits.TenantLimitKeys}.
      */
     String key();
+
+    /**
+     * What the limit is charged against inside the tenant: the tenant as a whole (default), the
+     * authenticated user, or the client IP address.
+     *
+     * <p>The {@link #key()} is still the configured key; the subject is encoded into a scoped key
+     * by {@link com.holonplatform.multitenant.limits.ScopedRateLimitKeys}, so no extra limit
+     * definition has to be registered per user or per IP.
+     *
+     * <p>When the subject cannot be resolved (no authenticated user, no servlet request bound to
+     * the thread), the call is charged to the tenant bucket instead — a missing subject never
+     * becomes a bypass. Resolve subjects with a
+     * {@link com.holonplatform.multitenant.limits.RateLimitSubjectResolver} bean; the default one
+     * reads Spring Security's {@code SecurityContextHolder} and the servlet request reflectively.
+     */
+    com.holonplatform.multitenant.limits.RateLimitScope scope()
+            default com.holonplatform.multitenant.limits.RateLimitScope.TENANT;
 }
 

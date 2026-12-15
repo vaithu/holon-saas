@@ -49,6 +49,17 @@
             <artifactId>spring-tx</artifactId>
             <optional>true</optional>
         </dependency>
+        <!--
+            tenant-core declares spring-boot-persistence as <optional>, so it does not reach this
+            module transitively. SignupEntityScanRegistrar references EntityScanPackages from that
+            artifact, so it must be on this module's own compile classpath; optional=true keeps it
+            from leaking to consumers that do not use JPA.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-persistence</artifactId>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>

@@ -1,2 +1,2 @@
 com.holonplatform.multitenant.admin.TenantAdminAutoConfiguration
-
+com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleAutoConfiguration

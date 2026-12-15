@@ -6,6 +6,7 @@ import com.holonplatform.multitenant.permissions.internal.PermissionAspect;
 import com.holonplatform.multitenant.permissions.internal.PermissionEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionDatastoreHelper;
 import com.holonplatform.multitenant.permissions.internal.VirtualThreadOptimizedTenantPermissionService;
+import com.holonplatform.multitenant.permissions.provisioning.DefaultPermissionProvisioner;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -66,6 +67,21 @@ class TenantPermissionAutoConfigurationTest {
                     assertThat(ctx.getBean(TenantPermissionService.class)).isSameAs(custom);
                     assertThat(ctx).doesNotHaveBean(VirtualThreadOptimizedTenantPermissionService.class);
                 });
+    }
+
+    @Test
+    @DisplayName("auto-config registers the onboarding permission provisioner")
+    void registersDefaultPermissionProvisioner() {
+        contextRunner.run(ctx ->
+                assertThat(ctx).hasSingleBean(DefaultPermissionProvisioner.class));
+    }
+
+    @Test
+    @DisplayName("plan-specific provisioning can be disabled by property")
+    void planProvisioningCanBeDisabledByProperty() {
+        contextRunner
+                .withPropertyValues("holon.tenant.permissions.plan-provisioning-enabled=false")
+                .run(ctx -> assertThat(ctx).doesNotHaveBean(DefaultPermissionProvisioner.class));
     }
 
     // ── Support ───────────────────────────────────────────────────────────────

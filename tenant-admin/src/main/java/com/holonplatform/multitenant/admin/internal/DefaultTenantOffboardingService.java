@@ -1,0 +1,698 @@
+package com.holonplatform.multitenant.admin.internal;
+
+import com.holonplatform.multitenant.CachingTenantDetailsLoader;
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantContextTemplate;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantDetailsLoader;
+import com.holonplatform.multitenant.TenantIdentifiers;
+import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.lifecycle.TenantDataAnonymizer;
+import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingException;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingReconciler;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
+import com.holonplatform.multitenant.admin.lifecycle.export.ExportResult;
+import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExportContext;
+import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExporter;
+import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
+import com.holonplatform.multitenant.admin.service.TenantDataPurger;
+import com.holonplatform.multitenant.event.TenantStatusChangedEvent;
+import com.holonplatform.multitenant.lifecycle.DataDisposition;
+import com.holonplatform.multitenant.lifecycle.ExportFormat;
+import com.holonplatform.multitenant.lifecycle.OffboardingStage;
+import com.holonplatform.multitenant.lifecycle.OffboardingState;
+import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleEvent;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
+import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * Default {@link TenantOffboardingService} / {@link TenantOffboardingReconciler}.
+ *
+ * <h2>Crash safety and idempotency</h2>
+ * <p>Every irreversible step is persisted before the next begins: the lifecycle record moves
+ * through {@link OffboardingStage} checkpoints ({@code REQUESTED -> EXPORTED -> TERMINATED ->
+ * DISPOSITION_APPLIED -> SCHEMA_DROPPED -> COMPLETED}). A crash between any two steps leaves a
+ * record the reconciler continues from; the steps themselves are written to tolerate being run
+ * twice (export overwrites its files, purgers/anonymisers are contractually idempotent, schema
+ * drop is {@code IF EXISTS}, eviction and tombstoning are no-ops when already applied).
+ *
+ * <h2>Transaction, platform scope and cache invalidation</h2>
+ * <p>The tenant registry lives in the platform schema. Every registry read/write runs inside
+ * {@link TenantContext#callInPlatformScope(Supplier)}; the write transactions are started
+ * programmatically <em>after</em> that scope is active (a transaction's connection is acquired
+ * when it begins — see {@code DatabaseTenantAdminService}'s Javadoc for the same pitfall).
+ * Cache invalidation, lifecycle events and status events are registered with
+ * {@link TransactionSynchronizationManager} so they fire only after the transaction commits:
+ * another instance or a concurrent request must never be told to reload state that then rolls
+ * back.
+ *
+ * <h2>Tenant-scoped steps</h2>
+ * <p>The export and anonymisation steps run with the tenant bound to {@link TenantContext}
+ * (and <em>outside</em> platform scope) so tenant-aware data access reaches the tenant's own
+ * schema. Purgers keep the existing {@link TenantDataPurger} convention of running in platform
+ * scope, matching {@code DatabaseTenantAdminService#delete}.
+ */
+public class DefaultTenantOffboardingService implements TenantOffboardingService, TenantOffboardingReconciler {
+
+	private static final Logger log = LoggerFactory.getLogger(DefaultTenantOffboardingService.class);
+
+	private final TenantLifecycleStore store;
+	private final TenantAdminAuthorizer authorizer;
+	private final ApplicationEventPublisher eventPublisher;
+	private final List<TenantDataExporter> exporters;
+	private final List<TenantDataPurger> purgers;
+	private final List<TenantDataAnonymizer> anonymizers;
+	private final TenantCacheInvalidationPublisher invalidationPublisher;
+	/** {@code null} when the data module is absent (shared-schema / no schema drop possible). */
+	private final TenantSchemaCleanup schemaCleanup;
+	private final Optional<TenantDetailsLoader> tenantDetailsLoader;
+	/** {@code null} when no transaction manager was supplied (unit tests): writes run unwrapped. */
+	private final TransactionTemplate transactionTemplate;
+	private final TenantLifecycleProperties properties;
+	private final Clock clock;
+
+	public DefaultTenantOffboardingService(TenantLifecycleStore store,
+			TenantAdminAuthorizer authorizer,
+			ApplicationEventPublisher eventPublisher,
+			List<TenantDataExporter> exporters,
+			List<TenantDataPurger> purgers,
+			List<TenantDataAnonymizer> anonymizers,
+			TenantCacheInvalidationPublisher invalidationPublisher,
+			TenantSchemaCleanup schemaCleanup,
+			Optional<TenantDetailsLoader> tenantDetailsLoader,
+			PlatformTransactionManager transactionManager,
+			TenantLifecycleProperties properties,
+			Clock clock) {
+		this.store = Objects.requireNonNull(store, "store must not be null");
+		this.authorizer = Objects.requireNonNull(authorizer, "authorizer must not be null");
+		this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
+		this.exporters = exporters == null ? List.of() : List.copyOf(exporters);
+		this.purgers = purgers == null ? List.of() : List.copyOf(purgers);
+		this.anonymizers = anonymizers == null ? List.of() : List.copyOf(anonymizers);
+		this.invalidationPublisher = invalidationPublisher != null
+				? invalidationPublisher
+				: (tenantId, reason) -> { };
+		this.schemaCleanup = schemaCleanup;
+		this.tenantDetailsLoader = tenantDetailsLoader != null ? tenantDetailsLoader : Optional.empty();
+		this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
+		this.properties = Objects.requireNonNull(properties, "properties must not be null");
+		this.clock = clock != null ? clock : Clock.systemUTC();
+	}
+
+	// -------------------------------------------------------------------------
+	// TenantOffboardingService (operator API, authorized)
+	// -------------------------------------------------------------------------
+
+	@Override
+	public TenantLifecycleSnapshot suspend(String tenantId, String reason) {
+		Objects.requireNonNull(tenantId, "tenantId must not be null");
+		validateTenantId(tenantId);
+		authorizer.authorize("offboard.suspend");
+		return inPlatformTransaction(() -> {
+			TenantDetails tenant = store.requireTenant(tenantId);
+			Optional<TenantLifecycleSnapshot> existingOpt = store.findSnapshot(tenantId);
+			if (existingOpt.isPresent()) {
+				OffboardingState state = existingOpt.get().state();
+				if (state == OffboardingState.SUSPENDING) {
+					return existingOpt.get();
+				}
+				if (state == OffboardingState.TERMINATING || state == OffboardingState.TERMINATED) {
+					throw new IllegalStateException("Tenant '" + tenantId + "' is " + state
+							+ " and cannot transition to SUSPENDING");
+				}
+			}
+			OffboardingState current = existingOpt.map(TenantLifecycleSnapshot::state).orElse(OffboardingState.ACTIVE);
+			current.transitionTo(OffboardingState.SUSPENDING);
+			Instant now = clock.instant();
+			TenantLifecycleSnapshot.Builder builder = existingOpt.map(TenantLifecycleSnapshot::toBuilder)
+					.orElseGet(() -> TenantLifecycleSnapshot.builder(tenantId, OffboardingState.ACTIVE)
+							.retention(properties.getDefaultRetention())
+							.disposition(properties.getDefaultDisposition())
+							.exportFormat(properties.getDefaultExportFormat()));
+			TenantLifecycleSnapshot next = builder
+					.state(OffboardingState.SUSPENDING)
+					.stage(OffboardingStage.REQUESTED)
+					.reason(reason)
+					.requestedAt(existingOpt.map(TenantLifecycleSnapshot::requestedAt)
+							.filter(Objects::nonNull).orElse(now))
+					.suspendedAt(now)
+					.failure(null)
+					.build();
+			TenantStatus previousStatus = tenant.status();
+			TenantLifecycleSnapshot saved = store.saveSnapshot(next);
+			afterCommit(() -> {
+				invalidateCaches(tenantId, "offboard-suspending");
+				publishLifecycleEvent(saved, previousStatus, TenantStatus.SUSPENDED,
+						TenantLifecycleEvent.Phase.SUSPENDING, detail("reason", saved.reason()));
+				notifyStatusChanged(tenantId, previousStatus, TenantStatus.SUSPENDED);
+			});
+			return saved;
+		});
+	}
+
+	@Override
+	public TenantLifecycleSnapshot terminate(TenantOffboardingRequest request) {
+		Objects.requireNonNull(request, "request must not be null");
+		validateTenantId(request.tenantId());
+		authorizer.authorize("offboard.terminate");
+		TenantLifecycleSnapshot snapshot = beginTermination(request);
+		return advanceTermination(snapshot, () -> true);
+	}
+
+	@Override
+	public TenantLifecycleSnapshot resume(String tenantId) {
+		Objects.requireNonNull(tenantId, "tenantId must not be null");
+		validateTenantId(tenantId);
+		authorizer.authorize("offboard.resume");
+		TenantLifecycleSnapshot snapshot = inPlatform(() -> store.findSnapshot(tenantId)
+				.orElseThrow(() -> new IllegalArgumentException(
+						"Tenant not found or has no lifecycle record: " + tenantId)));
+		if (snapshot.state() == OffboardingState.TERMINATING) {
+			return advanceTermination(snapshot, () -> true);
+		}
+		return snapshot;
+	}
+
+	@Override
+	public Optional<TenantLifecycleSnapshot> status(String tenantId) {
+		Objects.requireNonNull(tenantId, "tenantId must not be null");
+		authorizer.authorize("offboard.status");
+		return inPlatform(() -> store.findSnapshot(tenantId));
+	}
+
+	@Override
+	public boolean isTombstoned(String tenantId) {
+		Objects.requireNonNull(tenantId, "tenantId must not be null");
+		authorizer.authorize("offboard.isTombstoned");
+		return inPlatform(() -> store.findTenant(tenantId)
+				.map(TenantLifecycleAttributes::isTombstoned)
+				.orElse(false));
+	}
+
+	// -------------------------------------------------------------------------
+	// TenantOffboardingReconciler (system progression, no authorization)
+	// -------------------------------------------------------------------------
+
+	@Override
+	public int reconcile() {
+		return reconcile(() -> true);
+	}
+
+	@Override
+	public int reconcile(BooleanSupplier lockHeld) {
+		BooleanSupplier lease = lockHeld != null ? lockHeld : () -> true;
+		List<TenantLifecycleSnapshot> snapshots = inPlatform(store::findAllSnapshots);
+		Instant now = clock.instant();
+		int processed = 0;
+		for (TenantLifecycleSnapshot snapshot : snapshots) {
+			if (!lease.getAsBoolean()) {
+				log.warn("Offboarding job lock lease was lost — stopping reconciliation with work remaining");
+				break;
+			}
+			try {
+				if (snapshot.state() == OffboardingState.TERMINATING) {
+					advanceTermination(snapshot, lease);
+					processed++;
+				} else if (snapshot.state() == OffboardingState.TERMINATED
+						&& !snapshot.stage().isAtLeast(OffboardingStage.COMPLETED)
+						&& snapshot.purgeAfter() != null
+						&& !now.isBefore(snapshot.purgeAfter())) {
+					applyDisposition(snapshot, lease);
+					processed++;
+				}
+			} catch (RuntimeException e) {
+				log.error("Failed to reconcile tenant lifecycle for '{}' — leaving it for the next run",
+						snapshot.tenantId(), e);
+			}
+		}
+		return processed;
+	}
+
+	// -------------------------------------------------------------------------
+	// State machine progression
+	// -------------------------------------------------------------------------
+
+	private TenantLifecycleSnapshot beginTermination(TenantOffboardingRequest request) {
+		String tenantId = request.tenantId();
+		return inPlatformTransaction(() -> {
+			TenantDetails tenant = store.requireTenant(tenantId);
+			Optional<TenantLifecycleSnapshot> existingOpt = store.findSnapshot(tenantId);
+			if (existingOpt.isPresent()) {
+				OffboardingState existingState = existingOpt.get().state();
+				if (existingState == OffboardingState.TERMINATED
+						|| existingState == OffboardingState.TERMINATING) {
+					// Idempotent: already terminating/terminated; keep the recorded options.
+					return existingOpt.get();
+				}
+			}
+			OffboardingState current = existingOpt.map(TenantLifecycleSnapshot::state).orElse(OffboardingState.ACTIVE);
+			current.transitionTo(OffboardingState.TERMINATING);
+			Instant now = clock.instant();
+			TenantLifecycleSnapshot.Builder builder = existingOpt.map(TenantLifecycleSnapshot::toBuilder)
+					.orElseGet(() -> TenantLifecycleSnapshot.builder(tenantId, OffboardingState.ACTIVE)
+							.retention(properties.getDefaultRetention())
+							.disposition(properties.getDefaultDisposition())
+							.exportFormat(properties.getDefaultExportFormat()));
+			if (request.reason() != null) {
+				builder.reason(request.reason());
+			}
+			if (request.retention() != null) {
+				builder.retention(request.retention());
+			}
+			if (request.disposition() != null) {
+				builder.disposition(request.disposition());
+			}
+			if (request.exportFormat() != null) {
+				builder.exportFormat(request.exportFormat());
+			}
+			TenantLifecycleSnapshot next = builder
+					.state(OffboardingState.TERMINATING)
+					.stage(existingOpt.map(TenantLifecycleSnapshot::stage).orElse(OffboardingStage.REQUESTED))
+					.requestedAt(existingOpt.map(TenantLifecycleSnapshot::requestedAt)
+							.filter(Objects::nonNull).orElse(now))
+					.suspendedAt(existingOpt.map(TenantLifecycleSnapshot::suspendedAt)
+							.filter(Objects::nonNull).orElse(now))
+					.failure(null)
+					.build();
+			TenantStatus previousStatus = tenant.status();
+			TenantLifecycleSnapshot saved = store.saveSnapshot(next);
+			afterCommit(() -> {
+				invalidateCaches(tenantId, "offboard-terminating");
+				publishLifecycleEvent(saved, previousStatus, TenantStatus.SUSPENDED,
+						TenantLifecycleEvent.Phase.TERMINATING, detail("reason", saved.reason()));
+				notifyStatusChanged(tenantId, previousStatus, TenantStatus.SUSPENDED);
+			});
+			return saved;
+		});
+	}
+
+	private TenantLifecycleSnapshot advanceTermination(TenantLifecycleSnapshot snapshot, BooleanSupplier lockHeld) {
+		if (snapshot.state() == OffboardingState.TERMINATED) {
+			return snapshot;
+		}
+		if (snapshot.state() != OffboardingState.TERMINATING) {
+			throw new IllegalStateException("Cannot advance termination for tenant '" + snapshot.tenantId()
+					+ "' in state " + snapshot.state());
+		}
+		String tenantId = snapshot.tenantId();
+		TenantLifecycleSnapshot current = snapshot;
+
+		if (!current.stage().isAtLeast(OffboardingStage.EXPORTED)) {
+			if (!lockHeld.getAsBoolean()) {
+				throw new TenantOffboardingException(tenantId,
+						"Job lock lease lost before tenant data export — deferring termination");
+			}
+			TenantDetails tenant = inPlatform(() -> store.requireTenant(tenantId));
+			// current is reassigned further down, so the lambda needs its own effectively-final copy.
+			TenantLifecycleSnapshot exportTarget = current;
+			List<TenantDataExporter> matching = exporters.stream()
+					.filter(exporter -> exporter != null && exporter.format() == exportTarget.exportFormat())
+					.toList();
+			String exportPath = current.exportPath();
+			if (matching.isEmpty()) {
+				if (properties.isExportRequired()) {
+					throw new TenantOffboardingException(tenantId,
+							"No TenantDataExporter registered for format " + current.exportFormat()
+									+ " and holon.tenant.lifecycle.export-required is true (fail closed). "
+									+ "Register an exporter or explicitly opt out by setting "
+									+ "holon.tenant.lifecycle.export-required=false.");
+				}
+				log.warn("No TenantDataExporter registered for format {} and export-required=false — "
+						+ "terminating tenant '{}' without exporting its data", current.exportFormat(), tenantId);
+			} else {
+				exportPath = runExport(tenant, current, matching);
+			}
+			TenantLifecycleSnapshot exported = current.toBuilder()
+					.stage(OffboardingStage.EXPORTED)
+					.exportPath(exportPath)
+					.failure(null)
+					.build();
+			current = saveSnapshotInTransaction(exported, saved -> publishLifecycleEvent(saved,
+					TenantStatus.SUSPENDED, TenantStatus.SUSPENDED, TenantLifecycleEvent.Phase.EXPORTED,
+					detail("exportPath", saved.exportPath())));
+		}
+
+		if (!lockHeld.getAsBoolean()) {
+			throw new TenantOffboardingException(tenantId,
+					"Job lock lease lost before finalizing termination — deferring tombstone");
+		}
+		TenantDetails tenant = inPlatform(() -> store.requireTenant(tenantId));
+		Instant now = clock.instant();
+		TenantLifecycleSnapshot finalized = current.toBuilder()
+				.state(current.state().transitionTo(OffboardingState.TERMINATED))
+				.stage(OffboardingStage.TERMINATED)
+				.terminatedAt(now)
+				.tombstoned(true)
+				.tombstonedAt(now)
+				.purgeAfter(now.plus(current.retention()))
+				.failure(null)
+				.build();
+		TenantStatus previousStatus = tenant.status();
+		return saveSnapshotInTransaction(finalized, saved -> {
+			invalidateCaches(tenantId, "offboard-terminated");
+			publishLifecycleEvent(saved, previousStatus, TenantStatus.DELETED,
+					TenantLifecycleEvent.Phase.TERMINATED,
+					detail("disposition", saved.disposition().name()));
+			notifyStatusChanged(tenantId, previousStatus, TenantStatus.DELETED);
+		});
+	}
+
+	private TenantLifecycleSnapshot applyDisposition(TenantLifecycleSnapshot snapshot, BooleanSupplier lockHeld) {
+		String tenantId = snapshot.tenantId();
+		TenantLifecycleSnapshot current = snapshot;
+		try {
+			if (!current.stage().isAtLeast(OffboardingStage.DISPOSITION_APPLIED)) {
+				if (!lockHeld.getAsBoolean()) {
+					throw new TenantOffboardingException(tenantId,
+							"Job lock lease lost before data disposition — deferring");
+				}
+				if (current.disposition() == DataDisposition.DELETE) {
+					runPurgers(tenantId);
+					TenantLifecycleSnapshot applied = current.toBuilder()
+							.stage(OffboardingStage.DISPOSITION_APPLIED)
+							.failure(null)
+							.build();
+					current = saveSnapshotInTransaction(applied, saved -> publishLifecycleEvent(saved,
+							TenantStatus.DELETED, TenantStatus.DELETED, TenantLifecycleEvent.Phase.PURGED,
+							detail("disposition", "DELETE")));
+				} else {
+					TenantDetails tenant = inPlatform(() -> store.requireTenant(tenantId));
+					runAnonymisers(tenantId, tenant);
+					TenantLifecycleSnapshot applied = current.toBuilder()
+							.stage(OffboardingStage.DISPOSITION_APPLIED)
+							.failure(null)
+							.build();
+					current = saveSnapshotInTransaction(applied, saved -> publishLifecycleEvent(saved,
+							TenantStatus.DELETED, TenantStatus.DELETED, TenantLifecycleEvent.Phase.ANONYMISED,
+							detail("disposition", "ANONYMISE")));
+				}
+			}
+
+			if (current.disposition() == DataDisposition.DELETE
+					&& !current.stage().isAtLeast(OffboardingStage.SCHEMA_DROPPED)) {
+				if (!lockHeld.getAsBoolean()) {
+					throw new TenantOffboardingException(tenantId,
+							"Job lock lease lost before schema drop — deferring");
+				}
+				dropSchemaAndEvictPool(tenantId);
+				TenantLifecycleSnapshot dropped = current.toBuilder()
+						.stage(OffboardingStage.SCHEMA_DROPPED)
+						.failure(null)
+						.build();
+				current = saveSnapshotInTransaction(dropped, saved -> publishLifecycleEvent(saved,
+						TenantStatus.DELETED, TenantStatus.DELETED, TenantLifecycleEvent.Phase.SCHEMA_DROPPED,
+						Map.of()));
+			}
+
+			// Clearing cached pools is required for both dispositions; deletion's schema drop
+			// already evicted, but calling again is idempotent and covers a cleanup bean that
+			// only dropped the schema.
+			evictTenantPoolBestEffort(tenantId);
+
+			TenantLifecycleSnapshot completed = current.toBuilder()
+					.stage(OffboardingStage.COMPLETED)
+					.tombstoned(true)
+					.failure(null)
+					.build();
+			return saveScrubbedSnapshotInTransaction(completed, saved -> {
+				invalidateCaches(tenantId, "offboard-completed");
+				publishLifecycleEvent(saved, TenantStatus.DELETED, TenantStatus.DELETED,
+						TenantLifecycleEvent.Phase.COMPLETED,
+						detail("disposition", saved.disposition().name()));
+			});
+		} catch (RuntimeException e) {
+			recordFailure(current, e);
+			throw e;
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Steps
+	// -------------------------------------------------------------------------
+
+	private String runExport(TenantDetails tenant, TenantLifecycleSnapshot snapshot,
+			List<TenantDataExporter> matching) {
+		String tenantId = snapshot.tenantId();
+		Path root;
+		try {
+			root = Path.of(properties.getExportDirectory()).toAbsolutePath().normalize();
+		} catch (RuntimeException e) {
+			throw new TenantOffboardingException(tenantId,
+					"Invalid export directory '" + properties.getExportDirectory() + "'", e);
+		}
+		Path targetDirectory = root.resolve(tenantId).normalize();
+		if (!targetDirectory.startsWith(root)) {
+			throw new TenantOffboardingException(tenantId,
+					"Refusing to export tenant '" + tenantId + "' outside the configured export directory");
+		}
+		try {
+			Files.createDirectories(targetDirectory);
+		} catch (IOException e) {
+			throw new TenantOffboardingException(tenantId,
+					"Could not create tenant export directory " + targetDirectory, e);
+		}
+		TenantDataExportContext context = new TenantDataExportContext(tenantId, tenant, targetDirectory,
+				snapshot.exportFormat(),
+				snapshot.requestedAt() != null ? snapshot.requestedAt() : clock.instant());
+		long totalRows = 0;
+		for (TenantDataExporter exporter : matching) {
+			try {
+				// Bind the tenant (without platform scope) so exporters can read tenant-scoped
+				// tables through the tenant-aware DataSource.
+				ExportResult result = TenantContextTemplate.call(tenant, () -> {
+					try {
+						return exporter.export(context);
+					} catch (RuntimeException e) {
+						throw e;
+					} catch (Exception e) {
+						throw new TenantOffboardingException(tenantId,
+								"Tenant data export failed using " + exporter.getClass().getName(), e);
+					}
+				});
+				if (result != null) {
+					totalRows += result.rowCount();
+					log.info("Exported {} row(s) for tenant '{}' to {} ({})",
+							result.rowCount(), tenantId, result.outputPath(), result.format());
+				}
+			} catch (TenantOffboardingException e) {
+				throw e;
+			} catch (RuntimeException e) {
+				throw new TenantOffboardingException(tenantId,
+						"Tenant data export failed using " + exporter.getClass().getName(), e);
+			}
+		}
+		log.info("Tenant '{}' data export completed ({} row(s)) in {}", tenantId, totalRows, targetDirectory);
+		return targetDirectory.toString();
+	}
+
+	private void runPurgers(String tenantId) {
+		List<Throwable> failures = new ArrayList<>();
+		for (TenantDataPurger purger : purgers) {
+			if (purger == null) {
+				continue;
+			}
+			try {
+				TenantContext.runInPlatformScope(() -> purger.purge(tenantId));
+			} catch (RuntimeException e) {
+				failures.add(e);
+				log.error("TenantDataPurger '{}' failed to purge data for tenant '{}'",
+						purger.getClass().getName(), tenantId, e);
+			}
+		}
+		if (!failures.isEmpty()) {
+			TenantOffboardingException failure = new TenantOffboardingException(tenantId,
+					"Tenant data purge failed for " + failures.size() + " purger(s)", failures.get(0));
+			for (int i = 1; i < failures.size(); i++) {
+				failure.addSuppressed(failures.get(i));
+			}
+			throw failure;
+		}
+	}
+
+	private void runAnonymisers(String tenantId, TenantDetails tenant) {
+		List<Throwable> failures = new ArrayList<>();
+		for (TenantDataAnonymizer anonymizer : anonymizers) {
+			if (anonymizer == null) {
+				continue;
+			}
+			try {
+				TenantContextTemplate.run(tenant, () -> anonymizer.anonymise(tenantId));
+			} catch (RuntimeException e) {
+				failures.add(e);
+				log.error("TenantDataAnonymizer '{}' failed to anonymise tenant '{}'",
+						anonymizer.getClass().getName(), tenantId, e);
+			}
+		}
+		if (!failures.isEmpty()) {
+			TenantOffboardingException failure = new TenantOffboardingException(tenantId,
+					"Tenant data anonymisation failed for " + failures.size() + " anonymiser(s)", failures.get(0));
+			for (int i = 1; i < failures.size(); i++) {
+				failure.addSuppressed(failures.get(i));
+			}
+			throw failure;
+		}
+	}
+
+	private void dropSchemaAndEvictPool(String tenantId) {
+		if (schemaCleanup == null) {
+			log.warn("No TenantSchemaCleanup bean available — schema for tenant '{}' was NOT dropped "
+					+ "during offboarding (shared-schema deployment, or tenant-data/onboarding not on classpath)",
+					tenantId);
+			return;
+		}
+		try {
+			TenantContext.runInPlatformScope(() -> schemaCleanup.dropSchema(tenantId));
+		} catch (RuntimeException e) {
+			throw new TenantOffboardingException(tenantId,
+					"Failed to drop tenant schema for '" + tenantId + "'", e);
+		}
+	}
+
+	private void evictTenantPoolBestEffort(String tenantId) {
+		if (schemaCleanup == null) {
+			return;
+		}
+		try {
+			TenantContext.runInPlatformScope(() -> schemaCleanup.evictTenantPool(tenantId));
+		} catch (RuntimeException e) {
+			log.error("Failed to evict connection pool for tenant '{}'", tenantId, e);
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Persistence / notification helpers
+	// -------------------------------------------------------------------------
+
+	private TenantLifecycleSnapshot saveSnapshotInTransaction(TenantLifecycleSnapshot snapshot,
+			Consumer<TenantLifecycleSnapshot> afterCommitAction) {
+		return inPlatformTransaction(() -> {
+			TenantLifecycleSnapshot saved = store.saveSnapshot(snapshot);
+			if (afterCommitAction != null) {
+				afterCommit(() -> afterCommitAction.accept(saved));
+			}
+			return saved;
+		});
+	}
+
+	private TenantLifecycleSnapshot saveScrubbedSnapshotInTransaction(TenantLifecycleSnapshot snapshot,
+			Consumer<TenantLifecycleSnapshot> afterCommitAction) {
+		return inPlatformTransaction(() -> {
+			TenantLifecycleSnapshot saved = store.saveScrubbedSnapshot(snapshot);
+			if (afterCommitAction != null) {
+				afterCommit(() -> afterCommitAction.accept(saved));
+			}
+			return saved;
+		});
+	}
+
+	private void recordFailure(TenantLifecycleSnapshot snapshot, RuntimeException error) {
+		try {
+			String message = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+			TenantLifecycleSnapshot failed = snapshot.toBuilder().failure(message).build();
+			saveSnapshotInTransaction(failed, null);
+		} catch (RuntimeException saveEx) {
+			log.error("Could not record offboarding failure on tenant '{}'", snapshot.tenantId(), saveEx);
+		}
+	}
+
+	private void invalidateCaches(String tenantId, String reason) {
+		tenantDetailsLoader.filter(CachingTenantDetailsLoader.class::isInstance)
+				.map(CachingTenantDetailsLoader.class::cast)
+				.ifPresent(cache -> cache.invalidate(tenantId));
+		try {
+			invalidationPublisher.publishInvalidation(tenantId, reason);
+		} catch (RuntimeException e) {
+			log.error("Failed to publish tenant cache invalidation for '{}' ({})", tenantId, reason, e);
+		}
+	}
+
+	private void publishLifecycleEvent(TenantLifecycleSnapshot snapshot, TenantStatus previousStatus,
+			TenantStatus newStatus, TenantLifecycleEvent.Phase phase, Map<String, String> details) {
+		try {
+			eventPublisher.publishEvent(new TenantLifecycleEvent(this, snapshot.tenantId(), phase,
+					previousStatus, newStatus, details, clock.instant()));
+		} catch (RuntimeException e) {
+			log.error("Failed to publish TenantLifecycleEvent ({}) for tenant '{}'",
+					phase, snapshot.tenantId(), e);
+		}
+	}
+
+	private void notifyStatusChanged(String tenantId, TenantStatus previous, TenantStatus next) {
+		if (previous == next) {
+			return;
+		}
+		try {
+			eventPublisher.publishEvent(new TenantStatusChangedEvent(this, tenantId, previous, next));
+		} catch (RuntimeException e) {
+			log.error("Failed to publish TenantStatusChangedEvent for tenant '{}' ({} -> {})",
+					tenantId, previous, next, e);
+		}
+	}
+
+	private static Map<String, String> detail(String key, String value) {
+		return value == null ? Map.of() : Map.of(key, value);
+	}
+
+	private static void validateTenantId(String tenantId) {
+		if (!TenantIdentifiers.isValid(tenantId)) {
+			throw new IllegalArgumentException("Invalid tenant identifier '" + tenantId + "' — must be "
+					+ TenantIdentifiers.RULE_DESCRIPTION);
+		}
+	}
+
+	private <T> T inPlatform(Supplier<T> action) {
+		return TenantContext.callInPlatformScope(action);
+	}
+
+	/**
+	 * Runs {@code action} in platform scope, in a transaction that begins after the scope is
+	 * active. Without a transaction manager the action runs unwrapped (unit tests).
+	 */
+	private <T> T inPlatformTransaction(Supplier<T> action) {
+		return TenantContext.callInPlatformScope(() -> transactionTemplate != null
+				? transactionTemplate.execute(status -> action.get())
+				: action.get());
+	}
+
+	/**
+	 * Runs {@code action} after the surrounding transaction commits, or immediately when no
+	 * transaction synchronization is active.
+	 */
+	private static void afterCommit(Runnable action) {
+		if (TransactionSynchronizationManager.isSynchronizationActive()) {
+			TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+				@Override
+				public void afterCommit() {
+					action.run();
+				}
+			});
+		} else {
+			action.run();
+		}
+	}
+}

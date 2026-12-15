@@ -6,12 +6,16 @@ import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.permissions.internal.TenantCustomRoleEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionOverrideEntity;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
+import com.holonplatform.multitenant.permissions.audit.AuditActors;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeEvent;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeType;
 import com.holonplatform.multitenant.permissions.internal.TenantRoleManagementDatastoreHelper;
 import com.holonplatform.multitenant.permissions.view.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cache.Cache;
 import org.springframework.cache.caffeine.CaffeineCache;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,6 +36,8 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     private final ViewRegistry viewRegistry;
     private final SystemDefaultPermissionRegistry defaultPermissionRegistry;
     private final TenantUserRoleResolver tenantUserRoleResolver;
+    /** Null in unit tests / legacy wiring: access-change events are simply not published then. */
+    private final ApplicationEventPublisher eventPublisher;
 
     /** Name of {@link #permissionEvaluationCache}, for logging/metrics correlation. */
     public static final String CACHE_NAME = "tenantPermissionEvaluation";
@@ -49,7 +55,7 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
             SystemDefaultPermissionRegistry defaultPermissionRegistry,
             TenantUserRoleResolver tenantUserRoleResolver) {
         this(datastoreHelper, viewRegistry, defaultPermissionRegistry, tenantUserRoleResolver,
-                defaultPermissionEvaluationCache());
+                defaultPermissionEvaluationCache(), null);
     }
 
     /**
@@ -63,11 +69,41 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
             SystemDefaultPermissionRegistry defaultPermissionRegistry,
             TenantUserRoleResolver tenantUserRoleResolver,
             Cache permissionEvaluationCache) {
+        this(datastoreHelper, viewRegistry, defaultPermissionRegistry, tenantUserRoleResolver,
+                permissionEvaluationCache, null);
+    }
+
+    /**
+     * Creates a new service that publishes access-change events through the supplied
+     * {@link ApplicationEventPublisher} (used by auto-configuration so role/permission changes can
+     * be audited).
+     */
+    public DefaultTenantRoleManagementService(
+            TenantRoleManagementDatastoreHelper datastoreHelper,
+            ViewRegistry viewRegistry,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ApplicationEventPublisher eventPublisher) {
+        this(datastoreHelper, viewRegistry, defaultPermissionRegistry, tenantUserRoleResolver,
+                defaultPermissionEvaluationCache(), eventPublisher);
+    }
+
+    /**
+     * Creates a new service with an explicit cache and event publisher.
+     */
+    public DefaultTenantRoleManagementService(
+            TenantRoleManagementDatastoreHelper datastoreHelper,
+            ViewRegistry viewRegistry,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            Cache permissionEvaluationCache,
+            ApplicationEventPublisher eventPublisher) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.viewRegistry = Objects.requireNonNull(viewRegistry, "viewRegistry must not be null");
         this.defaultPermissionRegistry = Objects.requireNonNull(defaultPermissionRegistry, "defaultPermissionRegistry must not be null");
         this.tenantUserRoleResolver = Objects.requireNonNull(tenantUserRoleResolver, "tenantUserRoleResolver must not be null");
         this.permissionEvaluationCache = Objects.requireNonNull(permissionEvaluationCache, "permissionEvaluationCache must not be null");
+        this.eventPublisher = eventPublisher;
     }
 
     private static Cache defaultPermissionEvaluationCache() {
@@ -125,6 +161,9 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
 
         // If base role is specified, copy any active overrides or inherit from base
         invalidateCache(tenantId, normalizedRole);
+        publishAccessChange(tenantId, TenantAccessChangeType.ROLE_CREATED, normalizedRole,
+                "Created custom role '" + normalizedRole + "'"
+                        + (entity.getBaseRole() != null ? " based on '" + entity.getBaseRole() + "'" : ""));
 
         return new RoleDefinition(entity.getRoleName(), entity.getDisplayName(), entity.getDescription(), false, entity.getBaseRole());
     }
@@ -140,6 +179,8 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
         datastoreHelper.deleteCustomRole(tenantId, normalizedRole);
         invalidateCache(tenantId, normalizedRole);
+        publishAccessChange(tenantId, TenantAccessChangeType.ROLE_DELETED, normalizedRole,
+                "Deleted custom role '" + normalizedRole + "'");
     }
 
     @Override
@@ -222,6 +263,8 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
         invalidateCache(tenantId, normalizedRole);
         log.info("Set permission override for tenant='{}', role='{}', view='{}', action='{}' to {}",
                 tenantId, normalizedRole, viewId, normalizedAction, allowed);
+        publishAccessChange(tenantId, TenantAccessChangeType.ROLE_OVERRIDE_CHANGED, normalizedRole,
+                "Set permission override " + viewId + ":" + normalizedAction + " to " + allowed);
     }
 
     @Override
@@ -237,6 +280,8 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
         datastoreHelper.deleteOverridesByView(tenantId, normalizedRole, viewId);
         invalidateCache(tenantId, normalizedRole);
         log.info("Reset view '{}' permissions to default for tenant='{}', role='{}'", viewId, tenantId, normalizedRole);
+        publishAccessChange(tenantId, TenantAccessChangeType.ROLE_VIEW_RESET, normalizedRole,
+                "Reset view '" + viewId + "' permissions to default");
     }
 
     @Override
@@ -251,6 +296,8 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
         datastoreHelper.deleteOverridesByRole(tenantId, normalizedRole);
         invalidateCache(tenantId, normalizedRole);
         log.info("Reset entire role '{}' to system default for tenant='{}'", normalizedRole, tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.ROLE_RESET, normalizedRole,
+                "Reset entire role '" + normalizedRole + "' to system default");
     }
 
     @Override
@@ -365,6 +412,23 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
             nativeCache.asMap().keySet().removeIf(key -> key instanceof String s && s.startsWith(prefix));
         } else {
             permissionEvaluationCache.clear();
+        }
+    }
+
+    /**
+     * Publishes a {@link TenantAccessChangeEvent} for audit listeners. Best-effort: a listener
+     * failure must not roll back a role/permission change that already succeeded.
+     */
+    private void publishAccessChange(String tenantId, TenantAccessChangeType type,
+                                     String subject, String detail) {
+        if (eventPublisher == null) {
+            return;
+        }
+        try {
+            eventPublisher.publishEvent(new TenantAccessChangeEvent(
+                    this, tenantId, type, subject, detail, AuditActors.currentActor()));
+        } catch (RuntimeException e) {
+            log.warn("Failed to publish access-change event {} for tenant '{}'", type, tenantId, e);
         }
     }
 

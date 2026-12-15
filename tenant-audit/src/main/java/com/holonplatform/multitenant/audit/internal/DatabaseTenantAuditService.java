@@ -3,11 +3,15 @@ package com.holonplatform.multitenant.audit.internal;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.audit.AuditAction;
 import com.holonplatform.multitenant.audit.AuditEntry;
+import com.holonplatform.multitenant.audit.AuditHashChain;
+import com.holonplatform.multitenant.audit.AuditMetricsRecorder;
 import com.holonplatform.multitenant.audit.AuditSeverity;
+import com.holonplatform.multitenant.audit.CriticalAuditNotifier;
 import com.holonplatform.multitenant.audit.TenantAuditService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -56,9 +60,26 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     private static final Logger log = LoggerFactory.getLogger(DatabaseTenantAuditService.class);
 
     private final AuditEntryDatastoreHelper datastoreHelper;
+    private final CriticalAuditNotifier criticalAuditNotifier;
+    private final AuditMetricsRecorder metricsRecorder;
 
+    /**
+     * Keeps the original single-argument constructor: it is used by existing callers and tests
+     * and wires the logging notifier plus no-op metrics, i.e. the same defaults the
+     * auto-configuration applies when no custom beans exist.
+     */
     public DatabaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper) {
+        this(datastoreHelper, new LoggingCriticalAuditNotifier(), AuditMetricsRecorder.noop());
+    }
+
+    @Autowired
+    public DatabaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper,
+                                      CriticalAuditNotifier criticalAuditNotifier,
+                                      AuditMetricsRecorder metricsRecorder) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
+        this.criticalAuditNotifier = criticalAuditNotifier != null
+                ? criticalAuditNotifier : new LoggingCriticalAuditNotifier();
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : AuditMetricsRecorder.noop();
     }
 
     // -- Recording ---------------------------------------------------------
@@ -81,9 +102,43 @@ public class DatabaseTenantAuditService implements TenantAuditService {
             entry.setCreatedAt(Instant.now());
         }
 
+        // Hash chain: link to the newest hashed entry of this tenant (or GENESIS). The hash is
+        // computed before insert because the row is immutable once persisted — an UPDATE is
+        // refused by AuditEntry's @PreUpdate guard.
+        String previousHash = datastoreHelper.findLatestEntryHash(entry.getTenantId())
+                .orElse(AuditHashChain.GENESIS);
+        entry.setPreviousHash(previousHash);
+        entry.setEntryHash(AuditHashChain.computeHash(entry, previousHash));
+
         datastoreHelper.save(entry);
+        recordMetrics(entry);
+        if (entry.getSeverity() == AuditSeverity.CRITICAL) {
+            notifyCritical(entry);
+        }
         log.debug("Audit [{}] {} by '{}': {}",
                 entry.getTenantId(), entry.getAction(), entry.getActor(), entry.getDescription());
+    }
+
+    private void recordMetrics(AuditEntry entry) {
+        try {
+            metricsRecorder.recordEntry(entry);
+        } catch (RuntimeException e) {
+            // Metrics are an observation aid; they must never fail an audit write.
+            log.warn("Could not record audit metric for tenant '{}' action '{}': {}",
+                    entry.getTenantId(), entry.getAction(), e.getMessage());
+        }
+    }
+
+    private void notifyCritical(AuditEntry entry) {
+        try {
+            criticalAuditNotifier.onCriticalEntry(entry);
+        } catch (RuntimeException e) {
+            // The audit row is already persisted (and joins the caller's transaction). An
+            // unreachable pager must not roll back the record it was supposed to alert about.
+            log.error("Critical audit notifier failed for tenant '{}' action '{}' — the audit "
+                            + "entry itself was written",
+                    entry.getTenantId(), entry.getAction(), e);
+        }
     }
 
     /**

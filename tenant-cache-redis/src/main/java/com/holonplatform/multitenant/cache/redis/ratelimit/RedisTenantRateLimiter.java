@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.cache.redis.ratelimit;
 
+import com.holonplatform.multitenant.limits.ScopedRateLimitKeys;
 import com.holonplatform.multitenant.limits.TenantRateLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -124,7 +125,7 @@ public class RedisTenantRateLimiter implements TenantRateLimiter {
     public boolean tryAcquire(String tenantId, String key) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(key,      "key must not be null");
-        LimitDefinition def = definitions.get(key);
+        LimitDefinition def = lookupDefinition(key);
         if (def == null) {
             // Never throw on the request path: a typo in an @RateLimit key would otherwise
             // surface as an HTTP 500. Deny by default, matching TokenBucketRateLimiter.
@@ -164,7 +165,7 @@ public class RedisTenantRateLimiter implements TenantRateLimiter {
     public long remaining(String tenantId, String key) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(key,      "key must not be null");
-        LimitDefinition def = definitions.get(key);
+        LimitDefinition def = lookupDefinition(key);
         if (def == null) {
             return denyUnknownKeys ? 0L : Long.MAX_VALUE;
         }
@@ -179,13 +180,29 @@ public class RedisTenantRateLimiter implements TenantRateLimiter {
     // ── Internals ─────────────────────────────────────────────────────────────
 
     private LimitDefinition requireDefinition(String key) {
-        LimitDefinition def = definitions.get(key);
+        LimitDefinition def = lookupDefinition(key);
         if (def == null) {
             throw new IllegalArgumentException(
-                    "No LimitDefinition registered for key '" + key + "'. "
+                    "No LimitDefinition registered for key '" + ScopedRateLimitKeys.baseKey(key) + "'. "
                     + "Call registerDefinition() or use the auto-configuration's default keys.");
         }
         return def;
+    }
+
+    /**
+     * Resolves the definition for a request key, stripping a per-user / per-IP scope suffix
+     * ({@code api.requests#user:alice}) when the exact key has no definition of its own — the
+     * definition is registered once on the base key. Kept identical to
+     * {@code TokenBucketRateLimiter#lookupDefinition} so swapping implementations never changes
+     * which limits apply.
+     */
+    private LimitDefinition lookupDefinition(String key) {
+        LimitDefinition def = definitions.get(key);
+        if (def != null) {
+            return def;
+        }
+        String baseKey = ScopedRateLimitKeys.baseKey(key);
+        return baseKey.equals(key) ? null : definitions.get(baseKey);
     }
 
     private static String redisKey(String tenantId, String key) {

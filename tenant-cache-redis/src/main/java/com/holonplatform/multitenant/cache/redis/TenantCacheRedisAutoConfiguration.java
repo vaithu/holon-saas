@@ -2,7 +2,13 @@ package com.holonplatform.multitenant.cache.redis;
 
 import com.holonplatform.multitenant.CachingTenantDetailsLoader;
 import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
+import com.holonplatform.multitenant.cache.redis.invalidation.RedisCacheInvalidationBroadcaster;
+import com.holonplatform.multitenant.cache.redis.invalidation.RedisCacheInvalidationTransport;
+import com.holonplatform.multitenant.cache.redis.job.RedisJobLock;
+import com.holonplatform.multitenant.cache.redis.job.RedisJobLockHealthIndicator;
 import com.holonplatform.multitenant.config.TenantProperties;
+import com.holonplatform.multitenant.job.JobLock;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
@@ -16,6 +22,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.serializer.Jackson2JsonRedisSerializer;
 import org.springframework.data.redis.serializer.RedisSerializationContext;
 
@@ -51,8 +58,15 @@ import java.time.Duration;
  * entirely inert — the per-JVM Caffeine cache remains the default.
  */
 @AutoConfiguration
-@org.springframework.boot.autoconfigure.AutoConfigureBefore(
-		name = "com.holonplatform.multitenant.onboarding.config.TenantOnboardingAutoConfiguration")
+// Also runs before the framework's local defaults for job locking and cache-invalidation
+// broadcast: both fall back to a single-JVM implementation via @ConditionalOnMissingBean, and
+// @ConditionalOnBean is evaluated in auto-configuration order, so a Redis-backed bean registered
+// here only wins if this configuration is processed first. Without that, a clustered deployment
+// would silently keep the local no-op lock and the local-only broadcaster.
+@org.springframework.boot.autoconfigure.AutoConfigureBefore(name = {
+		"com.holonplatform.multitenant.onboarding.config.TenantOnboardingAutoConfiguration",
+		"com.holonplatform.multitenant.job.JobLockAutoConfiguration",
+		"com.holonplatform.multitenant.cache.CacheInvalidationAutoConfiguration" })
 // @ConditionalOnBean is evaluated in auto-configuration order, so without this the condition is
 // assessed before Spring Boot has contributed the RedisConnectionFactory and always sees nothing
 // — leaving the per-JVM cache in place in exactly the deployments that needed the shared one.
@@ -98,5 +112,73 @@ public class TenantCacheRedisAutoConfiguration {
 		return JsonMapper.builder()
 				.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
 				.build();
+	}
+
+	// ── Distributed job lock ─────────────────────────────────────────────────
+
+	/**
+	 * Registers the Redis-backed {@link JobLock}. {@code @ConditionalOnMissingBean(JobLock.class)}
+	 * is what makes this a replacement rather than a second lock: this configuration is ordered
+	 * before {@code JobLockAutoConfiguration}, whose {@code NoOpJobLock} backs off as soon as
+	 * this bean exists. Only active when a {@code StringRedisTemplate} bean is present, so a
+	 * deployment without Redis keeps the documented single-instance default.
+	 */
+	@Bean
+	@ConditionalOnBean(StringRedisTemplate.class)
+	@ConditionalOnMissingBean(JobLock.class)
+	public RedisJobLock redisJobLock(StringRedisTemplate redisTemplate) {
+		return new RedisJobLock(redisTemplate);
+	}
+
+	// ── Cache invalidation broadcast ─────────────────────────────────────────
+
+	/**
+	 * Redis pub/sub transport for cache invalidations. Exposed as a separate bean so its
+	 * subscriber container is closed with the application context
+	 * ({@link RedisCacheInvalidationTransport#destroy()}).
+	 */
+	@Bean
+	@ConditionalOnBean(StringRedisTemplate.class)
+	@ConditionalOnMissingBean(RedisCacheInvalidationTransport.class)
+	public RedisCacheInvalidationTransport cacheInvalidationTransport(StringRedisTemplate redisTemplate) {
+		return new RedisCacheInvalidationTransport(redisTemplate);
+	}
+
+	/**
+	 * Replaces the local-only broadcaster from {@code CacheInvalidationAutoConfiguration} (this
+	 * configuration is ordered before it) so an eviction performed on one instance reaches the
+	 * caches of all of them.
+	 */
+	@Bean
+	@ConditionalOnBean(StringRedisTemplate.class)
+	@ConditionalOnMissingBean(CacheInvalidationBroadcaster.class)
+	public CacheInvalidationBroadcaster cacheInvalidationBroadcaster(
+			RedisCacheInvalidationTransport cacheInvalidationTransport) {
+		return new RedisCacheInvalidationBroadcaster(cacheInvalidationTransport);
+	}
+
+	// ── Health (optional) ─────────────────────────────────────────────────────
+
+	/**
+	 * Isolated in its own nested configuration class gated by {@code @ConditionalOnClass} at the
+	 * class level, so that {@code org.springframework.boot.health.contributor.HealthIndicator} is
+	 * never resolved when Spring Boot Actuator's health module is not on the classpath — this
+	 * class (and therefore the cache and the job lock) still loads without it.
+	 *
+	 * <p>Conditional on {@link RedisJobLock}: the indicator probes Redis, which is the lock store
+	 * only when the Redis lock is the active one. A JDBC lock store is covered by Spring Boot's
+	 * standard {@code db} health indicator on the same DataSource.
+	 */
+	@org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
+	@org.springframework.boot.autoconfigure.condition.ConditionalOnClass(
+			name = "org.springframework.boot.health.contributor.HealthIndicator")
+	static class RedisJobLockHealthConfiguration {
+
+		@Bean
+		@ConditionalOnBean(RedisJobLock.class)
+		@ConditionalOnMissingBean(RedisJobLockHealthIndicator.class)
+		public RedisJobLockHealthIndicator redisJobLockHealthIndicator(StringRedisTemplate redisTemplate) {
+			return new RedisJobLockHealthIndicator(redisTemplate);
+		}
 	}
 }

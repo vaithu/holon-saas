@@ -17,6 +17,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -42,11 +43,19 @@ public class DatabaseTenantUserService implements TenantUserService {
 
     private static final Logger log = LoggerFactory.getLogger(DatabaseTenantUserService.class);
 
+    /** Default number of consecutive failed logins before an account is locked. */
+    public static final int DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS = 5;
+
+    /** Default lockout duration after too many failed logins. */
+    public static final Duration DEFAULT_LOCKOUT_DURATION = Duration.ofMinutes(15);
+
     private final TenantUserDatastoreHelper datastoreHelper;
     private final TenantPermissionService permissionService;
+    private final int maxFailedLoginAttempts;
+    private final Duration lockoutDuration;
 
     public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper) {
-        this(datastoreHelper, null);
+        this(datastoreHelper, null, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION);
     }
 
     /**
@@ -55,8 +64,29 @@ public class DatabaseTenantUserService implements TenantUserService {
      */
     public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
             TenantPermissionService permissionService) {
+        this(datastoreHelper, permissionService, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION);
+    }
+
+    /**
+     * Creates the service with explicit login-lockout configuration.
+     *
+     * @param maxFailedLoginAttempts consecutive failures that trigger a lockout; must be positive
+     * @param lockoutDuration        how long the account stays locked; must be positive
+     */
+    public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
+            TenantPermissionService permissionService,
+            int maxFailedLoginAttempts,
+            Duration lockoutDuration) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.permissionService = permissionService;
+        if (maxFailedLoginAttempts <= 0) {
+            throw new IllegalArgumentException("maxFailedLoginAttempts must be positive");
+        }
+        if (lockoutDuration == null || lockoutDuration.isZero() || lockoutDuration.isNegative()) {
+            throw new IllegalArgumentException("lockoutDuration must be positive");
+        }
+        this.maxFailedLoginAttempts = maxFailedLoginAttempts;
+        this.lockoutDuration = lockoutDuration;
     }
 
     // -- Write -----------------------------------------------------------------
@@ -120,7 +150,10 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         TenantUser.Builder builder = TenantUser.builder(userId, tenantId, normalizeEmail(email))
                 .role(role)
-                .status(TenantUserStatus.ACTIVE);
+                .status(TenantUserStatus.ACTIVE)
+                // Accepting a valid, single-use invitation (or the signup bootstrap path) proves
+                // control of the email address, so the membership starts out verified.
+                .emailVerified(true);
         if (attributes != null) {
             attributes.forEach((k, v) -> {
                 if (k != null && v != null) {
@@ -244,9 +277,87 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         findById(tenantId, userId).ifPresent(user -> {
             user.setLastLoginAt(Instant.now());
+            // A successful login clears the consecutive-failure counter and any lockout marker.
+            user.setFailedLoginAttempts(0);
+            user.setLockedUntil(null);
             datastoreHelper.save(user);
             log.debug("Recorded login for user '{}' in tenant '{}'", userId, tenantId);
         });
+    }
+
+    @Override
+    @Transactional
+    public void recordFailedLogin(String tenantId, String email) {
+        // Deliberately NOT @RequiresPermission-gated: this runs on the failed-authentication path
+        // before any principal is authenticated, and must never throw for an unknown account.
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(email, "email must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, normalizeEmail(email))
+                .filter(user -> user.getStatus() != TenantUserStatus.REMOVED)
+                .ifPresent(user -> {
+                    Instant now = Instant.now();
+                    if (user.isLockedAt(now)) {
+                        // Already locked: keep the existing lock expiry, do not extend it on every
+                        // further failure (which would let an attacker extend a lock indefinitely).
+                        return;
+                    }
+                    int attempts = user.getFailedLoginAttempts() + 1;
+                    user.setFailedLoginAttempts(attempts);
+                    if (attempts >= maxFailedLoginAttempts) {
+                        user.setLockedUntil(now.plus(lockoutDuration));
+                        log.warn("Locked user '{}' in tenant '{}' until {} after {} failed login attempts",
+                                user.getUserId(), tenantId, user.getLockedUntil(), attempts);
+                    }
+                    datastoreHelper.save(user);
+                });
+    }
+
+    @Override
+    @Transactional
+    public void markEmailVerified(String tenantId, String email) {
+        // Deliberately NOT @RequiresPermission-gated: email verification is proved by a single-use
+        // token, not by an authenticated principal.
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(email, "email must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        TenantUser user = datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, normalizeEmail(email))
+                .filter(candidate -> candidate.getStatus() != TenantUserStatus.REMOVED)
+                .orElseThrow(() -> new TenantUserException(
+                        "User with email '" + email + "' not found in tenant '" + tenantId + "'",
+                        tenantId, null));
+        if (!user.isEmailVerified()) {
+            user.setEmailVerified(true);
+            datastoreHelper.save(user);
+            log.info("Email verified for user '{}' in tenant '{}'", user.getUserId(), tenantId);
+        }
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public boolean isEmailVerified(String tenantId, String email) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(email, "email must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, normalizeEmail(email))
+                .filter(user -> user.getStatus() != TenantUserStatus.REMOVED)
+                .map(TenantUser::isEmailVerified)
+                .orElse(false);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public boolean isLocked(String tenantId, String email) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(email, "email must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        Instant now = Instant.now();
+        return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, normalizeEmail(email))
+                .filter(user -> user.getStatus() != TenantUserStatus.REMOVED)
+                .map(user -> user.isLockedAt(now))
+                .orElse(false);
     }
 
     // -- Read ------------------------------------------------------------------

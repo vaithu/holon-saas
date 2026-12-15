@@ -39,6 +39,27 @@
     <properties>
         <holon-multi-tenancy.version>1.0.0</holon-multi-tenancy.version>
         <holon-core.version>12.0.0</holon-core.version>
+
+        <!--
+            Repeated here instead of being inherited from the root POM.
+
+            A consumer imports THIS pom as a BOM. Every version this BOM pins is a version the
+            framework was actually built and tested against, so a consumer must resolve exactly
+            the same artifacts — if the pins lived only in the root POM, an import of this BOM
+            would fall back to whatever spring-boot-dependencies manages (a newer Flyway, a
+            different H2, an AssertJ with changed assertions) and the consumer would run a
+            combination nobody ever tested.
+        -->
+        <spring-boot.version>4.1.0</spring-boot.version>
+        <spring-security.version>7.1.0</spring-security.version>
+        <flyway.version>11.4.0</flyway.version>
+        <h2.version>2.4.240</h2.version>
+        <assertj.version>3.27.7</assertj.version>
+        <logback.version>1.5.34</logback.version>
+        <snakeyaml.version>2.6</snakeyaml.version>
+        <commons-lang3.version>3.20.0</commons-lang3.version>
+        <logstash-logback-encoder.version>8.0</logstash-logback-encoder.version>
+        <caffeine.version>3.1.8</caffeine.version>
     </properties>
 
     <dependencyManagement>
@@ -82,6 +103,74 @@
                 <version>${holon-core.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+
+            <!--
+                Spring Security BOM — the reactor pins 7.1.0 explicitly as a CVE override.
+                Re-exported so a consumer importing only this BOM gets the same Spring Security
+                the framework's filter chain was tested against.
+            -->
+            <dependency>
+                <groupId>org.springframework.security</groupId>
+                <artifactId>spring-security-bom</artifactId>
+                <version>${spring-security.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!--
+                Third-party versions the reactor pins on top of spring-boot-dependencies.
+                Direct entries here win over the imported BOMs, exactly as they do in the root
+                POM, so the versions a consumer resolves match the ones this framework is
+                tested against. The Flyway pair matters most: flyway-core and
+                flyway-database-postgresql MUST be the same version (mixing them fails at
+                runtime with NoSuchMethodError: PluginRegister.getExact(Class) — see the root
+                POM for the full story).
+            -->
+            <dependency>
+                <groupId>org.flywaydb</groupId>
+                <artifactId>flyway-core</artifactId>
+                <version>${flyway.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.flywaydb</groupId>
+                <artifactId>flyway-database-postgresql</artifactId>
+                <version>${flyway.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.h2database</groupId>
+                <artifactId>h2</artifactId>
+                <version>${h2.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.assertj</groupId>
+                <artifactId>assertj-core</artifactId>
+                <version>${assertj.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>ch.qos.logback</groupId>
+                <artifactId>logback-classic</artifactId>
+                <version>${logback.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.yaml</groupId>
+                <artifactId>snakeyaml</artifactId>
+                <version>${snakeyaml.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-lang3</artifactId>
+                <version>${commons-lang3.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>net.logstash.logback</groupId>
+                <artifactId>logstash-logback-encoder</artifactId>
+                <version>${logstash-logback-encoder.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.github.ben-manes.caffeine</groupId>
+                <artifactId>caffeine</artifactId>
+                <version>${caffeine.version}</version>
             </dependency>
 
             <!--  Holon SaaS modules  -->

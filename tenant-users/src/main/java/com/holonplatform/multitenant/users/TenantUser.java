@@ -51,6 +51,18 @@ public class TenantUser {
     @Column(name = "last_login_at")
     private Instant lastLoginAt;
 
+    /** Whether the user's email address has been verified. Defaults to {@code false}. */
+    @Column(name = "email_verified", nullable = false)
+    private boolean emailVerified = false;
+
+    /** Consecutive failed login attempts since the last successful login. Defaults to {@code 0}. */
+    @Column(name = "failed_login_attempts", nullable = false)
+    private int failedLoginAttempts = 0;
+
+    /** When the account is locked until after too many failed logins; {@code null} when not locked. */
+    @Column(name = "locked_until")
+    private Instant lockedUntil;
+
     @Convert(converter = StringMapJsonConverter.class)
     @Column(name = "attributes", columnDefinition = "TEXT")
     private Map<String, String> attributes = new HashMap<>();
@@ -149,6 +161,30 @@ public class TenantUser {
         this.lastLoginAt = lastLoginAt;
     }
 
+    public boolean isEmailVerified() {
+        return emailVerified;
+    }
+
+    public void setEmailVerified(boolean emailVerified) {
+        this.emailVerified = emailVerified;
+    }
+
+    public int getFailedLoginAttempts() {
+        return failedLoginAttempts;
+    }
+
+    public void setFailedLoginAttempts(int failedLoginAttempts) {
+        this.failedLoginAttempts = failedLoginAttempts;
+    }
+
+    public Instant getLockedUntil() {
+        return lockedUntil;
+    }
+
+    public void setLockedUntil(Instant lockedUntil) {
+        this.lockedUntil = lockedUntil;
+    }
+
     public Map<String, String> getAttributes() {
         return Collections.unmodifiableMap(attributes);
     }
@@ -172,6 +208,15 @@ public class TenantUser {
     /** Returns {@code true} if the user's role is at least {@code required}. */
     public boolean hasAtLeastRole(TenantRole required) {
         return role.isAtLeast(required);
+    }
+
+    /**
+     * Returns {@code true} if the account is locked at the given instant. Deliberately takes the
+     * instant as a parameter (rather than being a no-arg {@code isLocked()} getter): a no-arg
+     * boolean getter with no backing field would be picked up by Holon's bean introspection.
+     */
+    public boolean isLockedAt(Instant now) {
+        return lockedUntil != null && lockedUntil.isAfter(now);
     }
 
     // ── Factory ────────────────────────────────────────────────────────────────
@@ -220,6 +265,11 @@ public class TenantUser {
 
         public Builder lastLoginAt(Instant t) {
             this.user.lastLoginAt = t;
+            return this;
+        }
+
+        public Builder emailVerified(boolean verified) {
+            this.user.emailVerified = verified;
             return this;
         }
 

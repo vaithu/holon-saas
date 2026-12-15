@@ -9,6 +9,7 @@ import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper
 import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import com.holonplatform.multitenant.admin.service.TenantDataPurger;
+import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import org.springframework.beans.factory.BeanFactory;
@@ -118,10 +119,15 @@ public class TenantAdminAutoConfiguration {
             TenantAdminAuthorizer authorizer,
             ApplicationEventPublisher eventPublisher,
             ObjectProvider<TenantDataPurger> purgers,
-            ObjectProvider<PlatformTransactionManager> transactionManager) {
+            ObjectProvider<PlatformTransactionManager> transactionManager,
+            ObjectProvider<TenantCacheInvalidationPublisher> invalidationPublisher) {
         // The transaction manager is handed to the service so it can start each write's
-        // transaction inside platform scope; without it the writes run unwrapped.
+        // transaction inside platform scope; without it the writes run unwrapped. The
+        // invalidation publisher is optional here (a local Spring event publisher is registered
+        // by the lifecycle auto-configuration, and the service falls back to local-only eviction
+        // when none is present).
         return new DatabaseTenantAdminService(datastoreHelper, tenantDetailsLoader, authorizer,
-                eventPublisher, purgers.orderedStream().toList(), transactionManager.getIfAvailable());
+                eventPublisher, purgers.orderedStream().toList(), transactionManager.getIfAvailable(),
+                invalidationPublisher.getIfAvailable());
     }
 }

@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.limits.internal;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.holonplatform.multitenant.limits.RateLimitResult;
+import com.holonplatform.multitenant.limits.ScopedRateLimitKeys;
 import com.holonplatform.multitenant.limits.TenantRateLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -165,7 +166,7 @@ public class TokenBucketRateLimiter implements TenantRateLimiter {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(key,      "key must not be null");
 
-        LimitDefinition def = definitions.get(key);
+        LimitDefinition def = lookupDefinition(key);
         if (def == null) {
             return unknownKeyOutcome(tenantId, key);
         }
@@ -197,7 +198,7 @@ public class TokenBucketRateLimiter implements TenantRateLimiter {
     public long remaining(String tenantId, String key) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(key,      "key must not be null");
-        LimitDefinition def = definitions.get(key);
+        LimitDefinition def = lookupDefinition(key);
         if (def == null) {
             // Consistent with the request-path policy: a denied key has nothing left, an
             // allowed one is unbounded. Never throw for an unregistered key.
@@ -248,13 +249,29 @@ public class TokenBucketRateLimiter implements TenantRateLimiter {
     }
 
     private LimitDefinition requireDefinition(String key) {
-        LimitDefinition def = definitions.get(key);
+        LimitDefinition def = lookupDefinition(key);
         if (def == null) {
             throw new IllegalArgumentException(
-                    "No LimitDefinition registered for key '" + key + "'. "
+                    "No LimitDefinition registered for key '" + ScopedRateLimitKeys.baseKey(key) + "'. "
                     + "Call registerDefinition() or use TenantRateLimitAutoConfiguration.");
         }
         return def;
+    }
+
+    /**
+     * Resolves the definition for a request key. Per-user / per-IP buckets are addressed with a
+     * scoped key ({@code api.requests#user:alice}, see {@link ScopedRateLimitKeys}) while the
+     * definition is registered once on the base key, so the suffix is stripped when the exact
+     * key has no definition of its own — that also keeps an explicitly registered scoped
+     * definition working.
+     */
+    private LimitDefinition lookupDefinition(String key) {
+        LimitDefinition def = definitions.get(key);
+        if (def != null) {
+            return def;
+        }
+        String baseKey = ScopedRateLimitKeys.baseKey(key);
+        return baseKey.equals(key) ? null : definitions.get(baseKey);
     }
 
     private static String bucketId(String tenantId, String key) {

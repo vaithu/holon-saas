@@ -202,4 +202,98 @@ public class AuditEntryDatastoreHelper {
         return helper.bulkDelete(QueryFilter.eq(AuditEntryProperties.TENANT_ID, tenantId))
                 .getAffectedCount();
     }
+
+    /**
+     * Delete every entry of a tenant recorded for one actor — the GDPR subject-erasure path.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param actor    exact actor identifier; must not be null
+     * @return the number of rows actually deleted
+     */
+    public long deleteByTenantIdAndActor(String tenantId, String actor) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(actor, "actor must not be null");
+        return helper.bulkDelete(
+                QueryFilter.eq(AuditEntryProperties.TENANT_ID, tenantId)
+                        .and(QueryFilter.eq(AuditEntryProperties.ACTOR, actor)))
+                .getAffectedCount();
+    }
+
+    /**
+     * Delete every entry of a tenant about one resource.
+     *
+     * @param tenantId     the tenant; must not be null
+     * @param resourceType exact resource type; must not be null
+     * @param resourceId   exact resource id; must not be null
+     * @return the number of rows actually deleted
+     */
+    public long deleteByTenantIdAndResource(String tenantId, String resourceType, String resourceId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(resourceType, "resourceType must not be null");
+        Objects.requireNonNull(resourceId, "resourceId must not be null");
+        return helper.bulkDelete(
+                QueryFilter.eq(AuditEntryProperties.TENANT_ID, tenantId)
+                        .and(QueryFilter.eq(AuditEntryProperties.RESOURCE_TYPE, resourceType))
+                        .and(QueryFilter.eq(AuditEntryProperties.RESOURCE_ID, resourceId)))
+                .getAffectedCount();
+    }
+
+    /**
+     * Delete every entry of a tenant created strictly before {@code cutoff} — the retention path.
+     * The returned count is the number of rows the {@code DELETE} actually removed, not a prior
+     * {@code COUNT}.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param cutoff   exclusive upper bound on {@code createdAt}; must not be null
+     * @return the number of rows actually deleted
+     */
+    public long deleteOlderThan(String tenantId, java.time.Instant cutoff) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(cutoff, "cutoff must not be null");
+        return helper.bulkDelete(
+                QueryFilter.eq(AuditEntryProperties.TENANT_ID, tenantId)
+                        .and(QueryFilter.lt(AuditEntryProperties.CREATED_AT, cutoff)))
+                .getAffectedCount();
+    }
+
+    /**
+     * Returns the {@code entryHash} of the most recently written <em>hashed</em> entry of a
+     * tenant, which is the value the next entry must chain on.
+     *
+     * <p>Filtering on {@code entryHash IS NOT NULL} rather than simply taking the newest row
+     * keeps the chain extensible across an upgrade: a tenant whose newest row predates
+     * hash-chaining still gets a chain anchored to its last hashed row (if any) instead of
+     * every subsequent write failing or silently restarting from GENESIS.
+     *
+     * @param tenantId the tenant; must not be null
+     * @return the latest chain head, or empty when the tenant has no hashed entry yet
+     */
+    public Optional<String> findLatestEntryHash(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        try (Stream<AuditEntry> results = helper.findTop(1,
+                QueryFilter.eq(AuditEntryProperties.TENANT_ID, tenantId)
+                        .and(QueryFilter.isNotNull(AuditEntryProperties.ENTRY_HASH)),
+                AuditEntryProperties.ID.desc())) {
+            return results.findFirst().map(AuditEntry::getEntryHash);
+        }
+    }
+
+    /**
+     * Returns one page of a tenant's entries ordered by id ascending — the order the hash chain
+     * was built in (insertion order). Used by the integrity verifier, which pages instead of
+     * loading an arbitrarily large audit table into memory.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param offset   zero-based start index, {@code >= 0}
+     * @param limit    maximum rows to return, {@code > 0}
+     * @return the requested page, never null
+     */
+    public List<AuditEntry> findPageForVerification(String tenantId, int offset, int limit) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        try (Stream<AuditEntry> results = helper.findSlice(limit, offset,
+                QueryFilter.eq(AuditEntryProperties.TENANT_ID, tenantId),
+                AuditEntryProperties.ID.asc())) {
+            return results.toList();
+        }
+    }
 }

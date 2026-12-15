@@ -73,10 +73,59 @@ public final class FrameworkReservedTableNames {
 			"tenant_plan_setting_default");
 
 	/**
-	 * The complete set of reserved tenant-schema table names — the union of {@link #BASELINE}
-	 * and {@link #MODULE_TABLES}. This is the set a new application should check its own table
-	 * names against.
+	 * Tables created by {@code V1.2__identity_access.sql} (password reset and email-verification
+	 * tokens, login-lockout columns on {@code tenant_users}) and
+	 * {@code V1.3__api_keys_and_sessions.sql} (API keys, sessions, MFA enrolment/backup
+	 * codes/settings, per-tenant identity-provider configuration).
 	 */
-	public static final Set<String> ALL = java.util.stream.Stream.concat(BASELINE.stream(), MODULE_TABLES.stream())
+	public static final Set<String> IDENTITY_TABLES = Set.of(
+			"tenant_password_reset",
+			"tenant_email_verification",
+			"tenant_api_keys",
+			"tenant_sessions",
+			"tenant_mfa_enrollments",
+			"tenant_mfa_backup_codes",
+			"tenant_mfa_settings",
+			"tenant_identity_providers");
+
+	/**
+	 * Tables created by {@code V1.4__tenant_lifecycle.sql} — the per-tenant lifecycle history.
+	 * The platform-side offboarding state deliberately lives on the tenant row's attributes
+	 * instead, because it has to outlive the tenant schema being dropped.
+	 */
+	public static final Set<String> LIFECYCLE_TABLES = Set.of(
+			"tenant_lifecycle_event");
+
+	/**
+	 * Tables created by {@code V1.5__billing_metering.sql} — usage records, invoice line items,
+	 * the gap-free invoice-number sequence, webhook de-duplication, payment profiles and dunning
+	 * state.
+	 */
+	public static final Set<String> BILLING_TABLES = Set.of(
+			"tenant_billing_usage_record",
+			"tenant_billing_invoice_line_item",
+			"tenant_billing_invoice_sequence",
+			"tenant_billing_webhook_event",
+			"tenant_billing_payment_profile",
+			"tenant_billing_dunning");
+
+	/**
+	 * Tables created by {@code V1.6__operations.sql} — the cluster-wide job lock and the
+	 * multi-instance-safe quota usage ledger.
+	 */
+	public static final Set<String> OPERATIONS_TABLES = Set.of(
+			"job_locks",
+			"tenant_quota_usage");
+
+	/**
+	 * The complete set of reserved tenant-schema table names — the union of {@link #BASELINE},
+	 * {@link #MODULE_TABLES}, {@link #IDENTITY_TABLES}, {@link #LIFECYCLE_TABLES},
+	 * {@link #BILLING_TABLES} and {@link #OPERATIONS_TABLES}. This is the set a new application
+	 * should check its own table names against.
+	 */
+	public static final Set<String> ALL = java.util.stream.Stream
+			.of(BASELINE, MODULE_TABLES, IDENTITY_TABLES, LIFECYCLE_TABLES, BILLING_TABLES,
+					OPERATIONS_TABLES)
+			.flatMap(Set::stream)
 			.collect(java.util.stream.Collectors.toUnmodifiableSet());
 }

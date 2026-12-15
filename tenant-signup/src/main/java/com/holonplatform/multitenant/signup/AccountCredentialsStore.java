@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.signup;
 
+import java.util.Optional;
+
 /**
  * SPI implemented by the consuming application to persist login credentials
  * for a newly self-registered tenant owner.
@@ -37,6 +39,11 @@ package com.holonplatform.multitenant.signup;
  * <p>Once this bean (and a {@code PasswordEncoder} bean, typically already required
  * for Spring Security) are present, {@link SignupService} auto-configures itself —
  * no further wiring is required to enable the sign-up flow.
+ *
+ * <p>Password reset and password change additionally use the additive default methods
+ * {@link #findEncodedPassword(String, String)} and
+ * {@link #updatePassword(String, String, String)}. Implementations that want to support those
+ * flows must override both; the framework never owns the credentials table itself.
  */
 public interface AccountCredentialsStore {
 
@@ -86,6 +93,51 @@ public interface AccountCredentialsStore {
         }
         save(tenantId, email, encodedPassword);
         return true;
+    }
+
+    /**
+     * Returns the currently stored, already-hashed password for the given tenant/email pair.
+     *
+     * <p>Used by
+     * {@link com.holonplatform.multitenant.signup.password.PasswordResetService} to verify the
+     * current password on password change, to reject reusing the same password on reset, and to
+     * check whether an account exists without disclosing that fact to callers.
+     *
+     * <p>The default implementation returns {@link Optional#empty()}, which is the fail-closed
+     * answer: without an override, password reset/change cannot find an account and therefore
+     * refuses to proceed. Implementations backed by their own account table should override this
+     * method and return the persisted {@code encodedPassword}.
+     *
+     * @param tenantId tenant (workspace) identifier; must not be null
+     * @param email    account email; must not be null
+     * @return the stored encoded password, or empty if no credentials exist for this pair or the
+     *         implementation has not overridden the method
+     */
+    default Optional<String> findEncodedPassword(String tenantId, String email) {
+        return Optional.empty();
+    }
+
+    /**
+     * Replaces the stored encoded password for an existing account.
+     *
+     * <p>Used by
+     * {@link com.holonplatform.multitenant.signup.password.PasswordResetService} after a
+     * confirmed reset or an authenticated password change. Implementations must persist the
+     * already-hashed value as-is and never log it.
+     *
+     * <p>The default implementation throws {@link UnsupportedOperationException}: silently
+     * returning would make a password reset appear to succeed while the old password still works.
+     * Applications that enable password reset/change must override this method.
+     *
+     * @param tenantId        tenant (workspace) identifier; must not be null
+     * @param email           account email; must not be null
+     * @param encodedPassword the new hashed password; must not be null
+     * @throws UnsupportedOperationException if the implementation does not support updating
+     *                                       credentials
+     */
+    default void updatePassword(String tenantId, String email, String encodedPassword) {
+        throw new UnsupportedOperationException(
+                "AccountCredentialsStore.updatePassword is not implemented; override it to persist the new encoded password");
     }
 }
 

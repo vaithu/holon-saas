@@ -102,14 +102,26 @@
         </dependency>
         <!--
             tenant-core declares spring-boot-persistence as <optional>, so it does not reach this
-            module transitively. TenantCoreAutoConfiguration still references EntityScanPackages
-            from that artifact, so any test here that imports tenant-core's auto-configuration
-            fails with NoClassDefFoundError without this test-scoped dependency.
+            module transitively. TenantCoreAutoConfiguration (and this module's new entity-scan
+            registrar) reference EntityScanPackages from that artifact, so it must be on the
+            module's own compile classpath; optional=true keeps it from leaking to consumers that
+            do not use JPA.
         -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-persistence</artifactId>
-            <scope>test</scope>
+            <optional>true</optional>
+        </dependency>
+        <!--
+            Optional, compile-only bridge to the tenant audit log. API key, session, MFA and IdP
+            changes are recorded through TenantAuditService when that module is present; the
+            bridge is registered from a @ConditionalOnClass nested configuration so this module
+            still works without tenant-audit on the runtime classpath.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-audit</artifactId>
+            <optional>true</optional>
         </dependency>
     </dependencies>
     <build>

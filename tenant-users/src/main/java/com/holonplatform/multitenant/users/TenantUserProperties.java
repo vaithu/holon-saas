@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.users;
 
 import com.holonplatform.core.Validator;
+import com.holonplatform.core.property.BooleanProperty;
 import com.holonplatform.core.property.NumericProperty;
 import com.holonplatform.core.property.PathProperty;
 import com.holonplatform.core.property.StringProperty;
@@ -27,6 +28,9 @@ import java.time.Instant;
  *   <li>{@link #STATUS} — User status/membership state (required)</li>
  *   <li>{@link #CREATED_AT} — When user was added to tenant (server-generated)</li>
  *   <li>{@link #LAST_LOGIN_AT} — Last successful login timestamp (optional)</li>
+ *   <li>{@link #EMAIL_VERIFIED} — Whether the user's email address is verified</li>
+ *   <li>{@link #FAILED_LOGIN_ATTEMPTS} — Consecutive failed login attempts</li>
+ *   <li>{@link #LOCKED_UNTIL} — Login lockout expiry timestamp (optional)</li>
  * </ul>
  *
  * <h2>Usage</h2>
@@ -127,6 +131,28 @@ public interface TenantUserProperties {
      */
     TemporalProperty<Instant> LAST_LOGIN_AT = TemporalProperty.instant("lastLoginAt")
         .messageCode("user.last_login_at");
+
+    // ── Identity verification & login lockout ─────────────────────────────────
+
+    /**
+     * Whether the user's email address has been verified. Defaults to {@code false}; invitation
+     * acceptance marks it {@code true}.
+     */
+    BooleanProperty EMAIL_VERIFIED = BooleanProperty.create("emailVerified")
+        .messageCode("user.email_verified");
+
+    /**
+     * Number of consecutive failed login attempts since the last successful login.
+     */
+    NumericProperty<Integer> FAILED_LOGIN_ATTEMPTS = NumericProperty.create("failedLoginAttempts", Integer.class)
+        .messageCode("user.failed_login_attempts");
+
+    /**
+     * UTC timestamp until which the account is locked after too many failed login attempts.
+     * Optional, null when the account is not locked.
+     */
+    TemporalProperty<Instant> LOCKED_UNTIL = TemporalProperty.instant("lockedUntil")
+        .messageCode("user.locked_until");
 
     // ── Validators ─────────────────────────────────────────────────────────────
 

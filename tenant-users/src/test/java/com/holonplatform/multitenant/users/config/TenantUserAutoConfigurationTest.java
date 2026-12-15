@@ -1,9 +1,13 @@
 package com.holonplatform.multitenant.users.config;
 
+import com.holonplatform.multitenant.users.EmailVerificationService;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserService;
 import com.holonplatform.multitenant.users.internal.DatabaseTenantUserService;
+import com.holonplatform.multitenant.users.internal.DefaultEmailVerificationService;
+import com.holonplatform.multitenant.users.internal.EmailVerificationTokenDatastoreHelper;
+import com.holonplatform.multitenant.users.internal.LoginFailureLockoutListener;
 import com.holonplatform.multitenant.users.internal.TenantUserDatastoreHelper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -78,6 +82,60 @@ class TenantUserAutoConfigurationTest {
         });
     }
 
+    // ── Identity services / lockout configuration ─────────────────────────────
+
+    @Test
+    @DisplayName("auto-config registers EmailVerificationService and LoginFailureLockoutListener")
+    void autoConfig_registersEmailVerificationAndLockoutListener() {
+        contextRunner.run(ctx -> {
+            assertThat(ctx).hasSingleBean(EmailVerificationService.class);
+            assertThat(ctx.getBean(EmailVerificationService.class))
+                    .isInstanceOf(DefaultEmailVerificationService.class);
+            assertThat(ctx).hasSingleBean(LoginFailureLockoutListener.class);
+        });
+    }
+
+    @Test
+    @DisplayName("lockout properties have the documented defaults")
+    void lockoutProperties_defaults() {
+        contextRunner.run(ctx -> {
+            TenantUserLockoutProperties props = ctx.getBean(TenantUserLockoutProperties.class);
+            assertThat(props.getMaxAttempts()).isEqualTo(5);
+            assertThat(props.getDuration()).isEqualTo(java.time.Duration.ofMinutes(15));
+        });
+    }
+
+    @Test
+    @DisplayName("lockout properties bind holon.tenant.users.lockout.*")
+    void lockoutProperties_bindOverrides() {
+        contextRunner
+                .withPropertyValues(
+                        "holon.tenant.users.lockout.max-attempts=2",
+                        "holon.tenant.users.lockout.duration=30m")
+                .run(ctx -> {
+                    TenantUserLockoutProperties props = ctx.getBean(TenantUserLockoutProperties.class);
+                    assertThat(props.getMaxAttempts()).isEqualTo(2);
+                    assertThat(props.getDuration()).isEqualTo(java.time.Duration.ofMinutes(30));
+                });
+    }
+
+    @Test
+    @DisplayName("configured max-attempts is applied to the auto-configured TenantUserService")
+    void lockoutProperties_areAppliedToService() {
+        contextRunner
+                .withPropertyValues("holon.tenant.users.lockout.max-attempts=2")
+                .run(ctx -> {
+                    TenantUserService service = ctx.getBean(TenantUserService.class);
+                    service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
+
+                    service.recordFailedLogin("acme", "user@example.com");
+                    assertThat(service.isLocked("acme", "user@example.com")).isFalse();
+
+                    service.recordFailedLogin("acme", "user@example.com");
+                    assertThat(service.isLocked("acme", "user@example.com")).isTrue();
+                });
+    }
+
     // ── Support ───────────────────────────────────────────────────────────────
 
     /**
@@ -99,7 +157,19 @@ class TenantUserAutoConfigurationTest {
             });
             when(helper.findById(anyString(), anyString())).thenAnswer(inv ->
                     Optional.ofNullable(store.get(inv.getArgument(1) + "::" + inv.getArgument(0))));
+            when(helper.findByTenantIdAndEmailIgnoreCase(anyString(), anyString())).thenAnswer(inv -> {
+                String tenantId = inv.getArgument(0);
+                String email = inv.getArgument(1);
+                return store.values().stream()
+                        .filter(u -> u.getTenantId().equals(tenantId) && u.getEmail().equals(email))
+                        .findFirst();
+            });
             return helper;
+        }
+
+        @Bean
+        EmailVerificationTokenDatastoreHelper emailVerificationTokenDatastoreHelper() {
+            return mock(EmailVerificationTokenDatastoreHelper.class);
         }
     }
 

@@ -69,6 +69,13 @@
             <artifactId>spring-boot-configuration-processor</artifactId>
             <optional>true</optional>
         </dependency>
+        <!-- Optional: when present (e.g. via spring-boot-starter-actuator) audit entry writes are
+             counted by MicrometerAuditMetricsRecorder. Absent, metrics recording is a no-op. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
         <!-- Test -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

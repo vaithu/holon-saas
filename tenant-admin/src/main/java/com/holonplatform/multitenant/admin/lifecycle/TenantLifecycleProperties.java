@@ -1,0 +1,147 @@
+package com.holonplatform.multitenant.admin.lifecycle;
+
+import com.holonplatform.multitenant.lifecycle.DataDisposition;
+import com.holonplatform.multitenant.lifecycle.ExportFormat;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.time.Duration;
+import java.util.Objects;
+
+/**
+ * Configuration for the tenant lifecycle/offboarding workflow.
+ *
+ * <p>Prefix: {@code holon.tenant.lifecycle}.
+ *
+ * <h2>Fail-closed defaults and opt-outs</h2>
+ * <ul>
+ *   <li>{@link #isExportRequired()} defaults to {@code true}: termination refuses to proceed if
+ *       no exporter for the requested format can produce data. Set
+ *       {@code holon.tenant.lifecycle.export-required=false} to opt out and allow data to be
+ *       purged without an export — documented as unsafe, because the data is lost irreversibly.</li>
+ *   <li>{@link #getDefaultDisposition()} defaults to {@link DataDisposition#DELETE} (erasure).
+ *       Choose {@link DataDisposition#ANONYMISE} to keep tenant schema structure while scrubbing
+ *       identifying data.</li>
+ * </ul>
+ */
+@ConfigurationProperties(prefix = "holon.tenant.lifecycle")
+public class TenantLifecycleProperties {
+
+	/** Default retention window between TERMINATED and data disposition. Default: 30 days. */
+	private Duration defaultRetention = Duration.ofDays(30);
+
+	/** Default disposition when the termination request does not specify one. Default: DELETE. */
+	private DataDisposition defaultDisposition = DataDisposition.DELETE;
+
+	/** Default export format when the termination request does not specify one. Default: JSONL. */
+	private ExportFormat defaultExportFormat = ExportFormat.JSONL;
+
+	/**
+	 * Directory into which tenant data exports are written; each tenant gets a subdirectory
+	 * named after its id. Default: {@code <java.io.tmpdir>/holon-tenant-exports}.
+	 *
+	 * <p>In production this should point at durable storage: the export is the tenant's only
+	 * copy of data retained after erasure.
+	 */
+	private String exportDirectory = System.getProperty("java.io.tmpdir") + "/holon-tenant-exports";
+
+	/**
+	 * Whether the data-export step is mandatory before termination. Default: {@code true}.
+	 * Setting this to {@code false} is an explicit opt-out from fail-closed behaviour: a
+	 * termination with no matching exporter will proceed without an export.
+	 */
+	private boolean exportRequired = true;
+
+	/** Scheduled reconciler settings ({@code holon.tenant.lifecycle.reaper.*}). */
+	private Reaper reaper = new Reaper();
+
+	public Duration getDefaultRetention() {
+		return defaultRetention;
+	}
+
+	public void setDefaultRetention(Duration defaultRetention) {
+		this.defaultRetention = Objects.requireNonNull(defaultRetention, "defaultRetention must not be null");
+		if (defaultRetention.isNegative()) {
+			throw new IllegalArgumentException("defaultRetention must not be negative");
+		}
+		this.defaultRetention = defaultRetention;
+	}
+
+	public DataDisposition getDefaultDisposition() {
+		return defaultDisposition;
+	}
+
+	public void setDefaultDisposition(DataDisposition defaultDisposition) {
+		this.defaultDisposition = Objects.requireNonNull(defaultDisposition, "defaultDisposition must not be null");
+	}
+
+	public ExportFormat getDefaultExportFormat() {
+		return defaultExportFormat;
+	}
+
+	public void setDefaultExportFormat(ExportFormat defaultExportFormat) {
+		this.defaultExportFormat = Objects.requireNonNull(defaultExportFormat, "defaultExportFormat must not be null");
+	}
+
+	public String getExportDirectory() {
+		return exportDirectory;
+	}
+
+	public void setExportDirectory(String exportDirectory) {
+		this.exportDirectory = Objects.requireNonNull(exportDirectory, "exportDirectory must not be null");
+	}
+
+	public boolean isExportRequired() {
+		return exportRequired;
+	}
+
+	public void setExportRequired(boolean exportRequired) {
+		this.exportRequired = exportRequired;
+	}
+
+	public Reaper getReaper() {
+		return reaper;
+	}
+
+	public void setReaper(Reaper reaper) {
+		this.reaper = Objects.requireNonNull(reaper, "reaper must not be null");
+	}
+
+	/**
+	 * Scheduled offboarding reconciler configuration.
+	 */
+	public static class Reaper {
+
+		/** Whether the offboarding reconciler bean is registered. Default: {@code true}. */
+		private boolean enabled = true;
+
+		/** Fixed delay between reconciliation runs, in milliseconds. Default: 5 minutes. */
+		private long fixedDelayMs = 300_000L;
+
+		/** Job-lock lease; must exceed worst-case reconciliation runtime. Default: 10 minutes. */
+		private Duration lease = Duration.ofMinutes(10);
+
+		public boolean isEnabled() {
+			return enabled;
+		}
+
+		public void setEnabled(boolean enabled) {
+			this.enabled = enabled;
+		}
+
+		public long getFixedDelayMs() {
+			return fixedDelayMs;
+		}
+
+		public void setFixedDelayMs(long fixedDelayMs) {
+			this.fixedDelayMs = fixedDelayMs;
+		}
+
+		public Duration getLease() {
+			return lease;
+		}
+
+		public void setLease(Duration lease) {
+			this.lease = Objects.requireNonNull(lease, "lease must not be null");
+		}
+	}
+}

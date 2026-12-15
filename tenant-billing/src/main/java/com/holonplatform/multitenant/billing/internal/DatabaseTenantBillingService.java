@@ -227,6 +227,106 @@ public class DatabaseTenantBillingService implements TenantBillingService {
         return updated;
     }
 
+    /**
+     * Marks a live subscription as {@link SubscriptionStatus#PAST_DUE}.
+     *
+     * <p>Uses the same compare-and-set write as every other transition, so a dunning job that
+     * read a stale subscription loses the race loudly instead of overwriting a cancellation.
+     */
+    @Override
+    @Transactional
+    public Subscription markPastDue(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        Subscription current = require(tenantId);
+        if (current.status() == SubscriptionStatus.PAST_DUE) {
+            return current;
+        }
+        if (!current.status().canTransitionTo(SubscriptionStatus.PAST_DUE)) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot mark a " + current.status() + " subscription as PAST_DUE for tenant '"
+                            + tenantId + "'");
+        }
+
+        Subscription updated = current.withStatus(SubscriptionStatus.PAST_DUE);
+        applyTransition(current, updated, "past-due marking");
+        log.info("Marked subscription for tenant '{}' as PAST_DUE", tenantId);
+        return updated;
+    }
+
+    /**
+     * Reactivates a past-due (or trialing) subscription after payment succeeds.
+     *
+     * <p>A cancelled or expired subscription is refused: receiving money for an ended
+     * subscription must not resurrect it — that is a new subscription.
+     */
+    @Override
+    @Transactional
+    public Subscription reactivate(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        Subscription current = require(tenantId);
+        if (current.status() == SubscriptionStatus.ACTIVE) {
+            return current;
+        }
+        if (!current.status().canTransitionTo(SubscriptionStatus.ACTIVE)) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot reactivate a " + current.status() + " subscription for tenant '"
+                            + tenantId + "'");
+        }
+
+        Subscription updated = current.withStatus(SubscriptionStatus.ACTIVE);
+        applyTransition(current, updated, "reactivation");
+        log.info("Reactivated subscription for tenant '{}'", tenantId);
+        return updated;
+    }
+
+    /**
+     * Moves a live subscription's period forward and sets it ACTIVE.
+     *
+     * <p>Renewal is only called after payment for the new period is confirmed. The period-end
+     * compare-and-set guard means two instances renewing the same subscription cannot both
+     * succeed: the loser sees affected count 0 and fails rather than double-advancing.
+     */
+    @Override
+    @Transactional
+    public Subscription renewPeriod(String tenantId, Instant newPeriodStart, Instant newPeriodEnd) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(newPeriodStart, "newPeriodStart must not be null");
+        Objects.requireNonNull(newPeriodEnd, "newPeriodEnd must not be null");
+        if (!newPeriodEnd.isAfter(newPeriodStart)) {
+            throw new IllegalArgumentException("newPeriodEnd must be after newPeriodStart");
+        }
+        TenantContext.requireMatchingTenant(tenantId);
+
+        Subscription current = require(tenantId);
+        if (!current.status().canTransitionTo(SubscriptionStatus.ACTIVE)) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot renew a " + current.status() + " subscription for tenant '" + tenantId + "'");
+        }
+        if (current.periodEnd() == null) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot renew an open-ended subscription for tenant '" + tenantId
+                            + "': periodEnd is null");
+        }
+
+        long affected = subscriptionDatastoreHelper.updateBillingPeriod(current, newPeriodStart,
+                newPeriodEnd, SubscriptionStatus.ACTIVE);
+        if (affected == 0) {
+            throw new TenantBillingException(tenantId,
+                    "Concurrent modification detected during renewal for tenant '" + tenantId
+                            + "': the subscription period or status changed underneath; reload and retry");
+        }
+
+        Subscription updated = current.withBillingPeriod(newPeriodStart, newPeriodEnd,
+                SubscriptionStatus.ACTIVE);
+        log.info("Renewed subscription for tenant '{}': period {} -> {}", tenantId, newPeriodStart,
+                newPeriodEnd);
+        return updated;
+    }
+
     // ── Invoice tracking ──────────────────────────────────────────────────────
 
     /**

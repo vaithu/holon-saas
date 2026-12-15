@@ -97,6 +97,46 @@ public class InvoiceDatastoreHelper {
                 .getAffectedCount();
     }
 
+    /**
+     * Marks an OPEN invoice as {@link InvoiceStatus#PAST_DUE} with a guarded update.
+     *
+     * <p>The filter requires the row to still be {@code OPEN}: a paid invoice can never be
+     * reverted to past-due by a late failure notification, and an already past-due invoice is
+     * left alone (idempotent).
+     *
+     * @param invoiceId the invoice; must not be null
+     * @return the number of rows updated — {@code 0} when the invoice is not OPEN
+     */
+    public long markPastDue(String invoiceId) {
+        Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+        return helper.bulkUpdate(
+                        QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId)
+                                .and(QueryFilter.eq(InvoiceProperties.STATUS, InvoiceStatus.OPEN)))
+                .set(InvoiceProperties.STATUS, InvoiceStatus.PAST_DUE)
+                .execute()
+                .getAffectedCount();
+    }
+
+    /**
+     * Returns {@code true} if the tenant has any PAID invoice issued at or after {@code since}.
+     *
+     * <p>Used by renewal to avoid raising a second renewal invoice when a period was already
+     * paid (for example manually or through an earlier dunning recovery).
+     *
+     * @param tenantId the tenant; must not be null
+     * @param since    inclusive lower bound on {@code issuedAt}; must not be null
+     */
+    public boolean existsPaidInvoiceSince(String tenantId, Instant since) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(since, "since must not be null");
+        try (Stream<Invoice> results = helper.findTop(1,
+                QueryFilter.eq(InvoiceProperties.TENANT_ID, tenantId)
+                        .and(QueryFilter.eq(InvoiceProperties.STATUS, InvoiceStatus.PAID))
+                        .and(QueryFilter.goe(InvoiceProperties.ISSUED_AT, since)))) {
+            return results.findFirst().isPresent();
+        }
+    }
+
     public Optional<Invoice> findById(String invoiceId) {
         try (Stream<Invoice> results =
                      helper.findTop(1, QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId))) {

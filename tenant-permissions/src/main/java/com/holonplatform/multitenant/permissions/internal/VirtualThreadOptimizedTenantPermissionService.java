@@ -9,6 +9,9 @@ import com.holonplatform.multitenant.TenantUserRoleResolver.ResolvedTenantUserRo
 import com.holonplatform.multitenant.permissions.RolePermissions;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
+import com.holonplatform.multitenant.permissions.audit.AuditActors;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeEvent;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeType;
 import com.holonplatform.multitenant.permissions.view.SystemDefaultPermissionRegistry;
 import com.holonplatform.multitenant.permissions.view.SystemRole;
 import com.holonplatform.multitenant.permissions.view.TenantRoleManagementService;
@@ -17,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.cache.Cache;
 import org.springframework.cache.caffeine.CaffeineCache;
 import org.springframework.stereotype.Service;
@@ -75,6 +79,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     private final TenantUserRoleResolver tenantUserRoleResolver;
     private final ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider;
     private final SystemDefaultPermissionRegistry defaultPermissionRegistry;
+    /** Null in unit tests / legacy wiring: access-change events are simply not published then. */
+    private final ApplicationEventPublisher eventPublisher;
 
     // ── Virtual Thread-optimized user cache ────────────────────────────────────
 
@@ -100,7 +106,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             TenantPermissionDatastoreHelper datastoreHelper,
             TenantUserRoleResolver tenantUserRoleResolver,
             ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider) {
-        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider, defaultUserResolutionCache());
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                defaultUserResolutionCache(), new DefaultSystemDefaultPermissionRegistry(), null);
     }
 
     /**
@@ -113,7 +120,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
             Cache userResolutionCache) {
         this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
-                userResolutionCache, new DefaultSystemDefaultPermissionRegistry());
+                userResolutionCache, new DefaultSystemDefaultPermissionRegistry(), null);
     }
 
     /**
@@ -125,7 +132,22 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
             SystemDefaultPermissionRegistry defaultPermissionRegistry) {
         this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
-                defaultUserResolutionCache(), defaultPermissionRegistry);
+                defaultUserResolutionCache(), defaultPermissionRegistry, null);
+    }
+
+    /**
+     * Creates a new service that publishes access-change events through the supplied
+     * {@link ApplicationEventPublisher} (used by auto-configuration so permission changes can be
+     * audited).
+     */
+    public VirtualThreadOptimizedTenantPermissionService(
+            TenantPermissionDatastoreHelper datastoreHelper,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            ApplicationEventPublisher eventPublisher) {
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                defaultUserResolutionCache(), defaultPermissionRegistry, eventPublisher);
     }
 
     /**
@@ -138,6 +160,20 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
             Cache userResolutionCache,
             SystemDefaultPermissionRegistry defaultPermissionRegistry) {
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                userResolutionCache, defaultPermissionRegistry, null);
+    }
+
+    /**
+     * Creates a new service with an explicit cache, system-default registry and event publisher.
+     */
+    public VirtualThreadOptimizedTenantPermissionService(
+            TenantPermissionDatastoreHelper datastoreHelper,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            Cache userResolutionCache,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            ApplicationEventPublisher eventPublisher) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.tenantUserRoleResolver = Objects.requireNonNull(tenantUserRoleResolver, "tenantUserRoleResolver must not be null");
         this.roleManagementServiceProvider = Objects.requireNonNull(
@@ -145,6 +181,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         this.userResolutionCache = Objects.requireNonNull(userResolutionCache, "userResolutionCache must not be null");
         this.defaultPermissionRegistry = Objects.requireNonNull(defaultPermissionRegistry,
                 "defaultPermissionRegistry must not be null");
+        this.eventPublisher = eventPublisher;
         log.info("Initialized VirtualThreadOptimizedTenantPermissionService with cache '{}'",
                 userResolutionCache.getName());
     }
@@ -412,6 +449,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         invalidateTenantCache(tenantId);
         log.info("Replaced permissions for role '{}' in tenant '{}' with {} grants",
                 roleName, tenantId, permissions.size());
+        publishAccessChange(tenantId, TenantAccessChangeType.PERMISSIONS_SET, roleName,
+                "Replaced permissions for role '" + roleName + "' with " + permissions.size() + " grant(s)");
     }
 
     @Override
@@ -432,6 +471,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         invalidateTenantCache(tenantId);
         log.info("Granted {} permissions to role '{}' in tenant '{}'",
                 permissions.size(), roleName, tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.PERMISSIONS_GRANTED, roleName,
+                "Granted permissions " + permissions + " to role '" + roleName + "'");
     }
 
     @Override
@@ -450,6 +491,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         invalidateTenantCache(tenantId);
         log.info("Revoked {} permissions from role '{}' in tenant '{}'",
                 permissions.size(), roleName, tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.PERMISSIONS_REVOKED, roleName,
+                "Revoked permissions " + permissions + " from role '" + roleName + "'");
     }
 
     @Override
@@ -462,6 +505,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         invalidateTenantCache(tenantId);
 
         log.info("Cleared all permissions for tenant '{}'", tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.PERMISSIONS_CLEARED, tenantId,
+                "Cleared all permission grants for tenant '" + tenantId + "'");
     }
 
     @Override
@@ -486,6 +531,26 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
 
         invalidateTenantCache(tenantId);
         log.info("Seeded default permissions for tenant '{}' ({} new grant(s))", tenantId, created);
+        publishAccessChange(tenantId, TenantAccessChangeType.DEFAULT_PERMISSIONS_SEEDED, tenantId,
+                "Seeded " + created + " default permission grant(s) for tenant '" + tenantId + "'");
+    }
+
+    /**
+     * Publishes a {@link TenantAccessChangeEvent} for audit listeners. Event publication is
+     * best-effort: a listener failure must not roll back the permission change that already
+     * succeeded.
+     */
+    private void publishAccessChange(String tenantId, TenantAccessChangeType type,
+                                     String subject, String detail) {
+        if (eventPublisher == null) {
+            return;
+        }
+        try {
+            eventPublisher.publishEvent(new TenantAccessChangeEvent(
+                    this, tenantId, type, subject, detail, AuditActors.currentActor()));
+        } catch (RuntimeException e) {
+            log.warn("Failed to publish access-change event {} for tenant '{}'", type, tenantId, e);
+        }
     }
 
     /**

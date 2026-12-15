@@ -13,11 +13,20 @@ import static org.assertj.core.api.Assertions.*;
 class FrameworkReservedTableNamesTest {
 
 	@Test
-	void all_isUnionOfBaselineAndModuleTables() {
+	void all_isUnionOfEveryPerScriptSet() {
 		assertThat(FrameworkReservedTableNames.ALL)
 				.containsAll(FrameworkReservedTableNames.BASELINE)
 				.containsAll(FrameworkReservedTableNames.MODULE_TABLES)
-				.hasSize(FrameworkReservedTableNames.BASELINE.size() + FrameworkReservedTableNames.MODULE_TABLES.size());
+				.containsAll(FrameworkReservedTableNames.IDENTITY_TABLES)
+				.containsAll(FrameworkReservedTableNames.LIFECYCLE_TABLES)
+				.containsAll(FrameworkReservedTableNames.BILLING_TABLES)
+				.containsAll(FrameworkReservedTableNames.OPERATIONS_TABLES)
+				.hasSize(FrameworkReservedTableNames.BASELINE.size()
+						+ FrameworkReservedTableNames.MODULE_TABLES.size()
+						+ FrameworkReservedTableNames.IDENTITY_TABLES.size()
+						+ FrameworkReservedTableNames.LIFECYCLE_TABLES.size()
+						+ FrameworkReservedTableNames.BILLING_TABLES.size()
+						+ FrameworkReservedTableNames.OPERATIONS_TABLES.size());
 	}
 
 	@Test

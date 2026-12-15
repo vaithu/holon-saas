@@ -1,2 +1,2 @@
 com.holonplatform.multitenant.onboarding.config.TenantOnboardingAutoConfiguration
-
+com.holonplatform.multitenant.onboarding.config.TenantProvisioningReaperAutoConfiguration

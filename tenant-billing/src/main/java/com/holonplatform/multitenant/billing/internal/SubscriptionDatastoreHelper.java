@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.billing.SubscriptionStatus;
 import com.holonplatform.multitenant.config.TenantCoreBeanPropertyFix;
 import org.springframework.data.domain.Pageable;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -118,6 +119,42 @@ public class SubscriptionDatastoreHelper {
         if (desired.externalRef() != null) {
             update.set(SubscriptionProperties.EXTERNAL_REF, desired.externalRef());
         }
+        return update.execute().getAffectedCount();
+    }
+
+    /**
+     * Compare-and-set a renewal: moves the billing period forward and sets the status.
+     *
+     * <p>The update is filtered on the tenant id, the status the caller read <em>and</em> the
+     * period end the caller read, so a renewal computed from a stale subscription cannot skip or
+     * overwrite a concurrent change. Requires a non-null current {@code periodEnd} — an
+     * open-ended subscription has no cycle to renew, and treating {@code NULL = NULL} as a CAS
+     * guard would be unsafe.
+     *
+     * @param current        the row as read by the caller
+     * @param newPeriodStart new period start
+     * @param newPeriodEnd   new period end
+     * @param newStatus      status to write alongside the period
+     * @return the number of rows updated — {@code 0} when the guard did not match
+     */
+    public long updateBillingPeriod(Subscription current, Instant newPeriodStart, Instant newPeriodEnd,
+            SubscriptionStatus newStatus) {
+        Objects.requireNonNull(current, "current must not be null");
+        Objects.requireNonNull(newPeriodStart, "newPeriodStart must not be null");
+        Objects.requireNonNull(newPeriodEnd, "newPeriodEnd must not be null");
+        Objects.requireNonNull(newStatus, "newStatus must not be null");
+        if (current.periodEnd() == null) {
+            throw new IllegalArgumentException(
+                    "Cannot renew subscription for tenant '" + current.tenantId()
+                            + "': current periodEnd is null (open-ended subscription)");
+        }
+        BeanBulkUpdate<Subscription> update = helper.bulkUpdate(
+                QueryFilter.eq(SubscriptionProperties.TENANT_ID, current.tenantId())
+                        .and(QueryFilter.eq(SubscriptionProperties.STATUS, current.status()))
+                        .and(QueryFilter.eq(SubscriptionProperties.PERIOD_END, current.periodEnd())));
+        update.set(SubscriptionProperties.PERIOD_START, newPeriodStart);
+        update.set(SubscriptionProperties.PERIOD_END, newPeriodEnd);
+        update.set(SubscriptionProperties.STATUS, newStatus);
         return update.execute().getAffectedCount();
     }
 

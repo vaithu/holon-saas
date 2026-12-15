@@ -6,10 +6,13 @@ import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.TenantDetailsRepository;
 import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
 import com.holonplatform.multitenant.config.TenantProperties;
+import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.exception.TenantNotFoundException;
+import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
+import com.holonplatform.multitenant.onboarding.internal.DataModuleTenantSchemaCleanup;
 import com.holonplatform.multitenant.onboarding.internal.DatabaseTenantRepository;
 import com.holonplatform.multitenant.onboarding.internal.DefaultTenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.internal.TenantDetailsDatastoreHelper;
@@ -165,6 +168,21 @@ public class TenantOnboardingAutoConfiguration {
         // pinned to the tenant schema.
         return new TenantLifecycleEventListener(tenantRepository, tenantDetailsLoader,
                 transactionManager.getIfAvailable());
+    }
+
+    /**
+     * Exposes schema dropping / pool eviction to the offboarding module through the narrow
+     * {@link TenantSchemaCleanup} SPI, keeping {@code tenant-admin} independent of the optional
+     * {@code tenant-data} module. Registered even when both delegates are absent (a shared-schema
+     * deployment) so the offboarding module can report that no schema was dropped instead of
+     * silently assuming success.
+     */
+    @Bean
+    @ConditionalOnMissingBean(TenantSchemaCleanup.class)
+    public TenantSchemaCleanup tenantSchemaCleanup(
+            ObjectProvider<TenantSchemaInitializer> schemaInitializer,
+            ObjectProvider<TenantDataSourceRegistry> registry) {
+        return new DataModuleTenantSchemaCleanup(schemaInitializer.getIfAvailable(), registry.getIfAvailable());
     }
 
     @Bean

@@ -10,6 +10,8 @@ import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.event.TenantStatusChangedEvent;
+import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -76,6 +78,7 @@ public class DatabaseTenantAdminService implements TenantAdminService {
     private final TenantAdminAuthorizer authorizer;
     private final ApplicationEventPublisher eventPublisher;
     private final List<TenantDataPurger> purgers;
+    private final TenantCacheInvalidationPublisher invalidationPublisher;
     /** {@code null} when no transaction manager was supplied (unit tests): writes then run unwrapped. */
     private final TransactionTemplate transactionTemplate;
 
@@ -93,6 +96,7 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                 new SpringSecurityTenantAdminAuthorizer(),
                 event -> { },
                 List.of(),
+                null,
                 null);
     }
 
@@ -101,15 +105,12 @@ public class DatabaseTenantAdminService implements TenantAdminService {
             TenantAdminAuthorizer authorizer,
             ApplicationEventPublisher eventPublisher,
             List<TenantDataPurger> purgers) {
-        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers, null);
+        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers, null, null);
     }
 
     /**
-     * Full constructor.
-     *
-     * @param transactionManager used to run every write in a transaction that begins
-     *                           <em>after</em> platform scope is active; {@code null} (unit tests,
-     *                           or a context without JPA) runs the writes unwrapped
+     * Constructor without a cross-instance invalidation publisher (kept for source compatibility;
+     * use the full constructor so other instances can evict their cached tenant details).
      */
     public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
             Optional<TenantDetailsLoader> tenantDetailsLoader,
@@ -117,11 +118,34 @@ public class DatabaseTenantAdminService implements TenantAdminService {
             ApplicationEventPublisher eventPublisher,
             List<TenantDataPurger> purgers,
             PlatformTransactionManager transactionManager) {
+        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers,
+                transactionManager, null);
+    }
+
+    /**
+     * Full constructor.
+     *
+     * @param transactionManager      used to run every write in a transaction that begins
+     *                                <em>after</em> platform scope is active; {@code null} (unit
+     *                                tests, or a context without JPA) runs the writes unwrapped
+     * @param invalidationPublisher   cross-instance cache invalidation hook; {@code null} means
+     *                                local-only eviction (no-op publisher)
+     */
+    public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
+            Optional<TenantDetailsLoader> tenantDetailsLoader,
+            TenantAdminAuthorizer authorizer,
+            ApplicationEventPublisher eventPublisher,
+            List<TenantDataPurger> purgers,
+            PlatformTransactionManager transactionManager,
+            TenantCacheInvalidationPublisher invalidationPublisher) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.tenantDetailsLoader = Objects.requireNonNull(tenantDetailsLoader, "tenantDetailsLoader must not be null");
         this.authorizer = Objects.requireNonNull(authorizer, "authorizer must not be null");
         this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
         this.purgers = purgers != null ? List.copyOf(purgers) : List.of();
+        this.invalidationPublisher = invalidationPublisher != null
+                ? invalidationPublisher
+                : (tenantId, reason) -> { };
         this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
     }
 
@@ -152,8 +176,19 @@ public class DatabaseTenantAdminService implements TenantAdminService {
         Objects.requireNonNull(tenant, "tenant must not be null");
         authorizer.authorize("save");
         return inPlatformTransaction(() -> {
+            // A tombstoned id belongs to a terminated tenant. Overwriting the record would
+            // effectively let a newly created tenant inherit that id and whatever was left of
+            // the old tenant, defeating the tombstone.
+            Optional<TenantDetails> existing = datastoreHelper.findById(tenant.tenantId());
+            if (existing.isPresent() && TenantLifecycleAttributes.isTombstoned(existing.get())) {
+                throw new IllegalStateException("Tenant '" + tenant.tenantId()
+                        + "' is tombstoned by a completed termination and cannot be overwritten");
+            }
             TenantDetails saved = datastoreHelper.save(tenant);
-            afterCommit(() -> invalidateCache(saved.tenantId()));
+            afterCommit(() -> {
+                invalidateCache(saved.tenantId());
+                publishInvalidation(saved.tenantId(), "saved");
+            });
             return saved;
         });
     }
@@ -174,9 +209,14 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                         + "' must be in DELETED status before it can be removed (current status: "
                         + tenant.status() + ")");
             }
+            if (TenantLifecycleAttributes.isTombstoned(tenant)) {
+                throw new IllegalStateException("Tenant '" + tenantId
+                        + "' is tombstoned by a completed termination and its record must be retained");
+            }
             datastoreHelper.delete(tenantId);
             afterCommit(() -> {
                 invalidateCache(tenantId);
+                publishInvalidation(tenantId, "deleted");
                 publishStatusChanged(tenantId, TenantStatus.DELETED, TenantStatus.DELETED);
                 purgeData(tenantId);
             });
@@ -189,10 +229,12 @@ public class DatabaseTenantAdminService implements TenantAdminService {
         authorizer.authorize("suspend");
         return inPlatformTransaction(() -> {
             TenantDetails existing = requireInternal(tenantId);
+            refuseIfTombstoned(tenantId, existing);
             TenantDetails suspended = existing.toBuilder().status(TenantStatus.SUSPENDED).build();
             TenantDetails saved = datastoreHelper.save(suspended);
             afterCommit(() -> {
                 invalidateCache(tenantId);
+                publishInvalidation(tenantId, "suspended");
                 if (existing.status() != TenantStatus.SUSPENDED) {
                     publishStatusChanged(tenantId, existing.status(), TenantStatus.SUSPENDED);
                 }
@@ -207,10 +249,12 @@ public class DatabaseTenantAdminService implements TenantAdminService {
         authorizer.authorize("activate");
         return inPlatformTransaction(() -> {
             TenantDetails existing = requireInternal(tenantId);
+            refuseIfTombstoned(tenantId, existing);
             TenantDetails activated = existing.toBuilder().status(TenantStatus.ACTIVE).build();
             TenantDetails saved = datastoreHelper.save(activated);
             afterCommit(() -> {
                 invalidateCache(tenantId);
+                publishInvalidation(tenantId, "activated");
                 if (existing.status() != TenantStatus.ACTIVE) {
                     publishStatusChanged(tenantId, existing.status(), TenantStatus.ACTIVE);
                 }
@@ -259,6 +303,26 @@ public class DatabaseTenantAdminService implements TenantAdminService {
     private TenantDetails requireInternal(String tenantId) {
         return datastoreHelper.findById(tenantId)
                 .orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+    }
+
+    private static void refuseIfTombstoned(String tenantId, TenantDetails existing) {
+        if (TenantLifecycleAttributes.isTombstoned(existing)) {
+            throw new IllegalStateException("Tenant '" + tenantId
+                    + "' is tombstoned by a completed termination and cannot be reactivated or modified");
+        }
+    }
+
+    /**
+     * Publishes a cross-instance cache invalidation after commit. Failures are logged, not
+     * propagated: the local cache has already been evicted and the TTL bounds staleness on other
+     * instances if a broker is down.
+     */
+    private void publishInvalidation(String tenantId, String reason) {
+        try {
+            invalidationPublisher.publishInvalidation(tenantId, reason);
+        } catch (RuntimeException e) {
+            log.error("Failed to publish tenant cache invalidation for '{}' ({})", tenantId, reason, e);
+        }
     }
 
     /**

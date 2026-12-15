@@ -102,6 +102,23 @@ public class AuditEntry {
     private Instant createdAt;
 
     /**
+     * Hash of the preceding entry in this tenant's chain ({@link AuditHashChain#GENESIS} for the
+     * first chained entry). Nullable: rows written before hash-chaining was introduced have no
+     * value, and the verification API reports them as unverified rather than pretending they
+     * were chained.
+     */
+    @Column(name = "previous_hash", length = 64)
+    private String previousHash;
+
+    /**
+     * SHA-256 over this entry's canonical fields plus {@link #previousHash}. Computed by the
+     * service before the row is inserted; {@link AuditHashChain#matches(AuditEntry)} recomputes
+     * it to prove the row was not edited after the fact.
+     */
+    @Column(name = "entry_hash", length = 64)
+    private String entryHash;
+
+    /**
      * Write-once guard. {@code transient} (both to JPA and to Java serialization) — it is
      * set by the JPA lifecycle callbacks below and never persisted.
      */
@@ -217,6 +234,24 @@ public class AuditEntry {
     public void setCreatedAt(Instant createdAt) {
         requireMutable("createdAt");
         this.createdAt = createdAt;
+    }
+
+    public String getPreviousHash() {
+        return previousHash;
+    }
+
+    public void setPreviousHash(String previousHash) {
+        requireMutable("previousHash");
+        this.previousHash = previousHash;
+    }
+
+    public String getEntryHash() {
+        return entryHash;
+    }
+
+    public void setEntryHash(String entryHash) {
+        requireMutable("entryHash");
+        this.entryHash = entryHash;
     }
 
     // ── Immutability ───────────────────────────────────────────────────────────

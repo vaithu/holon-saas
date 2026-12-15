@@ -1,2 +1,2 @@
 com.holonplatform.multitenant.security.config.TenantSecurityAutoConfiguration
-
+com.holonplatform.multitenant.security.config.TenantIdentityAutoConfiguration

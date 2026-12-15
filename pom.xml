@@ -425,6 +425,78 @@
                 </plugins>
             </build>
         </profile>
+
+        <!--
+            postgres-it profile — the verification bar for the framework's production dialect.
+
+            H2 is the dialect every unit test runs against, and H2 is forgiving in ways
+            PostgreSQL is not: it folds identifiers differently, accepts DDL that only "works"
+            because of its compatibility modes, and coerces types PostgreSQL rejects. The
+            framework's tenant migrations, schema-switch SQL and per-tenant pool behaviour are
+            therefore proven against a real PostgreSQL server through Testcontainers.
+
+            Activate with:  mvn -Ppostgres-it verify
+
+            The profile adds the Testcontainers / PostgreSQL / Flyway-PostgreSQL test
+            dependencies to every module, so any module can host a Postgres-backed test without
+            touching its own pom, and it FAILS FAST at validate when no Docker daemon is
+            reachable. That check is the point of the profile: the Postgres tests are annotated
+            @Testcontainers(disabledWithoutDocker = true), so without it a machine or runner
+            without Docker would silently skip them and report a green build that never ran any
+            PostgreSQL coverage at all.
+        -->
+        <profile>
+            <id>postgres-it</id>
+            <dependencies>
+                <dependency>
+                    <groupId>org.testcontainers</groupId>
+                    <artifactId>testcontainers-junit-jupiter</artifactId>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.testcontainers</groupId>
+                    <artifactId>testcontainers-postgresql</artifactId>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.postgresql</groupId>
+                    <artifactId>postgresql</artifactId>
+                    <scope>test</scope>
+                </dependency>
+                <!-- Flyway 10+ moved PostgreSQL support out of flyway-core into its own module;
+                     without it Flyway cannot migrate a Postgres schema at all. -->
+                <dependency>
+                    <groupId>org.flywaydb</groupId>
+                    <artifactId>flyway-database-postgresql</artifactId>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>require-docker</id>
+                                <phase>validate</phase>
+                                <goals>
+                                    <goal>exec</goal>
+                                </goals>
+                                <configuration>
+                                    <executable>sh</executable>
+                                    <arguments>
+                                        <argument>-c</argument>
+                                        <argument>docker info &gt;/dev/null 2&gt;&amp;1 || { echo "The postgres-it profile requires a reachable Docker daemon (Testcontainers). Without it the PostgreSQL tests would silently skip and the build would claim coverage it never ran."; exit 1; }</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 
 </project>

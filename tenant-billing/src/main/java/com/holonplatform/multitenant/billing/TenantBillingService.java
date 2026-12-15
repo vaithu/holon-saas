@@ -102,6 +102,58 @@ public interface TenantBillingService {
      */
     Subscription expire(String tenantId);
 
+    /**
+     * Marks a live subscription as {@link SubscriptionStatus#PAST_DUE} after a failed payment.
+     *
+     * <p>Additive default method so existing custom implementations keep compiling; the
+     * framework implementation validates the transition and writes it with a compare-and-set.
+     * Idempotent when already {@code PAST_DUE}. A {@code CANCELLED} or {@code EXPIRED}
+     * subscription is refused — dunning must not resurrect a subscription that has ended.
+     *
+     * @param tenantId tenant; must not be null
+     * @return updated subscription
+     * @throws TenantBillingException if no subscription exists or the transition is not allowed
+     */
+    default Subscription markPastDue(String tenantId) {
+        throw new UnsupportedOperationException(
+                "markPastDue is not implemented by " + getClass().getName());
+    }
+
+    /**
+     * Returns a {@link SubscriptionStatus#PAST_DUE} (or {@link SubscriptionStatus#TRIALING})
+     * subscription to {@link SubscriptionStatus#ACTIVE} after payment succeeds.
+     *
+     * <p>Additive default method; see {@link #markPastDue(String)}. A {@code CANCELLED} or
+     * {@code EXPIRED} subscription is refused.
+     *
+     * @param tenantId tenant; must not be null
+     * @return updated subscription
+     * @throws TenantBillingException if no subscription exists or the transition is not allowed
+     */
+    default Subscription reactivate(String tenantId) {
+        throw new UnsupportedOperationException(
+                "reactivate is not implemented by " + getClass().getName());
+    }
+
+    /**
+     * Moves a live subscription's billing period forward and activates it.
+     *
+     * <p>Additive default method. Called by renewal only after the renewed period is paid (or an
+     * invoice for it is already settled). The current {@code periodEnd} is part of the
+     * compare-and-set guard so a concurrent change is detected rather than overwritten.
+     *
+     * @param tenantId      tenant; must not be null
+     * @param newPeriodStart new period start; must not be null
+     * @param newPeriodEnd   new period end; must not be null and after the start
+     * @return updated subscription
+     * @throws TenantBillingException if no subscription exists, the status cannot become
+     *                               {@code ACTIVE}, or the row changed concurrently
+     */
+    default Subscription renewPeriod(String tenantId, Instant newPeriodStart, Instant newPeriodEnd) {
+        throw new UnsupportedOperationException(
+                "renewPeriod is not implemented by " + getClass().getName());
+    }
+
     // ── Invoice tracking ──────────────────────────────────────────────────────
 
     /**

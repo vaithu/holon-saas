@@ -110,6 +110,58 @@ public interface TenantRateLimiter {
     }
 
     /**
+     * Attempts to acquire one permit inside a subject-scoped bucket ({@link RateLimitScope#USER}
+     * or {@link RateLimitScope#IP}) and returns the full outcome.
+     *
+     * <p>The bucket is the one for {@code (tenantId, baseKey, subject)}: the scope and subject are
+     * encoded into the key by {@link ScopedRateLimitKeys}, which is why both shipped
+     * implementations resolve a {@link LimitDefinition} through the base key. An application
+     * registers the limit once on the base key and gets one bucket per user/IP for free.
+     *
+     * <p>An unresolvable or blank subject is charged to the tenant bucket (the key is composed
+     * unchanged), never to an unlimited or shared-unknown bucket — see {@link RateLimitScope}.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param key      the configured rate-limit key (the base key); must not be null
+     * @param scope    the scope; null or {@link RateLimitScope#TENANT} means the tenant bucket
+     * @param subject  the user id or client IP; may be null/blank (falls back to the tenant)
+     * @return the acquisition outcome; never null
+     */
+    default RateLimitResult attempt(String tenantId, String key, RateLimitScope scope, String subject) {
+        return attempt(tenantId, ScopedRateLimitKeys.compose(key, scope, subject));
+    }
+
+    /**
+     * Acquires one permit inside a subject-scoped bucket or throws
+     * {@link RateLimitExceededException}. The exception's {@code limitKey} is the scoped key
+     * (e.g. {@code api.requests#user:alice}) so the offending subject shows up in logs and in
+     * the {@code 429} body, while the {@link LimitDefinition} is still the base key's.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param key      the configured rate-limit key (the base key); must not be null
+     * @param scope    the scope; null or {@link RateLimitScope#TENANT} means the tenant bucket
+     * @param subject  the user id or client IP; may be null/blank (falls back to the tenant)
+     * @throws RateLimitExceededException if the limit is exceeded
+     */
+    default void acquireOrThrow(String tenantId, String key, RateLimitScope scope, String subject) {
+        String scopedKey = ScopedRateLimitKeys.compose(key, scope, subject);
+        RateLimitResult result = attempt(tenantId, scopedKey);
+        if (result.allowed()) {
+            return;
+        }
+        // Look the definition up on the base key: that is where applications register it.
+        Optional<LimitDefinition> def = findDefinition(ScopedRateLimitKeys.baseKey(scopedKey));
+        if (def.isPresent()) {
+            throw new RateLimitExceededException(tenantId, scopedKey,
+                    def.get().maxRequests(), def.get().window().toSeconds(), result);
+        }
+        throw new RateLimitExceededException(tenantId, scopedKey, 0L, 0L, result,
+                "Rate limit exceeded for tenant '" + tenantId + "' on '" + scopedKey
+                        + "': no LimitDefinition is registered for key '"
+                        + ScopedRateLimitKeys.baseKey(scopedKey) + "'");
+    }
+
+    /**
      * Returns the {@link LimitDefinition} configured for the given key.
      *
      * <p>This is a configuration lookup, not a request-path operation: it throws

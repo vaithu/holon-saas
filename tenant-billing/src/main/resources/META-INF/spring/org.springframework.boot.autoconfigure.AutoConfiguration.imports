@@ -1,2 +1,2 @@
 com.holonplatform.multitenant.billing.config.TenantBillingAutoConfiguration
-
+com.holonplatform.multitenant.billing.config.TenantBillingMeteringAutoConfiguration

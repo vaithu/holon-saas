@@ -56,4 +56,22 @@ class TenantUserServiceRoleResolverTest {
     void invitedUser_resolvesEmpty() {
         assertThat(resolverFor(user(TenantUserStatus.INVITED)).resolve("acme", "alice@acme.com")).isEmpty();
     }
+
+    @Test
+    @DisplayName("locked users resolve no role")
+    void lockedUser_resolvesEmpty() {
+        TenantUser locked = user(TenantUserStatus.ACTIVE);
+        locked.setLockedUntil(java.time.Instant.now().plusSeconds(60));
+
+        assertThat(resolverFor(locked).resolve("acme", "alice@acme.com")).isEmpty();
+    }
+
+    @Test
+    @DisplayName("a user whose lockout window expired resolves their role again")
+    void expiredLock_resolvesRole() {
+        TenantUser unlocked = user(TenantUserStatus.ACTIVE);
+        unlocked.setLockedUntil(java.time.Instant.now().minusSeconds(60));
+
+        assertThat(resolverFor(unlocked).resolve("acme", "alice@acme.com")).isPresent();
+    }
 }

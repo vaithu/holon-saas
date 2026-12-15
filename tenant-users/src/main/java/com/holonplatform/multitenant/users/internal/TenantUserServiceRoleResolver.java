@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserStatus;
 
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -35,10 +36,12 @@ public class TenantUserServiceRoleResolver implements TenantUserRoleResolver {
 
     @Override
     public Optional<ResolvedTenantUserRole> resolve(String tenantId, String email) {
+        Instant now = Instant.now();
         return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, email)
                 // Only ACTIVE memberships may authorize anything. SUSPENDED, INVITED and REMOVED
-                // users must resolve to no role at all.
+                // users must resolve to no role at all, and neither may a temporarily locked one.
                 .filter(user -> user.getStatus() == TenantUserStatus.ACTIVE)
+                .filter(user -> !user.isLockedAt(now))
                 .map(this::toResolvedRole);
     }
 

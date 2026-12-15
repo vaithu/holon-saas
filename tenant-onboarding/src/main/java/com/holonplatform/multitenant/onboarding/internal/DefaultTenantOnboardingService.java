@@ -5,6 +5,9 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantIdentifiers;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleEvent;
+import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
@@ -21,6 +24,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -109,7 +113,7 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
         }
 
         // ── 3-5. Schema migration, activation, events (with rollback) ──────
-        return provisionAndActivate(provisioning, true);
+        return provisionAndActivate(provisioning, true, false);
     }
 
     @Override
@@ -137,23 +141,39 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
                             + " and cannot be resumed (only PROVISIONING or ACTIVE)");
         }
         log.info("Resuming provisioning for tenant '{}'", tenantId);
-        return provisionAndActivate(existing, false);
+        TenantDetails withHistory = ProvisioningHistoryCodec.append(existing,
+                ProvisioningHistoryEntry.of(ProvisioningHistoryEntry.RESUME_STARTED, "resume requested"));
+        platformCall(() -> {
+            repository.save(withHistory);
+            return null;
+        });
+        return provisionAndActivate(withHistory, false, true);
     }
 
     @Override
     public int cleanupStaleProvisioning(Duration maxAge) {
+        return cleanupStaleProvisioning(maxAge, () -> true);
+    }
+
+    @Override
+    public int cleanupStaleProvisioning(Duration maxAge, java.util.function.BooleanSupplier lockHeld) {
         Objects.requireNonNull(maxAge, "maxAge must not be null");
         if (maxAge.isNegative()) {
             throw new IllegalArgumentException("maxAge must not be negative");
         }
-        return withoutTenantScope(() -> doCleanupStaleProvisioning(maxAge));
+        java.util.function.BooleanSupplier lease = lockHeld != null ? lockHeld : () -> true;
+        return withoutTenantScope(() -> doCleanupStaleProvisioning(maxAge, lease));
     }
 
-    private int doCleanupStaleProvisioning(Duration maxAge) {
+    private int doCleanupStaleProvisioning(Duration maxAge, java.util.function.BooleanSupplier lockHeld) {
         long cutoff = System.currentTimeMillis() - maxAge.toMillis();
         List<TenantDetails> all = platformCall(() -> repository.findAll());
         int removed = 0;
         for (TenantDetails tenant : all) {
+            if (!lockHeld.getAsBoolean()) {
+                log.warn("Job lock lease lost — stopping stale provisioning cleanup with tenants remaining");
+                break;
+            }
             if (tenant.status() != TenantStatus.PROVISIONING) {
                 continue;
             }
@@ -166,6 +186,9 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
                 continue;
             }
             try {
+                TenantDetails cleaned = ProvisioningHistoryCodec.append(tenant,
+                        ProvisioningHistoryEntry.of(ProvisioningHistoryEntry.STALE_CLEANED,
+                                "stale PROVISIONING row cleaned up"));
                 dropSchemaBestEffort(tenant.tenantId());
                 try {
                     platformCall(() -> {
@@ -176,11 +199,14 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
                     log.warn("Repository could not delete stale PROVISIONING tenant '{}' ({}) — "
                             + "marking it DELETED", tenant.tenantId(), deleteEx.getMessage());
                     platformCall(() -> {
-                        repository.save(tenant.toBuilder().status(TenantStatus.DELETED).build());
+                        repository.save(cleaned.toBuilder().status(TenantStatus.DELETED).build());
                         return null;
                     });
                 }
                 removed++;
+                publishLifecycleEvent(tenant.tenantId(), TenantLifecycleEvent.Phase.PROVISIONING_STALE_RECOVERED,
+                        TenantStatus.PROVISIONING, TenantStatus.DELETED,
+                        Map.of("provisioningStartedAt", startedAt == null ? "unknown" : Long.toString(startedAt)));
                 log.warn("Cleaned up stale PROVISIONING tenant '{}' (provisioning started at {})",
                         tenant.tenantId(), startedAt);
             } catch (Exception e) {
@@ -196,7 +222,8 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
      * rolled back on failure; when false (resume), the existing row is left for a later retry.
      */
     private TenantOnboardingResult provisionAndActivate(TenantDetails provisioning,
-                                                        boolean deleteRowOnFailure) {
+                                                        boolean deleteRowOnFailure,
+                                                        boolean resumed) {
         String tenantId = provisioning.tenantId();
         try {
             if (schemaInitializer != null) {
@@ -210,9 +237,12 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
             }
 
             // ── Activate ───────────────────────────────────────────────────
-            TenantDetails active = provisioning.toBuilder()
+            TenantDetails activeDetails = provisioning.toBuilder()
                     .status(TenantStatus.ACTIVE)
                     .build();
+            TenantDetails active = ProvisioningHistoryCodec.append(activeDetails,
+                    ProvisioningHistoryEntry.of(ProvisioningHistoryEntry.PROVISIONING_ACTIVATED,
+                            resumed ? "provisioning resumed" : "onboarded"));
             platformCall(() -> {
                 repository.save(active);
                 return null;
@@ -230,8 +260,16 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
 
         } catch (Exception ex) {
 
+            TenantDetails failed = ProvisioningHistoryCodec.append(provisioning,
+                    ProvisioningHistoryEntry.of(
+                            resumed ? ProvisioningHistoryEntry.RESUME_FAILED
+                                    : ProvisioningHistoryEntry.PROVISIONING_FAILED,
+                            ex.getMessage()));
+
             if (deleteRowOnFailure) {
-                rollback(tenantId, provisioning);
+                rollback(tenantId, failed);
+            } else {
+                persistFailureHistoryBestEffort(tenantId, failed);
             }
 
             Throwable failedEventFailure = publishSafely(new TenantOnboardingFailedEvent(this, tenantId, ex));
@@ -289,6 +327,35 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
         } catch (Exception rollbackEx) {
             log.error("Could not roll back tenant '{}' to DELETED state", tenantId, rollbackEx);
         }
+    }
+
+    @Override
+    public List<ProvisioningHistoryEntry> provisioningHistory(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        return withoutTenantScope(() -> platformCall(() -> repository.findById(tenantId)
+                .map(tenant -> ProvisioningHistoryCodec.decode(
+                        tenant.attributes().get(TenantLifecycleAttributes.PROVISIONING_HISTORY)))
+                .orElse(List.of())));
+    }
+
+    /**
+     * Records a failed resume attempt on the existing PROVISIONING row so operators can see how
+     * often recovery was tried. Best effort: a failure here must not mask the original error.
+     */
+    private void persistFailureHistoryBestEffort(String tenantId, TenantDetails failed) {
+        try {
+            platformCall(() -> {
+                repository.save(failed);
+                return null;
+            });
+        } catch (RuntimeException e) {
+            log.warn("Could not record failed provisioning attempt for tenant '{}'", tenantId, e);
+        }
+    }
+
+    private void publishLifecycleEvent(String tenantId, TenantLifecycleEvent.Phase phase,
+            TenantStatus previousStatus, TenantStatus newStatus, Map<String, String> details) {
+        publishSafely(new TenantLifecycleEvent(this, tenantId, phase, previousStatus, newStatus, details));
     }
 
     private void dropSchemaBestEffort(String tenantId) {
@@ -361,7 +428,13 @@ public class DefaultTenantOnboardingService implements TenantOnboardingService {
         if (status == TenantStatus.PROVISIONING) {
             b.attribute(PROVISIONING_STARTED_AT_ATTRIBUTE, Long.toString(System.currentTimeMillis()));
         }
-        return b.build();
+        TenantDetails details = b.build();
+        if (status == TenantStatus.PROVISIONING) {
+            details = ProvisioningHistoryCodec.append(details,
+                    ProvisioningHistoryEntry.of(ProvisioningHistoryEntry.PROVISIONING_STARTED,
+                            "onboard requested"));
+        }
+        return details;
     }
 
     private static Long parseTimestamp(String value) {

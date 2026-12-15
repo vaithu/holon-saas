@@ -47,6 +47,53 @@ class FrameworkReservedTableNamesSyncTest {
 		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.MODULE_TABLES);
 	}
 
+	@Test
+	void identityTables_matchActualMigrationScripts() throws IOException {
+		Set<String> tablesInScript = new LinkedHashSet<>();
+		tablesInScript.addAll(tableNamesIn("db/tenant-migration/V1.2__identity_access.sql"));
+		tablesInScript.addAll(tableNamesIn("db/tenant-migration/V1.3__api_keys_and_sessions.sql"));
+
+		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.IDENTITY_TABLES);
+	}
+
+	@Test
+	void lifecycleTables_matchActualMigrationScript() throws IOException {
+		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.4__tenant_lifecycle.sql");
+
+		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.LIFECYCLE_TABLES);
+	}
+
+	@Test
+	void billingTables_matchActualMigrationScript() throws IOException {
+		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.5__billing_metering.sql");
+
+		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.BILLING_TABLES);
+	}
+
+	@Test
+	void operationsTables_matchActualMigrationScript() throws IOException {
+		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.6__operations.sql");
+
+		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.OPERATIONS_TABLES);
+	}
+
+	@Test
+	void all_containsEveryScriptTable() throws IOException {
+		Set<String> everyTableInScripts = new LinkedHashSet<>();
+		for (String script : new String[] {
+				"db/tenant-migration/V1__tenant_baseline.sql",
+				"db/tenant-migration/V1.1__tenant_framework_module_tables.sql",
+				"db/tenant-migration/V1.2__identity_access.sql",
+				"db/tenant-migration/V1.3__api_keys_and_sessions.sql",
+				"db/tenant-migration/V1.4__tenant_lifecycle.sql",
+				"db/tenant-migration/V1.5__billing_metering.sql",
+				"db/tenant-migration/V1.6__operations.sql" }) {
+			everyTableInScripts.addAll(tableNamesIn(script));
+		}
+
+		assertThat(FrameworkReservedTableNames.ALL).isEqualTo(everyTableInScripts);
+	}
+
 	private static Set<String> tableNamesIn(String classpathResource) throws IOException {
 		Set<String> tableNames = new LinkedHashSet<>();
 		try (InputStream in = FrameworkReservedTableNamesSyncTest.class.getClassLoader()

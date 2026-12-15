@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.users;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -111,6 +112,65 @@ public interface TenantUserService {
      * @param userId   user; must not be null
      */
     void recordLogin(String tenantId, String userId);
+
+    /**
+     * Records a failed login attempt for the account with the given email and locks it once the
+     * configured maximum number of consecutive failures is reached.
+     *
+     * <p>Called on the authentication failure path, where no authenticated principal exists yet,
+     * so implementations must not be permission-gated. Unknown/removed accounts are a silent
+     * no-op (the failure cannot be attributed to a membership).
+     *
+     * @param tenantId tenant; must not be null
+     * @param email    account email; must not be null
+     */
+    default void recordFailedLogin(String tenantId, String email) {
+        throw new UnsupportedOperationException(
+                "This TenantUserService implementation does not support recordFailedLogin; override it to persist login lockout state");
+    }
+
+    /**
+     * Returns {@code true} if the account is currently locked due to too many failed login
+     * attempts. Unknown/removed accounts are reported as not locked (they resolve no role anyway).
+     *
+     * @param tenantId tenant; must not be null
+     * @param email    account email; must not be null
+     * @return {@code true} if the account is currently locked
+     */
+    default boolean isLocked(String tenantId, String email) {
+        return findByEmail(tenantId, email)
+                .map(user -> user.isLockedAt(Instant.now()))
+                .orElse(false);
+    }
+
+    /**
+     * Returns {@code true} if the account's email address is verified.
+     *
+     * @param tenantId tenant; must not be null
+     * @param email    account email; must not be null
+     * @return {@code true} if verified
+     */
+    default boolean isEmailVerified(String tenantId, String email) {
+        return findByEmail(tenantId, email)
+                .map(TenantUser::isEmailVerified)
+                .orElse(false);
+    }
+
+    /**
+     * Marks the account's email address as verified.
+     *
+     * <p>Called after a verification token has been validated (the caller may be unauthenticated),
+     * so implementations must not be permission-gated. Implementations that cannot persist this
+     * state should keep the default and fail closed with {@link UnsupportedOperationException}.
+     *
+     * @param tenantId tenant; must not be null
+     * @param email    account email; must not be null
+     * @throws TenantUserException if no active membership exists for the email
+     */
+    default void markEmailVerified(String tenantId, String email) {
+        throw new UnsupportedOperationException(
+                "This TenantUserService implementation does not support markEmailVerified; override it to persist email verification state");
+    }
 
     // ── Read ─────────────────────────────────────────────────────────────────
 

@@ -53,6 +53,17 @@
             <artifactId>spring-boot-autoconfigure</artifactId>
             <optional>true</optional>
         </dependency>
+        <!--
+            Optional: only used to listen for TenantOnboardingCompletedEvent in the default
+            permission provisioner. Marked optional so consumers that use tenant-permissions
+            without tenant-onboarding do not pull in the onboarding/JPA stack transitively;
+            the provisioning bean is registered from a @ConditionalOnClass nested configuration.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-onboarding</artifactId>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-persistence</artifactId>

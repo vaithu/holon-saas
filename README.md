@@ -360,6 +360,7 @@ console, fine-grained permissions, and building your UI layer on top.
 | [`docs/multi-tenant-crm-guide.md`](docs/multi-tenant-crm-guide.md) | The complete 16-step feature tutorial (billing, permissions, admin console, UI layer, WhatsApp, ...) |
 | [`docs/new-saas-app-checklist.md`](docs/new-saas-app-checklist.md) | Pre-flight checklist of real pitfalls (entity mapping, transaction boundaries, migration naming, go-live checklist) |
 | [`docs/vaadin-flow-integration-guide.md`](docs/vaadin-flow-integration-guide.md) | Wiring this framework into a Vaadin Flow front end specifically |
+| [`docs/platform-capabilities.md`](docs/platform-capabilities.md) | What the framework covers beyond the basics: passwords/MFA/API keys/sessions, plan catalogue and offboarding, payment gateway + metering + dunning, audit hardening, quotas, rate limits, cluster-safe jobs — and the known gaps |
 
 ---
 
@@ -444,6 +445,11 @@ mvn test
 
 # Skip tests
 mvn install -DskipTests
+
+# Same reactor, but with the Testcontainers-backed PostgreSQL tests actually running.
+# The profile fails at validate when no Docker daemon is reachable, so a Docker-less machine
+# cannot report a green build that silently skipped every PostgreSQL test.
+mvn -Ppostgres-it verify
 ```
 
 ---

@@ -127,6 +127,22 @@ public interface AuditEntryProperties {
      */
     TemporalProperty<Instant> CREATED_AT = TemporalProperty.create("createdAt", Instant.class);
 
+    // ── Tamper evidence ────────────────────────────────────────────────────────
+
+    /**
+     * Hash of the preceding chain entry (or {@code GENESIS}). Nullable for rows that predate
+     * hash-chaining.
+     */
+    StringProperty PREVIOUS_HASH = StringProperty.create("previousHash")
+        .withValidator(maxLength(64));
+
+    /**
+     * SHA-256 over this entry's canonical fields and its previous hash. Nullable for rows that
+     * predate hash-chaining.
+     */
+    StringProperty ENTRY_HASH = StringProperty.create("entryHash")
+        .withValidator(maxLength(64));
+
     // ── Validators ─────────────────────────────────────────────────────────────
 
     /**

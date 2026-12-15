@@ -14,6 +14,7 @@ import com.holonplatform.multitenant.signup.AccountCredentialsStore;
 import com.holonplatform.multitenant.signup.SignupException;
 import com.holonplatform.multitenant.signup.SignupRequest;
 import com.holonplatform.multitenant.signup.SignupService;
+import com.holonplatform.multitenant.signup.password.PasswordPolicy;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserException;
@@ -72,10 +73,10 @@ public class DefaultSignupService implements SignupService {
 
     private static final Logger log = LoggerFactory.getLogger(DefaultSignupService.class);
 
-    /** Minimum accepted password length. */
-    public static final int MIN_PASSWORD_LENGTH = 8;
-    /** Maximum accepted password length (guards against hashing huge inputs). */
-    public static final int MAX_PASSWORD_LENGTH = 128;
+    /** Minimum accepted password length (kept for source compatibility; see {@link PasswordPolicy}). */
+    public static final int MIN_PASSWORD_LENGTH = PasswordPolicy.MIN_LENGTH;
+    /** Maximum accepted password length (kept for source compatibility; see {@link PasswordPolicy}). */
+    public static final int MAX_PASSWORD_LENGTH = PasswordPolicy.MAX_LENGTH;
 
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
 
@@ -231,30 +232,15 @@ public class DefaultSignupService implements SignupService {
         return trimmed.toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * Delegates to the framework-wide {@link PasswordPolicy}. The violation message is wrapped in
+     * {@link SignupException} so callers keep seeing the same exception type and byte-identical
+     * messages as before the policy was extracted.
+     */
     private static void validatePassword(String rawPassword) {
-        if (rawPassword.length() < MIN_PASSWORD_LENGTH) {
-            throw new SignupException(
-                    "Password must be at least " + MIN_PASSWORD_LENGTH + " characters long");
-        }
-        if (rawPassword.length() > MAX_PASSWORD_LENGTH) {
-            throw new SignupException(
-                    "Password must be at most " + MAX_PASSWORD_LENGTH + " characters long");
-        }
-        boolean hasLetter = false;
-        boolean hasDigitOrSymbol = false;
-        for (int i = 0; i < rawPassword.length(); i++) {
-            char c = rawPassword.charAt(i);
-            if (Character.isLetter(c)) {
-                hasLetter = true;
-            } else if (Character.isDigit(c)
-                    || (!Character.isWhitespace(c) && !Character.isLetterOrDigit(c))) {
-                hasDigitOrSymbol = true;
-            }
-        }
-        if (!hasLetter || !hasDigitOrSymbol) {
-            throw new SignupException(
-                    "Password must contain at least one letter and one digit or symbol");
-        }
+        PasswordPolicy.validate(rawPassword).ifPresent(message -> {
+            throw new SignupException(message);
+        });
     }
 
     private static boolean isAlreadyMember(TenantUserException exception) {
