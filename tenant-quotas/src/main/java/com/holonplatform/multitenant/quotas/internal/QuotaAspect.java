@@ -1,10 +1,11 @@
 package com.holonplatform.multitenant.quotas.internal;
 
 import com.holonplatform.multitenant.TenantContext;
-import com.holonplatform.multitenant.quotas.QuotaCheckResult;
-import com.holonplatform.multitenant.quotas.QuotaKey;
+import com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy;
+import com.holonplatform.multitenant.quotas.QuotaReservation;
 import com.holonplatform.multitenant.quotas.TenantQuotaService;
 import com.holonplatform.multitenant.quotas.annotation.EnforceQuota;
+import com.holonplatform.multitenant.quotas.exception.QuotaConfigurationException;
 import com.holonplatform.multitenant.quotas.exception.QuotaExceededException;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
@@ -16,7 +17,19 @@ import org.springframework.core.annotation.Order;
 /**
  * AOP aspect that enforces {@link EnforceQuota} around annotated methods.
  *
- * <p>Bypassed when no tenant is present in the current context (system/admin calls).</p>
+ * <h2>Reserve, then proceed</h2>
+ * <p>The aspect does not simply check the quota and then continue: it takes a
+ * {@link QuotaReservation} (an atomic claim on one unit) before running the method and commits
+ * it only if the method returns normally. A concurrent caller in the same instance therefore
+ * sees the in-flight unit and is refused at the limit, and a method that throws gives its unit
+ * back instead of leaking it.
+ *
+ * <h2>No tenant bound</h2>
+ * <p>An {@code @EnforceQuota} method invoked with no tenant in {@link TenantContext} — platform
+ * or admin code — cannot be evaluated against a plan. That used to be a silent bypass; by
+ * default the aspect now fails closed with a {@link QuotaConfigurationException}. Applications
+ * that legitimately call quota-annotated methods from platform code can opt out with
+ * {@code holon.tenant.quotas.fail-on-missing-tenant=false}, which restores the bypass.
  */
 @Aspect
 @Order(20)
@@ -25,44 +38,65 @@ public class QuotaAspect {
     private static final Logger log = LoggerFactory.getLogger(QuotaAspect.class);
 
     private final TenantQuotaService quotaService;
+    private final QuotaEnforcementPolicy policy;
 
+    /**
+     * Creates an aspect using the strict {@link QuotaEnforcementPolicy#strict() policy}.
+     *
+     * @param quotaService the quota service; must not be null
+     */
     public QuotaAspect(TenantQuotaService quotaService) {
-        this.quotaService = quotaService;
+        this(quotaService, QuotaEnforcementPolicy.strict());
     }
 
     /**
-     * Checks the quota, runs the method, and then drops the cached usage count.
+     * Creates an aspect with an explicit policy.
      *
-     * <p>The eviction is what makes consecutive calls see each other. Usage is cached for a
-     * short interval to keep {@code @EnforceQuota} from issuing a {@code COUNT(*)} on every
-     * invocation; without evicting after a successful call, a tenant sitting one below its
-     * limit could pass the check repeatedly for the whole cache lifetime and overshoot by as
-     * many calls as fit into it.
+     * @param quotaService the quota service; must not be null
+     * @param policy       what to do when the quota cannot be evaluated; {@code null} means strict
      */
+    public QuotaAspect(TenantQuotaService quotaService, QuotaEnforcementPolicy policy) {
+        this.quotaService = quotaService;
+        this.policy = policy != null ? policy : QuotaEnforcementPolicy.strict();
+    }
+
     @Around("@annotation(enforceQuota)")
     public Object enforce(ProceedingJoinPoint joinPoint, EnforceQuota enforceQuota) throws Throwable {
         String tenantId = TenantContext.peekTenantId();
         if (tenantId == null) {
+            if (policy.failOnMissingTenant()) {
+                throw new QuotaConfigurationException(enforceQuota.value(),
+                        "@EnforceQuota('" + enforceQuota.value() + "') cannot be evaluated: no "
+                                + "tenant is bound to the current context. Bind one, or set "
+                                + "holon.tenant.quotas.fail-on-missing-tenant=false to bypass "
+                                + "quota enforcement outside a tenant context");
+            }
             log.trace("@EnforceQuota('{}') bypassed — no tenant context", enforceQuota.value());
             return joinPoint.proceed();
         }
 
-        QuotaCheckResult result = quotaService.checkQuota(tenantId, enforceQuota.value());
-        if (result.exceeded()) {
+        QuotaReservation reservation;
+        try {
+            reservation = quotaService.reserve(tenantId, enforceQuota.value());
+        } catch (QuotaExceededException e) {
+            // Re-raise with the message configured on the annotation.
             log.debug("@EnforceQuota('{}') exceeded for tenant '{}': limit={}, usage={}",
-                      enforceQuota.value(), tenantId, result.limit(), result.currentUsage());
-
-            // Find the actual QuotaKey for a well-typed exception
-            QuotaKey key = result.key();
-            throw new QuotaExceededException(key, result.limit(), result.currentUsage(),
-                                             enforceQuota.message());
+                    enforceQuota.value(), tenantId, e.getLimit(), e.getCurrentUsage());
+            throw new QuotaExceededException(e.getQuotaKey(), e.getLimit(), e.getCurrentUsage(),
+                    enforceQuota.message());
         }
 
-        Object returned = joinPoint.proceed();
-
-        // Only on success: a method that threw consumed nothing.
-        quotaService.invalidateUsageCache(tenantId, result.key());
-        return returned;
+        boolean committed = false;
+        try {
+            Object returned = joinPoint.proceed();
+            reservation.commit();
+            committed = true;
+            return returned;
+        } finally {
+            if (!committed) {
+                // The method threw: the unit it reserved was never consumed.
+                reservation.release();
+            }
+        }
     }
 }
-

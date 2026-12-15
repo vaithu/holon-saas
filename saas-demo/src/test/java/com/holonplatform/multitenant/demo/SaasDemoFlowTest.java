@@ -21,7 +21,6 @@ import com.holonplatform.multitenant.demo.service.DemoTenantProvisioner;
 import com.holonplatform.multitenant.demo.service.SalesService;
 import com.holonplatform.multitenant.invitations.InvitationRequest;
 import com.holonplatform.multitenant.invitations.TenantInvitationService;
-import com.holonplatform.multitenant.invitations.UserInvitation;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.exception.PermissionDeniedException;
 import com.holonplatform.multitenant.users.TenantRole;
@@ -64,17 +63,21 @@ class SaasDemoFlowTest {
 
         // 2. The owner is a real member of the workspace and holds the wildcard permission.
         authenticateAs("owner@acme.test");
+
+        // The raw invitation token exists only in the value returned by invite(...) — the stored
+        // invitation keeps a hash, so it cannot be read back out of the database later.
+        String[] tokens = new String[2];
         TenantContextTemplate.run(tenant, () -> {
             assertThat(permissionService.currentUserHasPermission(DemoRoles.USER_INVITE)).isTrue();
 
             // 3. The owner invites a salesman and an accountant.
-            invite(workspace, "alice@acme.test", DemoRoles.SALESMAN);
-            invite(workspace, "bob@acme.test", DemoRoles.ACCOUNTANT);
+            tokens[0] = invite(workspace, "alice@acme.test", DemoRoles.SALESMAN);
+            tokens[1] = invite(workspace, "bob@acme.test", DemoRoles.ACCOUNTANT);
         });
 
         // 4. Both invitees accept, choosing their own password.
-        String aliceToken = pendingTokenFor(tenant, "alice@acme.test");
-        String bobToken   = pendingTokenFor(tenant, "bob@acme.test");
+        String aliceToken = tokens[0];
+        String bobToken   = tokens[1];
 
         SecurityContextHolder.clearContext();
         TenantContextTemplate.run(tenant, () -> {
@@ -114,20 +117,12 @@ class SaasDemoFlowTest {
         });
     }
 
-    private void invite(String tenantId, String email, String jobRole) {
-        invitationService.invite(InvitationRequest.builder(tenantId, email)
+    /** Invites a member and returns the raw token from the invitation link. */
+    private String invite(String tenantId, String email, String jobRole) {
+        return invitationService.invite(InvitationRequest.builder(tenantId, email)
                 .platformRole(TenantRole.MEMBER)
                 .jobRole(jobRole)
-                .build());
-    }
-
-    private String pendingTokenFor(TenantDetails tenant, String email) {
-        return authenticatedAs("owner@acme.test", () -> TenantContextTemplate.call(tenant,
-                () -> invitationService.findByEmail(tenant.tenantId(), email).stream()
-                        .filter(UserInvitation::isPending)
-                        .map(UserInvitation::token)
-                        .findFirst()
-                        .orElseThrow(() -> new AssertionError("No pending invitation for " + email))));
+                .build()).token();
     }
 
     private static void authenticateAs(String email) {

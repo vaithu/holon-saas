@@ -16,16 +16,18 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Thin HTTP wrapper around the <b>Meta WhatsApp Business Cloud API v21.0</b>.
+ * Thin HTTP wrapper around the <b>Meta WhatsApp Business Cloud API</b>.
  *
- * <p>Instances are created per-tenant (or shared in SHARED mode) by
- * {@link com.holonplatform.multitenant.whatsapp.config.TenantWhatsAppAutoConfiguration}.</p>
+ * <p>Instances are created per-tenant (DEDICATED mode) or shared (SHARED mode) by
+ * {@link com.holonplatform.multitenant.whatsapp.client.WhatsAppClientProvider}.</p>
  *
  * <h3>API endpoints used</h3>
  * <ul>
- *   <li>{@code POST /v21.0/{phone-number-id}/messages} – send any message type</li>
- *   <li>{@code GET  /v21.0/{waba-id}/message_templates} – list approved templates</li>
+ *   <li>{@code POST /{api-version}/{phone-number-id}/messages} – send any message type</li>
+ *   <li>{@code GET  /{api-version}/{waba-id}/message_templates} – list approved templates</li>
  * </ul>
+ * <p>The API version is configured via {@code holon.tenant.whatsapp.api-version}
+ * (default {@code v21.0}).</p>
  *
  * <h3>Auth</h3>
  * Uses a <em>System User Access Token</em> passed as {@code Authorization: Bearer <token>}.
@@ -34,20 +36,36 @@ import java.util.Map;
 public class WhatsAppCloudApiClient {
 
     private static final Logger log = LoggerFactory.getLogger(WhatsAppCloudApiClient.class);
-    private static final String BASE_URL = "https://graph.facebook.com/v21.0";
+    private static final String DEFAULT_API_VERSION = "v21.0";
+    private static final String GRAPH_BASE = "https://graph.facebook.com/";
 
     private final String phoneNumberId;
     private final String wabaId;
+    private final String baseUrl;
     private final RestClient restClient;
 
+    /** Backwards-compatible constructor using the default API version ({@code v21.0}). */
     public WhatsAppCloudApiClient(String phoneNumberId, String wabaId, String accessToken) {
+        this(phoneNumberId, wabaId, accessToken, DEFAULT_API_VERSION);
+    }
+
+    public WhatsAppCloudApiClient(String phoneNumberId, String wabaId, String accessToken, String apiVersion) {
         this.phoneNumberId = phoneNumberId;
         this.wabaId = wabaId;
+        String version = (apiVersion == null || apiVersion.isBlank())
+                ? DEFAULT_API_VERSION
+                : apiVersion.trim().replaceAll("^/+", "").replaceAll("/+$", "");
+        this.baseUrl = GRAPH_BASE + version;
         this.restClient = RestClient.builder()
-                .baseUrl(BASE_URL)
+                .baseUrl(this.baseUrl)
                 .defaultHeader("Authorization", "Bearer " + accessToken)
                 .defaultHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
                 .build();
+    }
+
+    /** Returns the Graph API base URL this client was built with (e.g. {@code https://graph.facebook.com/v21.0}). */
+    public String getBaseUrl() {
+        return baseUrl;
     }
 
     // ─── Send text ────────────────────────────────────────────────────────────
@@ -158,7 +176,7 @@ public class WhatsAppCloudApiClient {
         }
     }
 
-    // ─── Internal ───────────────────────────���─────────────────────────────────
+    // ─── Internal ─────────────────────────────────────────────────────────────
 
     private String callMessages(Map<String, Object> body) {
         try {
@@ -200,4 +218,3 @@ public class WhatsAppCloudApiClient {
             @JsonProperty("category") String category,
             @JsonProperty("status") String status) {}
 }
-

@@ -2,6 +2,9 @@ package com.holonplatform.multitenant.security.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Configuration properties for the multi-tenant security layer.
  * All properties are prefixed with {@code holon.tenant.security}.
@@ -11,18 +14,33 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   tenant:
  *     security:
  *       isolation-enforced: true      # 403 on cross-tenant attempt (true = enforce, false = warn only)
+ *       isolation-exempt-paths:       # authenticated requests allowed to skip the isolation check
+ *         - /actuator/**
+ *         - /public/**
  *       isolation-filter-order: -50   # filter ordering (after tenant-core's -100)
  *       aop-enabled: true             # register TenantFeatureAspect
  *       principal-fallback-enabled: true   # bind TenantContext from the authenticated user
  *       principal-fallback-filter-order: -60  # after security (-100), before isolation (-50)
  *       auth-context-registration-enabled: true  # publish a global Holon AuthContext (Spring Security-backed)
  * }</pre>
+ *
+ * @see com.holonplatform.multitenant.security.filter.TenantIsolationFilter
  */
 @ConfigurationProperties(prefix = "holon.tenant.security")
 public class TenantSecurityProperties {
 
 	/** Whether cross-tenant access causes HTTP 403 (true) or just a warning log (false). Default: true. */
 	private boolean isolationEnforced = true;
+
+	/**
+	 * Ant-style path patterns that are exempt from the isolation filter entirely (for example
+	 * {@code /actuator/**} or {@code /public/**}). An authenticated request whose tenant cannot be
+	 * proven is rejected with HTTP 403 unless its path matches one of these patterns.
+	 *
+	 * <p>The list is empty by default (fail closed); applications must opt specific public paths
+	 * out explicitly.
+	 */
+	private List<String> isolationExemptPaths = new ArrayList<>();
 
 	/** Servlet filter order for the isolation filter. Default: -50 (after tenant-core's -100). */
 	private int isolationFilterOrder = -50;
@@ -70,6 +88,9 @@ public class TenantSecurityProperties {
 
 	public boolean isIsolationEnforced()               { return isolationEnforced; }
 	public void setIsolationEnforced(boolean v)        { this.isolationEnforced = v; }
+
+	public List<String> getIsolationExemptPaths()     { return isolationExemptPaths; }
+	public void setIsolationExemptPaths(List<String> v) { this.isolationExemptPaths = v != null ? new ArrayList<>(v) : new ArrayList<>(); }
 
 	public int getIsolationFilterOrder()               { return isolationFilterOrder; }
 	public void setIsolationFilterOrder(int v)         { this.isolationFilterOrder = v; }

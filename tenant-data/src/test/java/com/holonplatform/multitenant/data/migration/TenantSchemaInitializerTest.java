@@ -11,6 +11,8 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
@@ -43,7 +45,101 @@ class TenantSchemaInitializerTest {
 		assertThatThrownBy(() -> initializer.migrate("acme"))
 				.isInstanceOf(TenantMigrationException.class);
 
-		assertThat(schemaExists(bootstrapDs, "TENANT_ACME")).isTrue();
+		// The schema was created by this failed run, so cleanup drops it and evicts the pool.
+		assertThat(schemaExists(bootstrapDs, "tenant_acme")).isFalse();
+		verify(registry).evict("acme");
+	}
+
+	@Test
+	void migrate_flywayFailure_dropsCreatedSchema_andEvictsPool() throws Exception {
+		DataSource h2 = h2InMemoryDataSource();
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(h2);
+		when(registry.getDataSource("fail")).thenReturn(h2);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setDialect(DatabaseDialect.H2);
+		initializer.setAutoCreateSchema(true);
+		initializer.setMigrationLocations("classpath:db/broken-migration");
+
+		assertThatThrownBy(() -> initializer.migrate("fail"))
+				.isInstanceOf(TenantMigrationException.class);
+
+		verify(registry).evict("fail");
+		assertThat(schemaExists(h2, "tenant_fail")).isFalse();
+	}
+
+	@Test
+	void migrate_flywayFailure_keepsPreexistingSchema_butEvictsPool() throws Exception {
+		DataSource h2 = h2InMemoryDataSource();
+		try (Connection connection = h2.getConnection();
+				Statement statement = connection.createStatement()) {
+			statement.execute("CREATE SCHEMA \"tenant_old\"");
+		}
+
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(h2);
+		when(registry.getDataSource("old")).thenReturn(h2);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setDialect(DatabaseDialect.H2);
+		initializer.setAutoCreateSchema(true);
+		initializer.setMigrationLocations("classpath:db/broken-migration");
+
+		assertThatThrownBy(() -> initializer.migrate("old"))
+				.isInstanceOf(TenantMigrationException.class);
+
+		verify(registry).evict("old");
+		assertThat(schemaExists(h2, "tenant_old")).isTrue();
+	}
+
+	@Test
+	void migrateAll_withoutProvider_isNoOp_andDoesNotUsePoolRegistry() {
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		RecordingInitializer initializer = new RecordingInitializer(registry);
+
+		initializer.migrateAll();
+
+		assertThat(initializer.migrated).isEmpty();
+		verifyNoInteractions(registry);
+	}
+
+	@Test
+	void migrateAll_usesExplicitList() {
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		RecordingInitializer initializer = new RecordingInitializer(registry);
+
+		initializer.migrateAll(List.of("alpha", "beta"));
+
+		assertThat(initializer.migrated).containsExactly("alpha", "beta");
+		verifyNoInteractions(registry);
+	}
+
+	@Test
+	void migrateAll_usesConfiguredTenantIdProvider() {
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		RecordingInitializer initializer = new RecordingInitializer(registry);
+		initializer.setTenantIdProvider(() -> List.of("gamma", "delta"));
+
+		initializer.migrateAll();
+
+		assertThat(initializer.migrated).containsExactly("gamma", "delta");
+		verifyNoInteractions(registry);
+	}
+
+	static class RecordingInitializer extends TenantSchemaInitializer {
+		final List<String> migrated = new ArrayList<>();
+
+		RecordingInitializer(TenantDataSourceRegistry registry) {
+			super(registry, tenantId -> "tenant_" + tenantId);
+		}
+
+		@Override
+		public void migrate(String tenantId) {
+			migrated.add(tenantId);
+		}
 	}
 
 	@Test

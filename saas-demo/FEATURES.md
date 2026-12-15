@@ -31,7 +31,7 @@ Status values:
 | F11 | Automatic audit trail with `@Audited`, and an audit log view | `tenant-audit` | Done |
 | F12 | Plan and feature gating with `@RequiresPlan` and `@CheckTenantFeature` | `tenant-security` | Done |
 
-## Batch 3 — tenant lifecycle and administration (planned)
+## Batch 3 — tenant lifecycle and administration (done)
 
 | # | Feature | Module | Status |
 |---|---------|--------|--------|
@@ -41,7 +41,7 @@ Status values:
 | F16 | Custom roles and a role/permission matrix managed per tenant | `tenant-permissions` (`TenantRoleManagementService`) | Done |
 | F17 | View registry and `@SecuredView` driving the navigation menu | `tenant-permissions` (`ViewRegistry`) | Done |
 
-## Batch 4 — resolution strategies and isolation (planned)
+## Batch 4 — resolution strategies and isolation (done)
 
 | # | Feature | Module | Status |
 |---|---------|--------|--------|
@@ -49,9 +49,9 @@ Status values:
 | F19 | Cross-tenant access attempts blocked and reported as events | `tenant-security` (`TenantIsolationFilter`) | Done |
 | F20 | Tenant context propagation across threads and async tasks | `tenant-core` (`TenantAwareTaskDecorator`) | Done |
 | F21 | Tenant-scoped application events | `tenant-core` (`TenantScopedEvent`) | Done |
-| F22 | Database-per-tenant and discriminator-column strategies alongside schema-per-tenant | `tenant-data` (`TenantSchemaStrategy`) | Done |
+| F22 | Database-per-tenant and discriminator-column strategies alongside schema-per-tenant | `tenant-data` (`TenantSchemaStrategy`) | Planned — only `SCHEMA_PER_TENANT` is implemented; `DATABASE_PER_TENANT` silently behaves as schema-per-tenant and `SHARED` adds no discriminator enforcement |
 
-## Batch 5 — scale-out and integrations (planned)
+## Batch 5 — scale-out and integrations (done)
 
 | # | Feature | Module | Status |
 |---|---------|--------|--------|

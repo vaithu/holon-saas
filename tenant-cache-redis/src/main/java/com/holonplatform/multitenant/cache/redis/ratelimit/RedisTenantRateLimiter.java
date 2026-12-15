@@ -68,8 +68,28 @@ public class RedisTenantRateLimiter implements TenantRateLimiter {
     /** key → limit definition (local, in-memory configuration — see class Javadoc). */
     private final ConcurrentHashMap<String, LimitDefinition> definitions = new ConcurrentHashMap<>();
 
+    /** Whether a request for an unregistered key is denied ({@code true}) or allowed. */
+    private final boolean denyUnknownKeys;
+
+    /** Keys already reported as unknown, so the error is logged once per key rather than per call. */
+    private final java.util.Set<String> reportedUnknownKeys = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Creates a limiter that denies requests for keys without a registered definition, matching
+     * the default policy of the per-JVM {@code TokenBucketRateLimiter}.
+     */
     public RedisTenantRateLimiter(StringRedisTemplate redisTemplate) {
+        this(redisTemplate, true);
+    }
+
+    /**
+     * @param redisTemplate   Redis access; must not be null
+     * @param denyUnknownKeys {@code true} to deny requests whose key has no registered
+     *                        {@link LimitDefinition} (fail closed), {@code false} to allow them
+     */
+    public RedisTenantRateLimiter(StringRedisTemplate redisTemplate, boolean denyUnknownKeys) {
         this.redisTemplate = Objects.requireNonNull(redisTemplate, "redisTemplate must not be null");
+        this.denyUnknownKeys = denyUnknownKeys;
     }
 
     // ── Configuration ─────────────────────────────────────────────────────────
@@ -104,7 +124,17 @@ public class RedisTenantRateLimiter implements TenantRateLimiter {
     public boolean tryAcquire(String tenantId, String key) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(key,      "key must not be null");
-        LimitDefinition def = requireDefinition(key);
+        LimitDefinition def = definitions.get(key);
+        if (def == null) {
+            // Never throw on the request path: a typo in an @RateLimit key would otherwise
+            // surface as an HTTP 500. Deny by default, matching TokenBucketRateLimiter.
+            if (reportedUnknownKeys.add(key)) {
+                log.error("No LimitDefinition registered for rate-limit key '{}' — {} the request. "
+                        + "Register the key or set holon.tenant.rate-limit.deny-unknown-keys=false.",
+                        key, denyUnknownKeys ? "denying" : "allowing");
+            }
+            return !denyUnknownKeys;
+        }
         String redisKey = redisKey(tenantId, key);
         Long current = redisTemplate.execute(INCREMENT_AND_EXPIRE_IF_NEW,
                 Collections.singletonList(redisKey), String.valueOf(def.window().toMillis()));
@@ -134,7 +164,10 @@ public class RedisTenantRateLimiter implements TenantRateLimiter {
     public long remaining(String tenantId, String key) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(key,      "key must not be null");
-        LimitDefinition def = requireDefinition(key);
+        LimitDefinition def = definitions.get(key);
+        if (def == null) {
+            return denyUnknownKeys ? 0L : Long.MAX_VALUE;
+        }
         String value = redisTemplate.opsForValue().get(redisKey(tenantId, key));
         if (value == null) {
             return def.maxRequests(); // untouched (or expired) window is full

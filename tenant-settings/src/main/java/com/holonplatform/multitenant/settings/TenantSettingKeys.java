@@ -1,5 +1,10 @@
 package com.holonplatform.multitenant.settings;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
 /**
  * Catalogue of well-known setting keys used across the SaaS framework.
  *
@@ -52,5 +57,46 @@ public final class TenantSettingKeys {
     /** Number of days to retain inactive sessions. Default: {@code "30"} */
     public static final TenantSetting SESSION_RETENTION_DAYS =
             TenantSetting.of("data.session_retention_days", "30", "Inactive session retention in days");
+
+    // ── Catalogue ─────────────────────────────────────────────────────────────
+
+    private static final Map<String, TenantSetting> CATALOGUE;
+
+    static {
+        Map<String, TenantSetting> catalogue = new LinkedHashMap<>();
+        for (TenantSetting setting : java.util.List.of(
+                MAX_UPLOAD_MB, DEFAULT_LOCALE, LOGO_URL, PRIMARY_COLOR,
+                API_RATE_LIMIT_PER_MINUTE, MAX_CONCURRENT_SESSIONS,
+                SMTP_HOST, EMAIL_SENDER_NAME,
+                AUDIT_RETENTION_DAYS, SESSION_RETENTION_DAYS)) {
+            catalogue.put(setting.key(), setting);
+        }
+        CATALOGUE = java.util.Collections.unmodifiableMap(catalogue);
+    }
+
+    /**
+     * Every setting in this catalogue, keyed by setting key.
+     *
+     * <p>Used by the settings service to reject writes for keys that were never declared —
+     * a typo in a key would otherwise create a setting that nothing ever reads.</p>
+     */
+    public static Map<String, TenantSetting> all() {
+        return CATALOGUE;
+    }
+
+    /** The keys of every setting in this catalogue. */
+    public static Set<String> knownKeys() {
+        return CATALOGUE.keySet();
+    }
+
+    /** Looks up a catalogue setting by key, or empty when the key is not part of the catalogue. */
+    public static Optional<TenantSetting> find(String key) {
+        return Optional.ofNullable(CATALOGUE.get(key));
+    }
+
+    /** Whether the given key is part of this catalogue. */
+    public static boolean isKnown(String key) {
+        return key != null && CATALOGUE.containsKey(key);
+    }
 }
 

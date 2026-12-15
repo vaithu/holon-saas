@@ -58,11 +58,15 @@ import org.springframework.context.annotation.Import;
  * @EventListener
  * public void onTenantOnboarded(TenantOnboardingCompletedEvent e) {
  *     String tid = e.getTenantId();
- *     permissionService.setPermissions(tid, "ACCOUNTANT",
- *         Set.of("VIEW_FINANCIALS", "APPROVE_INVOICE", "VIEW_CONTACTS"));
- *     permissionService.setPermissions(tid, "DRIVER",
- *         Set.of("VIEW_OWN_TASKS", "MANAGE_DELIVERIES"));
- *     permissionService.setPermissions(tid, "ADMIN", Set.of("*")); // wildcard
+ *     // Permission writes are @RequiresPermission-guarded; bootstrap code enters the explicit
+ *     // system scope rather than relying on "no authentication present".
+ *     SystemPermissionContext.runAsSystem(() -> {
+ *         permissionService.seedDefaultPermissions(tid);
+ *         permissionService.setPermissions(tid, "ACCOUNTANT",
+ *             Set.of("VIEW_FINANCIALS", "APPROVE_INVOICE", "VIEW_CONTACTS"));
+ *         permissionService.setPermissions(tid, "DRIVER",
+ *             Set.of("VIEW_OWN_TASKS", "MANAGE_DELIVERIES"));
+ *     });
  * }
  * }</pre>
  *
@@ -150,8 +154,10 @@ public class TenantPermissionAutoConfiguration {
     public VirtualThreadOptimizedTenantPermissionService virtualThreadOptimizedPermissionService(
             TenantPermissionDatastoreHelper datastoreHelper,
             TenantUserRoleResolver tenantUserRoleResolver,
-            org.springframework.beans.factory.ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider) {
-        return new VirtualThreadOptimizedTenantPermissionService(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider);
+            org.springframework.beans.factory.ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry) {
+        return new VirtualThreadOptimizedTenantPermissionService(
+                datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider, defaultPermissionRegistry);
     }
 
     @Bean

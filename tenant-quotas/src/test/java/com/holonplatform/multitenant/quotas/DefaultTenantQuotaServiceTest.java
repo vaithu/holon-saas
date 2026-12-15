@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.quotas.exception.QuotaConfigurationException;
 import com.holonplatform.multitenant.quotas.internal.DefaultTenantQuotaService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -72,7 +73,8 @@ class DefaultTenantQuotaServiceTest {
                 .limit(TenantPlan.FREE, 200L).build());
 
         assertThat(service.listDefinitions()).hasSize(1);
-        assertThat(service.getLimit(TENANT, QuotaKeys.MAX_CONTACTS)).isEqualTo(-1L); // no tenant context
+        setTenantContext(TenantPlan.FREE);
+        assertThat(service.getLimit(TENANT, QuotaKeys.MAX_CONTACTS)).isEqualTo(200L);
     }
 
     @Test
@@ -84,12 +86,46 @@ class DefaultTenantQuotaServiceTest {
     // ── checkQuota ────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("checkQuota returns unlimited result when no definition registered")
-    void checkQuota_noDefinition_returnsUnlimited() {
+    @DisplayName("checkQuota fails closed when no definition is registered")
+    void checkQuota_noDefinition_failsClosed() {
         setTenantContext(TenantPlan.FREE);
-        QuotaCheckResult result = service.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS);
+
+        assertThatExceptionOfType(QuotaConfigurationException.class)
+                .isThrownBy(() -> service.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS))
+                .withMessageContaining("No quota definition");
+    }
+
+    @Test
+    @DisplayName("checkQuota treats an unknown definition as unlimited when the policy is lenient")
+    void checkQuota_noDefinition_lenientPolicy() {
+        DefaultTenantQuotaService lenient = new DefaultTenantQuotaService(List.of(), true,
+                DefaultTenantQuotaService.DEFAULT_CACHE_TTL_MS, QuotaEnforcementPolicy.lenient());
+        setTenantContext(TenantPlan.FREE);
+
+        QuotaCheckResult result = lenient.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS);
         assertThat(result.unlimited()).isTrue();
         assertThat(result.exceeded()).isFalse();
+    }
+
+    @Test
+    @DisplayName("checkQuota fails closed when the tenant's plan has no configured limit")
+    void checkQuota_missingPlanLimit_failsClosed() {
+        service.registerQuota(QuotaDefinition.builder(QuotaKeys.MAX_CONTACTS)
+                .limit(TenantPlan.FREE, 500L).build());
+        setTenantContext(TenantPlan.ENTERPRISE); // no ENTERPRISE entry at all
+
+        assertThatExceptionOfType(QuotaConfigurationException.class)
+                .isThrownBy(() -> service.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS))
+                .withMessageContaining("no limit configured for plan");
+    }
+
+    @Test
+    @DisplayName("a plan configured with -1 is unlimited, not missing")
+    void checkQuota_explicitUnlimitedIsNotMissing() {
+        registerContactQuota(); // ENTERPRISE = -1 explicitly
+        setTenantContext(TenantPlan.ENTERPRISE);
+
+        assertThat(service.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS).unlimited()).isTrue();
     }
 
     @Test
@@ -175,13 +211,36 @@ class DefaultTenantQuotaServiceTest {
     }
 
     @Test
-    @DisplayName("checkQuota returns unlimited when tenant not in TenantContext")
-    void checkQuota_noTenantContext_returnsUnlimited() {
+    @DisplayName("checkQuota fails closed when no tenant is bound")
+    void checkQuota_noTenantContext_failsClosed() {
         registerContactQuota();
         // No TenantContext.set()
 
-        QuotaCheckResult result = service.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS);
-        assertThat(result.unlimited()).isTrue();
+        assertThatExceptionOfType(QuotaConfigurationException.class)
+                .isThrownBy(() -> service.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS))
+                .withMessageContaining("no tenant is bound");
+    }
+
+    @Test
+    @DisplayName("checkQuota treats a missing tenant context as unlimited when the policy is lenient")
+    void checkQuota_noTenantContext_lenientPolicy() {
+        DefaultTenantQuotaService lenient = new DefaultTenantQuotaService(List.of(), true,
+                DefaultTenantQuotaService.DEFAULT_CACHE_TTL_MS, QuotaEnforcementPolicy.lenient());
+        lenient.registerQuota(QuotaDefinition.builder(QuotaKeys.MAX_CONTACTS)
+                .limit(TenantPlan.FREE, 500L).build());
+
+        assertThat(lenient.checkQuota(TENANT, QuotaKeys.MAX_CONTACTS).unlimited()).isTrue();
+    }
+
+    @Test
+    @DisplayName("a check made for a tenant other than the bound one is a cross-tenant error")
+    void checkQuota_tenantMismatch_throws() {
+        registerContactQuota();
+        setTenantContext(TenantPlan.FREE);
+
+        assertThatExceptionOfType(
+                com.holonplatform.multitenant.exception.TenantMismatchException.class)
+                .isThrownBy(() -> service.checkQuota("globex", QuotaKeys.MAX_CONTACTS));
     }
 
     // ── checkQuota by string key ──────────────────────────────────────────────
@@ -198,11 +257,13 @@ class DefaultTenantQuotaServiceTest {
     }
 
     @Test
-    @DisplayName("checkQuota(tenantId, unknown string) returns unlimited")
-    void checkQuota_unknownStringKey_returnsUnlimited() {
+    @DisplayName("checkQuota(tenantId, unknown string) fails closed")
+    void checkQuota_unknownStringKey_failsClosed() {
         setTenantContext(TenantPlan.FREE);
-        QuotaCheckResult result = service.checkQuota(TENANT, "completely_unknown_key");
-        assertThat(result.unlimited()).isTrue();
+
+        assertThatExceptionOfType(QuotaConfigurationException.class)
+                .isThrownBy(() -> service.checkQuota(TENANT, "completely_unknown_key"))
+                .withMessageContaining("completely_unknown_key");
     }
 
     // ── getLimit / getRemaining ───────────────────────────────────────────────
@@ -216,9 +277,22 @@ class DefaultTenantQuotaServiceTest {
     }
 
     @Test
-    @DisplayName("getLimit returns -1 when no definition or no tenant context")
-    void getLimit_noDefinition_returnsMinusOne() {
-        assertThat(service.getLimit(TENANT, QuotaKeys.MAX_CONTACTS)).isEqualTo(-1L);
+    @DisplayName("getLimit fails closed when no definition is registered")
+    void getLimit_noDefinition_failsClosed() {
+        setTenantContext(TenantPlan.FREE);
+
+        assertThatExceptionOfType(QuotaConfigurationException.class)
+                .isThrownBy(() -> service.getLimit(TENANT, QuotaKeys.MAX_CONTACTS));
+    }
+
+    @Test
+    @DisplayName("getLimit returns -1 for an unknown definition when the policy is lenient")
+    void getLimit_noDefinition_lenientPolicy() {
+        DefaultTenantQuotaService lenient = new DefaultTenantQuotaService(List.of(), true,
+                DefaultTenantQuotaService.DEFAULT_CACHE_TTL_MS, QuotaEnforcementPolicy.lenient());
+        setTenantContext(TenantPlan.FREE);
+
+        assertThat(lenient.getLimit(TENANT, QuotaKeys.MAX_CONTACTS)).isEqualTo(-1L);
     }
 
     @Test

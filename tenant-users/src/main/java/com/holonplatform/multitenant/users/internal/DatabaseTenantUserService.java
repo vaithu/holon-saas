@@ -1,5 +1,8 @@
 package com.holonplatform.multitenant.users.internal;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
+import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
@@ -8,6 +11,9 @@ import com.holonplatform.multitenant.users.TenantUserService;
 import com.holonplatform.multitenant.users.TenantUserStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -24,8 +30,12 @@ import java.util.Optional;
  * <p>Persists all tenant user data to the relational database via Holon's Datastore.
  * Supports role-based access control, user status management, and soft deletion.
  *
- * <p>This is the sole {@link TenantUserService} implementation shipped by the framework;
- * a Holon {@code Datastore} bean must be configured (e.g. via {@code holon-datastore-jpa}).
+ * <h2>Authorization &amp; tenant scope</h2>
+ * <p>Every tenant-scoped method validates the caller-supplied {@code tenantId} against
+ * {@link TenantContext#requireMatchingTenant(String)}. Role changes additionally require an
+ * authenticated actor whose role is at least as high as both the target's current role and the
+ * requested role; self-promotion is rejected. Status and role changes invalidate the permission
+ * service's cached user→role resolution so suspensions take effect immediately.
  */
 @Service
 public class DatabaseTenantUserService implements TenantUserService {
@@ -33,9 +43,20 @@ public class DatabaseTenantUserService implements TenantUserService {
     private static final Logger log = LoggerFactory.getLogger(DatabaseTenantUserService.class);
 
     private final TenantUserDatastoreHelper datastoreHelper;
+    private final TenantPermissionService permissionService;
 
     public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper) {
+        this(datastoreHelper, null);
+    }
+
+    /**
+     * Creates the service with an optional permission service used to invalidate cached user
+     * role resolutions whenever a membership's status or role changes.
+     */
+    public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
+            TenantPermissionService permissionService) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
+        this.permissionService = permissionService;
     }
 
     // -- Write -----------------------------------------------------------------
@@ -48,6 +69,7 @@ public class DatabaseTenantUserService implements TenantUserService {
         Objects.requireNonNull(userId, "userId must not be null");
         Objects.requireNonNull(email, "email must not be null");
         Objects.requireNonNull(role, "role must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         Optional<TenantUser> existing = datastoreHelper.findById(userId, tenantId);
         if (existing.isPresent()) {
@@ -56,7 +78,7 @@ public class DatabaseTenantUserService implements TenantUserService {
                     tenantId, userId);
         }
 
-        TenantUser user = TenantUser.builder(userId, tenantId, email.toLowerCase(Locale.ROOT))
+        TenantUser user = TenantUser.builder(userId, tenantId, normalizeEmail(email))
                 .role(role)
                 .status(TenantUserStatus.INVITED)
                 .build();
@@ -76,11 +98,12 @@ public class DatabaseTenantUserService implements TenantUserService {
         Objects.requireNonNull(userId, "userId must not be null");
         Objects.requireNonNull(email, "email must not be null");
         Objects.requireNonNull(role, "role must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         Optional<TenantUser> existing = datastoreHelper.findById(userId, tenantId);
         if (existing.isPresent()) {
             throw new TenantUserException(
-                    "User '" + userId + "' already belongs totenant '" + tenantId + "'",
+                    "User '" + userId + "' already belongs to tenant '" + tenantId + "'",
                     tenantId, userId);
         }
 
@@ -95,7 +118,7 @@ public class DatabaseTenantUserService implements TenantUserService {
                     tenantId, userId);
         }
 
-        TenantUser.Builder builder = TenantUser.builder(userId, tenantId, email.toLowerCase(Locale.ROOT))
+        TenantUser.Builder builder = TenantUser.builder(userId, tenantId, normalizeEmail(email))
                 .role(role)
                 .status(TenantUserStatus.ACTIVE);
         if (attributes != null) {
@@ -116,6 +139,8 @@ public class DatabaseTenantUserService implements TenantUserService {
     @Transactional
     @RequiresPermission({"USER_MANAGE", "ADMIN"})
     public TenantUser activate(String tenantId, String userId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         TenantUser user = requireUser(tenantId, userId);
         if (user.getStatus() == TenantUserStatus.REMOVED) {
             throw new TenantUserException("Cannot activate removed user", tenantId, userId);
@@ -123,6 +148,7 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         user.setStatus(TenantUserStatus.ACTIVE);
         datastoreHelper.save(user);
+        invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Activated user '{}' in tenant '{}'", userId, tenantId);
         return user;
     }
@@ -131,6 +157,8 @@ public class DatabaseTenantUserService implements TenantUserService {
     @Transactional
     @RequiresPermission({"USER_MANAGE", "ADMIN"})
     public TenantUser suspend(String tenantId, String userId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         TenantUser user = requireUser(tenantId, userId);
         if (user.getStatus() != TenantUserStatus.ACTIVE) {
             throw new TenantUserException(
@@ -140,6 +168,7 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         user.setStatus(TenantUserStatus.SUSPENDED);
         datastoreHelper.save(user);
+        invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Suspended user '{}' in tenant '{}'", userId, tenantId);
         return user;
     }
@@ -148,9 +177,11 @@ public class DatabaseTenantUserService implements TenantUserService {
     @Transactional
     @RequiresPermission("ADMIN")
     public void remove(String tenantId, String userId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         TenantUser user = requireUser(tenantId, userId);
 
-        if (user.getRole() == TenantRole.OWNER && countByRole(tenantId, TenantRole.OWNER) <= 1) {
+        if (user.getRole() == TenantRole.OWNER && countNonRemovedByRole(tenantId, TenantRole.OWNER) <= 1) {
             throw new TenantUserException(
                     "Cannot remove the sole OWNER of tenant '" + tenantId + "'",
                     tenantId, userId);
@@ -158,6 +189,7 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         user.setStatus(TenantUserStatus.REMOVED);
         datastoreHelper.save(user);
+        invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Removed user '{}' from tenant '{}'", userId, tenantId);
     }
 
@@ -165,19 +197,40 @@ public class DatabaseTenantUserService implements TenantUserService {
     @Transactional
     @RequiresPermission("ADMIN")
     public TenantUser changeRole(String tenantId, String userId, TenantRole newRole) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(newRole, "newRole must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         TenantUser user = requireUser(tenantId, userId);
+        TenantRole currentRole = user.getRole();
 
-        if (user.getRole() == TenantRole.OWNER && newRole != TenantRole.OWNER) {
-            if (countByRole(tenantId, TenantRole.OWNER) <= 1) {
+        if (currentRole == TenantRole.OWNER && newRole != TenantRole.OWNER) {
+            if (countNonRemovedByRole(tenantId, TenantRole.OWNER) <= 1) {
                 throw new TenantUserException(
                         "Cannot demote the sole OWNER of tenant '" + tenantId + "'",
                         tenantId, userId);
             }
         }
 
+        if (!SystemPermissionContext.isSystemCall()) {
+            TenantUser actor = requireActiveActor(tenantId);
+            boolean self = Objects.equals(actor.getUserId(), user.getUserId())
+                    || (actor.getEmail() != null && actor.getEmail().equalsIgnoreCase(user.getEmail()));
+            if (self && newRole.ordinal() > currentRole.ordinal()) {
+                throw new TenantUserException(
+                        "A user cannot promote themselves from " + currentRole + " to " + newRole,
+                        tenantId, userId);
+            }
+            if (!actor.getRole().isAtLeast(currentRole) || !actor.getRole().isAtLeast(newRole)) {
+                throw new TenantUserException(
+                        "Actor role " + actor.getRole() + " cannot change role of a " + currentRole
+                                + " user to " + newRole,
+                        tenantId, userId);
+            }
+        }
+
         user.setRole(newRole);
         datastoreHelper.save(user);
+        invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Changed role of user '{}' in tenant '{}' to {}", userId, tenantId, newRole);
         return user;
     }
@@ -187,6 +240,7 @@ public class DatabaseTenantUserService implements TenantUserService {
     public void recordLogin(String tenantId, String userId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(userId, "userId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         findById(tenantId, userId).ifPresent(user -> {
             user.setLastLoginAt(Instant.now());
@@ -203,6 +257,7 @@ public class DatabaseTenantUserService implements TenantUserService {
     public Optional<TenantUser> findById(String tenantId, String userId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(userId, "userId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         return datastoreHelper.findById(userId, tenantId)
                 .filter(u -> u.getStatus() != TenantUserStatus.REMOVED);
@@ -214,8 +269,9 @@ public class DatabaseTenantUserService implements TenantUserService {
     public Optional<TenantUser> findByEmail(String tenantId, String email) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(email, "email must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
-        return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, email)
+        return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, normalizeEmail(email))
                 .filter(u -> u.getStatus() != TenantUserStatus.REMOVED);
     }
 
@@ -225,6 +281,7 @@ public class DatabaseTenantUserService implements TenantUserService {
     public List<TenantUser> findByTenant(String tenantId, int offset, int limit) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         validatePagination(offset, limit);
+        TenantContext.requireMatchingTenant(tenantId);
 
         return datastoreHelper.findByTenantId(tenantId).stream()
                 .filter(u -> u.getStatus() != TenantUserStatus.REMOVED)
@@ -240,8 +297,10 @@ public class DatabaseTenantUserService implements TenantUserService {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(role, "role must not be null");
         validatePagination(offset, limit);
+        TenantContext.requireMatchingTenant(tenantId);
 
-        return datastoreHelper.findByTenantIdAndRole(tenantId, role.name()).stream()
+        return datastoreHelper.findByTenantIdAndRole(tenantId, role).stream()
+                .filter(u -> u.getStatus() != TenantUserStatus.REMOVED)
                 .skip(offset)
                 .limit(limit)
                 .toList();
@@ -254,19 +313,26 @@ public class DatabaseTenantUserService implements TenantUserService {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(status, "status must not be null");
         validatePagination(offset, limit);
+        TenantContext.requireMatchingTenant(tenantId);
 
-        return datastoreHelper.findByTenantIdAndStatus(tenantId, status.name()).stream()
+        return datastoreHelper.findByTenantIdAndStatus(tenantId, status).stream()
                 .skip(offset)
                 .limit(limit)
                 .toList();
     }
-
 
     @Override
     @Transactional(readOnly = true)
     @RequiresPermission({"USER_VIEW", "ADMIN"})
     public long count(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        List<TenantUser> all = datastoreHelper.findByTenantId(tenantId);
+        if (!all.isEmpty()) {
+            return all.stream()
+                    .filter(u -> u.getStatus() != TenantUserStatus.REMOVED)
+                    .count();
+        }
         return datastoreHelper.countByTenantId(tenantId);
     }
 
@@ -276,7 +342,8 @@ public class DatabaseTenantUserService implements TenantUserService {
     public long countByStatus(String tenantId, TenantUserStatus status) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(status, "status must not be null");
-        return datastoreHelper.countByTenantIdAndStatus(tenantId, status.name());
+        TenantContext.requireMatchingTenant(tenantId);
+        return datastoreHelper.countByTenantIdAndStatus(tenantId, status);
     }
 
     // -- Lifecycle ---------------------------------------------------------------
@@ -286,10 +353,9 @@ public class DatabaseTenantUserService implements TenantUserService {
     @RequiresPermission("ADMIN")
     public void deleteAll(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
-        List<TenantUser> toDelete = datastoreHelper.findByTenantId(tenantId);
-        long count = toDelete.size();
-        datastoreHelper.deleteByTenantId(tenantId);
+        long count = datastoreHelper.deleteByTenantId(tenantId);
         log.info("Hard-deleted {} user records for tenant '{}'", count, tenantId);
     }
 
@@ -302,10 +368,47 @@ public class DatabaseTenantUserService implements TenantUserService {
                         tenantId, userId));
     }
 
-    private long countByRole(String tenantId, TenantRole role) {
+    /**
+     * Resolves the authenticated actor's active membership in the tenant. Fails closed when there
+     * is no authenticated principal or the principal is not an active member.
+     */
+    private TenantUser requireActiveActor(String tenantId) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()
+                || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank()) {
+            throw new TenantUserException(
+                    "An authenticated tenant member is required to change roles", tenantId, null);
+        }
+        return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, auth.getName())
+                .filter(u -> u.getStatus() != TenantUserStatus.REMOVED)
+                .filter(u -> u.getStatus() == TenantUserStatus.ACTIVE)
+                .orElseThrow(() -> new TenantUserException(
+                        "Authenticated actor '" + auth.getName()
+                                + "' is not an active member of tenant '" + tenantId + "'",
+                        tenantId, null));
+    }
+
+    private long countNonRemovedByRole(String tenantId, TenantRole role) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(role, "role must not be null");
-        return datastoreHelper.countByTenantIdAndRole(tenantId, role.name());
+        List<TenantUser> holders = datastoreHelper.findByTenantIdAndRole(tenantId, role);
+        if (!holders.isEmpty()) {
+            return holders.stream()
+                    .filter(u -> u.getStatus() != TenantUserStatus.REMOVED)
+                    .count();
+        }
+        return datastoreHelper.countByTenantIdAndRole(tenantId, role);
+    }
+
+    private void invalidatePermissionCache(String tenantId, String email) {
+        if (permissionService != null && email != null) {
+            permissionService.invalidateUserCache(tenantId, email);
+        }
+    }
+
+    private static String normalizeEmail(String email) {
+        return email == null ? null : email.trim().toLowerCase(Locale.ROOT);
     }
 
     private void validatePagination(int offset, int limit) {
@@ -317,5 +420,3 @@ public class DatabaseTenantUserService implements TenantUserService {
         }
     }
 }
-
-

@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.onboarding.config;
 
 import com.holonplatform.multitenant.CachingTenantDetailsLoader;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.TenantDetailsRepository;
 import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
@@ -12,6 +13,7 @@ import com.holonplatform.multitenant.onboarding.TenantRepository;
 import com.holonplatform.multitenant.onboarding.internal.DatabaseTenantRepository;
 import com.holonplatform.multitenant.onboarding.internal.DefaultTenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.internal.TenantDetailsDatastoreHelper;
+import com.holonplatform.multitenant.onboarding.internal.TenantLifecycleEventListener;
 import jakarta.persistence.EntityManagerFactory;
 import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -23,6 +25,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.cache.Cache;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.Optional;
 
@@ -98,8 +101,10 @@ public class TenantOnboardingAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(TenantDetailsDatastoreHelper.class)
-    public TenantDetailsDatastoreHelper onboardingTenantDetailsDatastoreHelper(TenantDetailsRepository repository) {
-        return new TenantDetailsDatastoreHelper(repository);
+    public TenantDetailsDatastoreHelper onboardingTenantDetailsDatastoreHelper(
+            TenantDetailsRepository repository,
+            ObjectProvider<EntityManagerFactory> entityManagerFactory) {
+        return new TenantDetailsDatastoreHelper(repository, entityManagerFactory.getIfAvailable());
     }
 
     @Bean
@@ -132,7 +137,8 @@ public class TenantOnboardingAutoConfiguration {
     @ConditionalOnMissingBean(TenantDetailsLoader.class)
     public TenantDetailsLoader tenantDetailsLoader(TenantRepository tenantRepository, TenantProperties properties,
             @Qualifier("tenantDetailsCache") ObjectProvider<Cache> tenantDetailsCache) {
-        TenantDetailsLoader delegate = tenantId -> tenantRepository.findById(tenantId)
+        TenantDetailsLoader delegate = tenantId -> com.holonplatform.multitenant.TenantContext
+                .callInPlatformScope(() -> tenantRepository.findById(tenantId))
                 .orElseThrow(() -> new TenantNotFoundException(tenantId));
         if (!properties.isDetailsCacheEnabled()) {
             return delegate;
@@ -143,12 +149,35 @@ public class TenantOnboardingAutoConfiguration {
                 : new CachingTenantDetailsLoader(delegate, properties.getDetailsCacheTtlMs());
     }
 
+    /**
+     * Applies plan changes published by billing to the tenant record and evicts cached tenant
+     * details on lifecycle events.
+     */
+    @Bean
+    @ConditionalOnBean(TenantRepository.class)
+    @ConditionalOnMissingBean(TenantLifecycleEventListener.class)
+    public TenantLifecycleEventListener tenantLifecycleEventListener(
+            TenantRepository tenantRepository,
+            ObjectProvider<TenantDetailsLoader> tenantDetailsLoader,
+            ObjectProvider<PlatformTransactionManager> transactionManager) {
+        // The transaction manager lets the listener apply a plan change in a new transaction:
+        // the event arrives from billing's after-commit callback, whose connection is still
+        // pinned to the tenant schema.
+        return new TenantLifecycleEventListener(tenantRepository, tenantDetailsLoader,
+                transactionManager.getIfAvailable());
+    }
+
     @Bean
     @ConditionalOnMissingBean(TenantOnboardingService.class)
     public TenantOnboardingService tenantOnboardingService(
             TenantRepository repository,
             Optional<TenantSchemaInitializer> schemaInitializer,
             ApplicationEventPublisher eventPublisher) {
+
+        schemaInitializer.ifPresent(initializer ->
+                initializer.setTenantIdProvider(() -> repository.findAll().stream()
+                        .map(TenantDetails::tenantId)
+                        .toList()));
 
         return new DefaultTenantOnboardingService(
                 repository,

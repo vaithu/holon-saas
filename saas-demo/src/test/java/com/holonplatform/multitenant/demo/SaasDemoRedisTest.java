@@ -74,8 +74,9 @@ class SaasDemoRedisTest {
     @Test
     void theEmbeddedServerIsARealRedis() {
         // Guards against the report quietly reporting success from a stubbed connection: this
-        // is the version string the actual server process announced.
-        assertThat(report.serverVersion()).startsWith("5.");
+        // is the version string the actual server process announced. The embedded binary bundled
+        // by the demo reports 6.x, so assert the shape rather than a pinned major version.
+        assertThat(report.serverVersion()).matches("^\\d+\\.\\d+\\..*");
     }
 
     // ── The limit still behaves the same ───────────────────────────────────────────────

@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
 import org.springframework.stereotype.Repository;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -31,6 +32,12 @@ public class DatabaseTenantRepository implements TenantRepository {
     }
 
     @Override
+    public TenantDetails create(TenantDetails tenant) {
+        Objects.requireNonNull(tenant, "tenant must not be null");
+        return datastoreHelper.insert(tenant);
+    }
+
+    @Override
     public Optional<TenantDetails> findById(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         return datastoreHelper.findById(tenantId);
@@ -40,6 +47,11 @@ public class DatabaseTenantRepository implements TenantRepository {
     public boolean exists(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         return datastoreHelper.exists(tenantId);
+    }
+
+    @Override
+    public List<TenantDetails> findAll() {
+        return datastoreHelper.findAll();
     }
 
     @Override

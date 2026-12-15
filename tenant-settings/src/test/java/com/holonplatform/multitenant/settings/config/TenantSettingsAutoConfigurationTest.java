@@ -116,6 +116,14 @@ class TenantSettingsAutoConfigurationTest {
                 store.put(override.getTenantId() + "::" + override.getSettingKey(), override);
                 return override;
             });
+            org.mockito.Mockito.doAnswer(inv -> {
+                String tenantId = inv.getArgument(0);
+                String key = inv.getArgument(1);
+                String value = inv.getArgument(2);
+                store.put(tenantId + "::" + key,
+                        TenantSettingOverride.builder(tenantId, key).settingValue(value).build());
+                return null;
+            }).when(helper).upsert(anyString(), anyString(), anyString());
             when(helper.findByTenantIdAndKey(anyString(), anyString())).thenAnswer(inv ->
                     Optional.ofNullable(store.get(inv.getArgument(0) + "::" + inv.getArgument(1))));
             when(helper.findAllByTenantId(anyString())).thenAnswer(inv -> {
@@ -147,6 +155,14 @@ class TenantSettingsAutoConfigurationTest {
                 store.put(planDefault.getPlan().name() + "::" + planDefault.getSettingKey(), planDefault);
                 return planDefault;
             });
+            org.mockito.Mockito.doAnswer(inv -> {
+                TenantPlan plan = inv.getArgument(0);
+                String key = inv.getArgument(1);
+                String value = inv.getArgument(2);
+                store.put(plan.name() + "::" + key,
+                        TenantPlanSettingDefault.builder(plan, key).settingValue(value).build());
+                return null;
+            }).when(helper).upsert(any(TenantPlan.class), anyString(), anyString());
             when(helper.findByPlanAndKey(any(TenantPlan.class), anyString())).thenAnswer(inv ->
                     Optional.ofNullable(store.get(inv.getArgument(0) + "::" + inv.getArgument(1))));
             when(helper.findAllByPlan(any(TenantPlan.class))).thenAnswer(inv -> {

@@ -48,5 +48,35 @@ class TenantQuotaAutoConfigurationTest {
     void registersQuotaAspect() {
         contextRunner.run(ctx -> assertThat(ctx).hasSingleBean(QuotaAspect.class));
     }
+
+    // ── Fail-closed policy ────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("auto-config registers a strict QuotaEnforcementPolicy by default")
+    void registersStrictPolicyByDefault() {
+        contextRunner.run(ctx -> {
+            com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy policy =
+                    ctx.getBean(com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy.class);
+            assertThat(policy.failOnUnknownDefinition()).isTrue();
+            assertThat(policy.failOnMissingPlanLimit()).isTrue();
+            assertThat(policy.failOnMissingTenant()).isTrue();
+        });
+    }
+
+    @Test
+    @DisplayName("holon.tenant.quotas.* properties relax each fail-closed check independently")
+    void propertiesRelaxPolicy() {
+        contextRunner
+                .withPropertyValues(
+                        "holon.tenant.quotas.fail-on-unknown-definition=false",
+                        "holon.tenant.quotas.fail-on-missing-tenant=false")
+                .run(ctx -> {
+                    com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy policy =
+                            ctx.getBean(com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy.class);
+                    assertThat(policy.failOnUnknownDefinition()).isFalse();
+                    assertThat(policy.failOnMissingTenant()).isFalse();
+                    assertThat(policy.failOnMissingPlanLimit()).isTrue();
+                });
+    }
 }
 

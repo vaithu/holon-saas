@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.audit.ActorResolver;
 import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditSeverity;
+import com.holonplatform.multitenant.audit.IpAddressResolver;
 import com.holonplatform.multitenant.audit.TenantAuditService;
 import com.holonplatform.multitenant.audit.annotation.Audited;
 import org.aspectj.lang.ProceedingJoinPoint;
@@ -40,7 +41,30 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <h2>Failure logging</h2>
  * <p>When {@link Audited#logOnFailure()} is {@code true} and the intercepted method
- * throws, an {@link AuditSeverity#WARNING} entry is logged before re-throwing.
+ * throws, an {@link AuditSeverity#WARNING} entry is logged before re-throwing, through
+ * {@link TenantAuditService#logFailure(AuditEntry)} so that it survives the rollback of the
+ * failed operation.
+ *
+ * <h2>Transaction alignment</h2>
+ * <p>The success entry is written through {@link TenantAuditService#log(AuditEntry)}, which
+ * joins the caller's transaction: the audit row is committed or rolled back <em>with</em> the
+ * operation it describes. This is what stops a rolled-back business call from leaving a
+ * "success" entry behind — the aspect deliberately performs no after-commit callback of its
+ * own, because the persistence layer's transaction boundary is the authoritative one.
+ *
+ * <h2>Client IP</h2>
+ * <p>When an {@link IpAddressResolver} is configured (the auto-configuration registers one
+ * that reads the current servlet request when Spring Web is on the classpath) the resolved
+ * address is stored in {@link AuditEntry#getIpAddress()}; outside a request thread it is
+ * simply left {@code null}.
+ *
+ * <h2>Audit write failures</h2>
+ * <p>An exception from the audit service is logged at {@code ERROR} with the full stack trace
+ * rather than swallowed at {@code WARN}: the entry is lost, and that must be visible in
+ * production logs. The exception is still not re-thrown after the business method has already
+ * completed — except when {@link TenantAuditService#log(AuditEntry)} runs inside the same
+ * transaction, where the failed write itself marks that transaction rollback-only and aborts
+ * the business change (fail closed).
  */
 @Aspect
 public class AuditAspect {
@@ -51,20 +75,40 @@ public class AuditAspect {
 
     private final TenantAuditService auditService;
     private final ActorResolver      actorResolver;
+    private final IpAddressResolver  ipAddressResolver;
     private final ExpressionParser   spelParser    = new SpelExpressionParser();
     private final ConcurrentHashMap<String, Expression> exprCache = new ConcurrentHashMap<>();
     private final ParameterNameDiscoverer parameterNameDiscoverer = new DefaultParameterNameDiscoverer();
 
+    /**
+     * Creates an aspect that resolves the acting principal but no client IP address.
+     *
+     * @param auditService  the audit service to write to; must not be null
+     * @param actorResolver the acting-principal resolver; must not be null
+     */
     public AuditAspect(TenantAuditService auditService, ActorResolver actorResolver) {
+        this(auditService, actorResolver, IpAddressResolver.NONE);
+    }
+
+    /**
+     * Creates an aspect that also records the originating client IP address.
+     *
+     * @param auditService      the audit service to write to; must not be null
+     * @param actorResolver     the acting-principal resolver; must not be null
+     * @param ipAddressResolver the client-IP resolver; {@code null} disables IP capture
+     */
+    public AuditAspect(TenantAuditService auditService, ActorResolver actorResolver,
+                       IpAddressResolver ipAddressResolver) {
         this.auditService  = Objects.requireNonNull(auditService, "auditService must not be null");
         this.actorResolver = Objects.requireNonNull(actorResolver, "actorResolver must not be null");
+        this.ipAddressResolver = ipAddressResolver != null ? ipAddressResolver : IpAddressResolver.NONE;
     }
 
     @Around("@annotation(audited)")
     public Object around(ProceedingJoinPoint pjp, Audited audited) throws Throwable {
         try {
             Object result = pjp.proceed();
-            recordEntry(pjp, audited, null);
+            recordEntry(pjp, audited);
             return result;
         } catch (Throwable t) {
             if (audited.logOnFailure()) {
@@ -76,7 +120,7 @@ public class AuditAspect {
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
-    private void recordEntry(ProceedingJoinPoint pjp, Audited audited, Throwable failure) {
+    private void recordEntry(ProceedingJoinPoint pjp, Audited audited) {
         try {
             String tenantId = resolveTenantId();
             String actor    = actorResolver.resolveActor();
@@ -96,11 +140,15 @@ public class AuditAspect {
                 String id = evalResourceId(pjp, audited.resourceIdExpression());
                 builder.resourceId(id);
             }
+            String ipAddress = resolveIpAddress();
+            if (ipAddress != null) {
+                builder.ipAddress(ipAddress);
+            }
 
             auditService.log(builder.build());
         } catch (Exception e) {
-            log.warn("Failed to record audit entry for @Audited method '{}': {}",
-                    pjp.getSignature().toShortString(), e.getMessage());
+            log.error("Failed to record audit entry for @Audited method '{}'",
+                    pjp.getSignature().toShortString(), e);
         }
     }
 
@@ -121,10 +169,25 @@ public class AuditAspect {
             if (!audited.resourceType().isBlank()) {
                 builder.resourceType(audited.resourceType());
             }
+            String ipAddress = resolveIpAddress();
+            if (ipAddress != null) {
+                builder.ipAddress(ipAddress);
+            }
 
-            auditService.log(builder.build());
+            auditService.logFailure(builder.build());
         } catch (Exception e) {
-            log.warn("Failed to record failure audit entry: {}", e.getMessage());
+            log.error("Failed to record failure audit entry for @Audited method '{}'",
+                    pjp.getSignature().toShortString(), e);
+        }
+    }
+
+    private String resolveIpAddress() {
+        try {
+            String ip = ipAddressResolver.resolveIpAddress();
+            return (ip != null && !ip.isBlank()) ? ip : null;
+        } catch (RuntimeException e) {
+            log.debug("Could not resolve client IP address: {}", e.getMessage());
+            return null;
         }
     }
 

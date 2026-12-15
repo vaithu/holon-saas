@@ -19,16 +19,18 @@ REST, or mobile front end on top of it.
 | `tenant-data` | `holon-multi-tenant-data` | Multi-tenant datasource routing, per-tenant Flyway migrations, schema isolation |
 | `tenant-security` | `holon-multi-tenant-security` | Spring Security integration: `TenantAwareUserDetails`, `TenantIsolationFilter`, tenant-aware `AuthContext` wiring |
 | `tenant-onboarding` | `holon-multi-tenant-onboarding` | Tenant provisioning pipeline with hooks and event publishing |
-| `tenant-audit` | `holon-multi-tenant-audit` | `@AuditAction` AOP support, in-memory and pluggable audit storage |
+| `tenant-audit` | `holon-multi-tenant-audit` | `@Audited` AOP support, database-backed audit entries with pluggable actor resolution |
 | `tenant-settings` | `holon-multi-tenant-settings` | Per-tenant key/value settings with typed access |
-| `tenant-limits` | `holon-multi-tenant-limits` | `@RateLimit` / `@TenantLimit` AOP enforcement |
+| `tenant-limits` | `holon-multi-tenant-limits` | `@RateLimit` AOP enforcement (token bucket per tenant; Redis-backed variant in `tenant-cache-redis`) |
 | `tenant-users` | `holon-multi-tenant-users` | Tenant user management: invite, activate, suspend, roles |
 | `tenant-billing` | `holon-multi-tenant-billing` | Subscription and invoice management |
 | `tenant-admin` | `holon-multi-tenant-admin` | Super-admin backend services for tenant management (UI-agnostic) |
 | `tenant-permissions` | `holon-multi-tenant-permissions` | Fine-grained role-based permission management |
 | `tenant-invitations` | `holon-multi-tenant-invitations` | Tenant invitation workflows |
 | `tenant-quotas` | `holon-multi-tenant-quotas` | Per-tenant quota enforcement |
-| `tenant-whatsapp` | `holon-multi-tenant-whatsapp` | WhatsApp Business API integration |
+| `tenant-signup` | `holon-multi-tenant-signup` | Self-service sign-up orchestration: tenant + schema + owner user + credentials behind one call |
+| `tenant-cache-redis` | `holon-multi-tenant-cache-redis` | Optional Redis-backed tenant-details cache and distributed rate limiter for multi-instance deployments |
+| `tenant-whatsapp` | `holon-multi-tenant-whatsapp` | WhatsApp Business API integration (optional — not pulled in by the starter) |
 | `starter-saas` | `holon-starter-multi-tenancy` | Spring Boot auto-configuration starter for all modules |
 | `bom` | `holon-multi-tenancy-bom` | Bill of Materials — import to manage all module versions |
 
@@ -40,6 +42,7 @@ REST, or mobile front end on top of it.
 |---|---|---|
 | JDK | 25 | `maven.compiler.release` for every module |
 | Maven | 3.9+ | Build tool used by this reactor |
+| **Holon Platform** | **12.0.0** | **Not published to Maven Central** (latest public Holon is 6.x). Install it from the forks with `./tools/build-holon-forks.sh` before the first build — see [Building](#building) |
 | A relational database | H2 (local dev) / PostgreSQL (production) | `tenant-data`'s schema routing only ships tested dialects for these two — see Step 2 |
 | Spring Boot | 4.1.0 | Managed transitively via the BOM |
 
@@ -121,6 +124,8 @@ holon.tenant.path-prefix=/t/
 holon.tenant.required=true
 # MUST include every public/unauthenticated route — signup and login run with
 # NO tenant resolved yet. This is the #1 source of "Table ... not found" errors.
+# Add /webhook/whatsapp/** when you use tenant-whatsapp: the webhook resolves and
+# binds its own tenant, and the filter would otherwise reject the request.
 holon.tenant.ignored-paths=/,/login,/signup,/actuator/**,/public/**,/error
 
 # ─── Tenant data isolation (see Step 4) ───────────────────────────────────
@@ -141,7 +146,8 @@ built in:
 | Header | `HEADER` | `HeaderTenantResolver` | `X-Tenant-ID: acme` | API-first / mobile clients |
 | Path prefix | `PATH` | `PathPrefixTenantResolver` | `/t/acme/...` | Single-domain setups |
 
-`TenantContextFilter` (auto-registered at order `-50`) calls the configured resolver on every
+`TenantContextFilter` (auto-registered at order `-100`, ahead of `TenantIsolationFilter` at `-50`)
+calls the configured resolver on every
 request and stores the result in `TenantContext` (a `ThreadLocal`). All downstream code —
 repositories, services, UI views — reads from there without you passing tenant IDs around
 manually.
@@ -168,6 +174,12 @@ yourself in your own platform-schema Flyway migration (`src/main/resources/db/mi
 with columns matching `TenantDetails`' `@Column` mappings (`tenant_id`, `name`, `plan`,
 `status`, `locale`, `timezone`, `theme`).
 
+`TenantDetails` also maps `features` and `attributes` as `@ElementCollection` join tables
+(`tenant_features` / `tenant_attributes`), so your migration must create those too — the
+platform schema is not bundled, and a missing join table fails at the first tenant load rather
+than at startup. `saas-demo/src/main/resources/db/migration/V1__platform_schema.sql` is a
+working reference; check it against your version's `TenantDetails` entity before copying it.
+
 ### Step 5 — Data isolation: how it works, and your tenant-schema migrations
 
 With `SCHEMA_PER_TENANT` (recommended default):
@@ -177,6 +189,27 @@ With `SCHEMA_PER_TENANT` (recommended default):
 2. It selects (or lazily creates) a dedicated connection pool pointed at schema `acme`.
 3. Every JDBC call your code makes — JPA, JdbcTemplate, whatever — goes to schema `acme`
    automatically. No repository code changes needed.
+
+> **No tenant bound? The router fails closed.** A connection request with no tenant in
+> `TenantContext` no longer falls back to the platform schema — it throws. A lost tenant context
+> (an async hop, a background job, a filter that never ran) would otherwise become a silent read
+> or write against the wrong schema, which is the worst failure mode a multi-tenant system has.
+>
+> Code that legitimately needs the platform schema — your `AccountCredentialsStore`, control-plane
+> jobs, anything reading the `tenant` table — must say so explicitly:
+>
+> ```java
+> TenantContext.runInPlatformScope(() -> platformRepository.findAll());
+> ```
+>
+> Set `holon.tenant.data.fail-on-missing-context=false` to restore the old fallback while you
+> migrate.
+>
+> One exception is automatic: while the application context is starting, the router serves the
+> platform connection, because Hibernate needs one to detect the dialect and Flyway needs one to
+> migrate the platform schema — neither can be wrapped by your code. The window closes as soon as
+> every singleton bean has been created, before any request, scheduled task or `ApplicationRunner`
+> runs.
 
 Put your own tenant-schema migrations under `src/main/resources/db/tenant-migration/`:
 
@@ -308,10 +341,10 @@ for React, etc.).
 Each concern is a self-contained module you add only when you need it:
 
 ```java
-@AuditAction(action = "USER_LOGIN", description = "User logged in")
+@Audited(action = AuditAction.LOGIN, resourceType = "User", resourceIdExpression = "#userId")
 public void login(String userId) { ... }
 
-@RateLimit(limit = 100, window = 60, unit = TimeUnit.SECONDS)
+@RateLimit(key = TenantLimitKeys.API_REQUESTS)
 public void apiEndpoint() { ... }
 ```
 
@@ -369,12 +402,38 @@ console, fine-grained permissions, and building your UI layer on top.
 - **Onboarding** — `TenantOnboardingService.onboard(...)`, used directly by platform
   operators (e.g. a super-admin console) rather than self-service sign-up; see
   [`multi-tenant-crm-guide.md` Step 6](docs/multi-tenant-crm-guide.md#step-6--onboard-new-crm-customers).
-- **Audit & rate limiting** — `@AuditAction`/`@RateLimit`, covered in
+- **Service-level authorization** — guards are enforced in the service layer, not only in the
+  UI. `@RequiresPermission` (tenant-permissions) and `@RequiresPlan`/`@CheckTenantFeature`
+  (tenant-security) are checked on the service method, and tenant-scoped methods reject a
+  `tenantId` that does not match the bound tenant. `TenantAdminService` is platform-level and
+  requires the authority configured by `holon.tenant.admin.required-role` (default
+  `PLATFORM_ADMIN`), failing closed when there is no such principal.
+- **Default permissions** — a newly provisioned workspace is seeded with its default
+  role→permission grants (`holon.tenant.permissions.seed-on-onboarding`, default `true`); without
+  it every permission check would deny until an operator inserted rows by hand.
+- **Audit & rate limiting** — `@Audited`/`@RateLimit`, covered in
   [Step 9](#step-9--add-audit-settings-rate-limiting-and-more-as-needed) above.
 
 ---
 
 ## Building
+
+### Step 0 — install Holon Platform 12.0.0 (once per machine)
+
+This framework compiles against **Holon Platform 12.0.0**, which is not on Maven Central, and
+neither is the `com.iyensoft:parent:2.1.0` POM its forks inherit from. Install both before your
+first build:
+
+```bash
+./tools/build-holon-forks.sh
+```
+
+The script clones the five Holon forks at their 12.0.0 branches and installs them into your local
+repository. It needs `com.iyensoft:parent:2.1.0` to be resolvable — from your local `~/.m2`, or
+from a private repository declared in a `settings.xml` you pass via `MAVEN_SETTINGS`. CI does the
+same thing; see `.github/workflows/ci.yml`.
+
+### Then build
 
 ```bash
 # Build and install
@@ -400,5 +459,6 @@ If you were previously depending on tenant modules from `holon-vaadin-flow`, upd
 | … | … |
 | `com.holon-platform.vaadin:holon-vaadin-flow-bom:12.0.0` | `com.holon-platform.multi-tenancy:holon-multi-tenancy-bom:1.0.0` |
 
-Artifact IDs are **unchanged** — only the `groupId` and `version` change.
-No Java source code changes are required.
+Both the `groupId` **and** the artifact IDs change, as the table above shows — only the version
+line is new. Package names are unchanged, so most application code compiles as-is; expect to
+adjust imports for anything that referenced the old `com.holon-platform.vaadin` coordinates.

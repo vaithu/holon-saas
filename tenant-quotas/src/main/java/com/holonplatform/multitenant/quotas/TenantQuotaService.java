@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.quotas;
 
+import com.holonplatform.multitenant.quotas.exception.QuotaExceededException;
+
 import java.util.List;
 import java.util.Map;
 
@@ -65,6 +67,65 @@ public interface TenantQuotaService {
      * Convenience overload accepting a key string (matched against registered definitions).
      */
     QuotaCheckResult checkQuota(String tenantId, String quotaKeyString);
+
+    // ── Atomic reservation ────────────────────────────────────────────────────
+
+    /**
+     * Reserves one unit of the quota, atomically, and returns it as a
+     * {@link QuotaReservation} the caller either commits or releases.
+     *
+     * <p>Prefer this over {@link #checkQuota(String, QuotaKey)} followed by a write: that
+     * sequence lets every concurrent caller read the same usage and all proceed.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param key      the quota key; must not be null
+     * @return the reservation, never null
+     * @throws QuotaExceededException when the limit would be exceeded
+     */
+    default QuotaReservation reserve(String tenantId, QuotaKey key) {
+        return reserve(tenantId, key, 1L);
+    }
+
+    /**
+     * Reserves {@code units} of the quota, atomically.
+     *
+     * <p>The default implementation falls back to a plain check and returns a reservation that
+     * tracks nothing — correct, but <em>not</em> atomic. Implementations that can coordinate
+     * in-flight units (such as {@code DefaultTenantQuotaService}) override this.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param key      the quota key; must not be null
+     * @param units    how many units the caller is about to consume; must be positive
+     * @return the reservation, never null
+     * @throws QuotaExceededException when the limit would be exceeded
+     */
+    default QuotaReservation reserve(String tenantId, QuotaKey key, long units) {
+        if (units <= 0) {
+            throw new IllegalArgumentException("units must be positive");
+        }
+        QuotaCheckResult result = checkQuota(tenantId, key);
+        if (result.exceeded()) {
+            throw new QuotaExceededException(key, result.limit(), result.currentUsage());
+        }
+        return QuotaReservation.noop(key, units);
+    }
+
+    /**
+     * Reserves one unit of the quota identified by its string key — the form
+     * {@code @EnforceQuota} uses.
+     *
+     * @param tenantId        the tenant; must not be null
+     * @param quotaKeyString  the quota key string, matched against registered definitions
+     * @return the reservation, never null
+     * @throws QuotaExceededException when the limit would be exceeded
+     */
+    default QuotaReservation reserve(String tenantId, String quotaKeyString) {
+        QuotaCheckResult result = checkQuota(tenantId, quotaKeyString);
+        if (result.exceeded()) {
+            throw new QuotaExceededException(result.key(), result.limit(), result.currentUsage());
+        }
+        return QuotaReservation.noop(result.key(), 1L);
+    }
 
     /**
      * Returns the configured limit for the tenant's plan.

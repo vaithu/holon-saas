@@ -8,6 +8,7 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.TypedQuery;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -25,6 +26,9 @@ import java.util.Optional;
  * {@link com.holonplatform.multitenant.admin.TenantAdminAutoConfiguration} rather than
  * {@code @Component}-scanned — this class lives in an internal package outside any consuming
  * application's own base package, so component-scanning would never find it.
+ *
+ * <p>All list/search/slice queries filter, sort and paginate in the query itself; no full-table
+ * fetch followed by in-memory sorting or slicing.
  */
 public class TenantDetailsDatastoreHelper {
 
@@ -32,8 +36,8 @@ public class TenantDetailsDatastoreHelper {
     private final EntityManager entityManager;
 
     public TenantDetailsDatastoreHelper(TenantDetailsRepository repository, EntityManager entityManager) {
-        this.repository = repository;
-        this.entityManager = entityManager;
+        this.repository = Objects.requireNonNull(repository, "repository must not be null");
+        this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
     }
 
     /**
@@ -66,50 +70,66 @@ public class TenantDetailsDatastoreHelper {
     }
 
     /**
-     * Deletes the tenant with the given ID, if present. No-op if not found.
+     * Deletes the tenant with the given ID, if present. <strong>No-op if not found</strong> —
+     * unlike {@code JpaRepository.deleteById}, which throws when the id is absent.
      *
      * @param tenantId the tenant ID; must not be null
      */
     public void delete(String tenantId) {
-        repository.deleteById(tenantId);
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        repository.findById(tenantId).ifPresent(repository::delete);
     }
 
     /**
-     * Returns all tenants, unsorted (callers are responsible for any ordering).
+     * Returns all tenants ordered by display name (falling back to tenant id when the name is
+     * null/blank), then by tenant id, with ordering done by the database query.
      */
     public List<TenantDetails> findAll() {
-        return repository.findAll();
+        return entityManager.createQuery(
+                        "select t from tenantdetails t"
+                                + " order by case when t.name is null or t.name = '' then t.tenantId else t.name end asc,"
+                                + " t.tenantId asc",
+                        TenantDetails.class)
+                .getResultList();
     }
 
     /**
      * Returns all tenants whose {@code name} or {@code tenantId} contains the given search
-     * term (case-insensitive), unsorted.
+     * term (case-insensitive), ordered in the query by display name then tenant id.
      *
      * @param searchTerm the filter text; must not be null or blank
      */
     public List<TenantDetails> search(String searchTerm) {
-        String term = searchTerm.trim();
-        return repository.findByNameContainingIgnoreCaseOrTenantIdContainingIgnoreCase(term, term);
+        Objects.requireNonNull(searchTerm, "searchTerm must not be null");
+        String term = searchTerm.trim().toLowerCase();
+        if (term.isEmpty()) {
+            return findAll();
+        }
+        return entityManager.createQuery(
+                        "select t from tenantdetails t"
+                                + " where lower(t.name) like :term or lower(t.tenantId) like :term"
+                                + " order by case when t.name is null or t.name = '' then t.tenantId else t.name end asc,"
+                                + " t.tenantId asc",
+                        TenantDetails.class)
+                .setParameter("term", "%" + term + "%")
+                .getResultList();
     }
 
     /**
      * Returns a slice of tenants matching the given search term (or all tenants when
-     * {@code searchTerm} is null/blank), ordered by {@code name}.
+     * {@code searchTerm} is null/blank), ordered by display name then tenant id.
      *
-     * <p>Implemented directly against {@link EntityManager} (rather than a Spring Data
-     * derived query / {@code Pageable}) because {@code offset} here is an arbitrary row
-     * index, not necessarily a multiple of {@code limit} — {@code Pageable}/{@code PageRequest}
-     * can only express a (page number, page size) pair, not an arbitrary offset.
-     *
-     * @param offset     zero-based start index
-     * @param limit      maximum number of results to return
+     * @param offset     zero-based start index; must be &gt;= 0
+     * @param limit      maximum number of results; must be &gt; 0
      * @param searchTerm case-insensitive filter on name / tenantId (null or blank = no filter)
      */
     public List<TenantDetails> findSlice(int offset, int limit, String searchTerm) {
+        validatePagination(offset, limit);
         boolean hasSearch = searchTerm != null && !searchTerm.isBlank();
         String jpql = "select t from tenantdetails t"
                 + (hasSearch ? " where lower(t.name) like :term or lower(t.tenantId) like :term" : "")
-                + " order by t.name asc, t.tenantId asc";
+                + " order by case when t.name is null or t.name = '' then t.tenantId else t.name end asc,"
+                + " t.tenantId asc";
         TypedQuery<TenantDetails> query = entityManager.createQuery(jpql, TenantDetails.class);
         if (hasSearch) {
             query.setParameter("term", "%" + searchTerm.trim().toLowerCase() + "%");
@@ -155,5 +175,13 @@ public class TenantDetailsDatastoreHelper {
     public long countByPlan(TenantPlan plan) {
         return repository.countByPlan(plan);
     }
-}
 
+    private static void validatePagination(int offset, int limit) {
+        if (offset < 0) {
+            throw new IllegalArgumentException("offset must not be negative");
+        }
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be greater than zero");
+        }
+    }
+}

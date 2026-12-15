@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.audit.internal;
 
+import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.audit.AuditAction;
 import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditSeverity;
@@ -24,6 +25,30 @@ import java.util.Optional;
  *
  * <p>This is the sole {@link TenantAuditService} implementation shipped by the framework;
  * a Holon {@code Datastore} bean must be configured (e.g. via {@code holon-datastore-jpa}).
+ *
+ * <h2>Transactions: success joins, failure starts its own</h2>
+ * <p>{@link #log(AuditEntry)} deliberately uses the <em>default</em> {@code REQUIRED}
+ * propagation. The audit trail's job is to state what happened; an entry that claims a
+ * business operation succeeded while that operation's transaction rolls back is a false
+ * record. Joining the caller's transaction makes the audit row commit or roll back atomically
+ * with the change it describes. As a consequence a failing audit write marks the business
+ * transaction rollback-only and aborts it — that is the intended fail-closed behaviour: no
+ * unaudited change is allowed through.
+ *
+ * <p>{@link #logFailure(AuditEntry)} is the mirror image. It runs in
+ * {@link Propagation#REQUIRES_NEW} because at that point the caller's transaction is normally
+ * already marked rollback-only, so a joined entry would always be discarded — precisely the
+ * entries a security team wants to keep. (This is the argument that used to be applied to
+ * {@code log}: it fixed the failure path by breaking the success path.)
+ *
+ * <h2>Why no {@code @RequiresPermission} gate on writes</h2>
+ * <p>This is the framework's internal write path, invoked by {@code AuditAspect} on
+ * behalf of whichever principal happens to be running the audited business method — not
+ * a user-facing admin API. Gating it on {@code AUDIT_WRITE}/{@code ADMIN} meant that any
+ * action by a non-admin actor (i.e. most of what is worth auditing) threw
+ * {@code PermissionDeniedException} inside the aspect — silently dropping exactly those
+ * audit entries. Read operations below remain gated on {@code AUDIT_VIEW}/{@code ADMIN},
+ * which is where access control belongs.
  */
 @Service
 public class DatabaseTenantAuditService implements TenantAuditService {
@@ -39,33 +64,19 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     // -- Recording ---------------------------------------------------------
 
     /**
-     * Persists an audit entry in its own, independent transaction.
+     * Persists an audit entry in the caller's transaction.
      *
-     * <h3>Why {@link Propagation#REQUIRES_NEW}, not the default {@code REQUIRED}</h3>
-     * <p>{@code AuditAspect} calls this from inside the audited business method's own
-     * transaction. With the default {@code REQUIRED} propagation the audit row joins that
-     * transaction, so a later business rollback silently discards the audit record too —
-     * the audit trail vanishes precisely in the cases worth auditing. It is strictly worse
-     * than that for the failure path: {@code AuditAspect} records a failure entry from its
-     * exception handler, by which point the surrounding transaction is already marked
-     * rollback-only, so failure audits were <em>always</em> lost. A suspended, independent
-     * transaction commits the audit record regardless of the business outcome.
-     *
-     * <h3>Why no {@code @RequiresPermission} gate</h3>
-     * <p>This is the framework's internal write path, invoked by {@code AuditAspect} on
-     * behalf of whichever principal happens to be running the audited business method — not
-     * a user-facing admin API. Gating it on {@code AUDIT_WRITE}/{@code ADMIN} meant that any
-     * action by a non-admin actor (i.e. most of what is worth auditing) threw
-     * {@code PermissionDeniedException} inside the aspect, which swallows it with a warning
-     * — silently dropping exactly those audit entries. Read operations below remain gated on
-     * {@code AUDIT_VIEW}/{@code ADMIN}, which is where access control belongs.
+     * @see TenantAuditService for why this must not be {@code REQUIRES_NEW}
      */
     @Override
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional
     public void log(AuditEntry entry) {
         Objects.requireNonNull(entry, "entry must not be null");
+        // A caller cannot write an audit record into a tenant that is not the bound one.
+        TenantContext.requireMatchingTenant(entry.getTenantId());
 
-        // Ensure createdAt is set
+        // A caller may legitimately pass an entry whose timestamp was not set yet (the
+        // builder always sets one, the JPA no-arg constructor does not).
         if (entry.getCreatedAt() == null) {
             entry.setCreatedAt(Instant.now());
         }
@@ -73,6 +84,16 @@ public class DatabaseTenantAuditService implements TenantAuditService {
         datastoreHelper.save(entry);
         log.debug("Audit [{}] {} by '{}': {}",
                 entry.getTenantId(), entry.getAction(), entry.getActor(), entry.getDescription());
+    }
+
+    /**
+     * Persists an audit entry describing a failed operation, in its own transaction so that it
+     * survives the rollback of the caller's transaction.
+     */
+    @Override
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void logFailure(AuditEntry entry) {
+        log(entry);
     }
 
     // -- Query ---------------------------------------------------------------
@@ -83,11 +104,9 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     public List<AuditEntry> findByTenant(String tenantId, int offset, int limit) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         validatePagination(offset, limit);
+        TenantContext.requireMatchingTenant(tenantId);
 
-        return datastoreHelper.findByTenantIdOrderByCreatedAtDesc(tenantId).stream()
-                .skip(offset)
-                .limit(limit)
-                .toList();
+        return datastoreHelper.findByTenantIdOrderByCreatedAtDesc(tenantId, offset, limit);
     }
 
     @Override
@@ -97,11 +116,9 @@ public class DatabaseTenantAuditService implements TenantAuditService {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(action, "action must not be null");
         validatePagination(offset, limit);
+        TenantContext.requireMatchingTenant(tenantId);
 
-        return datastoreHelper.findByTenantIdAndAction(tenantId, action).stream()
-                .skip(offset)
-                .limit(limit)
-                .toList();
+        return datastoreHelper.findByTenantIdAndAction(tenantId, action, offset, limit);
     }
 
     @Override
@@ -111,11 +128,9 @@ public class DatabaseTenantAuditService implements TenantAuditService {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(severity, "severity must not be null");
         validatePagination(offset, limit);
+        TenantContext.requireMatchingTenant(tenantId);
 
-        return datastoreHelper.findByTenantIdAndSeverity(tenantId, severity).stream()
-                .skip(offset)
-                .limit(limit)
-                .toList();
+        return datastoreHelper.findByTenantIdAndSeverity(tenantId, severity, offset, limit);
     }
 
     @Override
@@ -123,6 +138,8 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     @RequiresPermission({"AUDIT_VIEW", "ADMIN"})
     public Optional<AuditEntry> findLatest(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
         return datastoreHelper.findFirstByTenantIdOrderByCreatedAtDesc(tenantId);
     }
 
@@ -133,6 +150,8 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     @RequiresPermission({"AUDIT_VIEW", "ADMIN"})
     public long count(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
         return datastoreHelper.countByTenantId(tenantId);
     }
 
@@ -142,19 +161,29 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     public long countBySeverity(String tenantId, AuditSeverity severity) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(severity, "severity must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
         return datastoreHelper.countByTenantIdAndSeverity(tenantId, severity);
     }
 
     // -- Lifecycle ---------------------------------------------------------------
 
+    /**
+     * Erases every audit row of a tenant with one bulk {@code DELETE}.
+     *
+     * <p>The reported count is the number of rows the statement actually removed — it used to
+     * be a separate {@code COUNT} followed by a single-row delete, which logged the full count
+     * while erasing one row.
+     */
     @Override
     @Transactional
     @RequiresPermission("ADMIN")
     public void deleteAll(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
-        long count = datastoreHelper.countByTenantId(tenantId);
-        datastoreHelper.deleteByTenantId(tenantId);
-        log.info("Deleted {} audit entries for tenant '{}'", count, tenantId);
+        TenantContext.requireMatchingTenant(tenantId);
+
+        long deleted = datastoreHelper.deleteByTenantId(tenantId);
+        log.info("Deleted {} audit entries for tenant '{}'", deleted, tenantId);
     }
 
     // -- Helpers ---------------------------------------------------------------
@@ -168,5 +197,3 @@ public class DatabaseTenantAuditService implements TenantAuditService {
         }
     }
 }
-
-

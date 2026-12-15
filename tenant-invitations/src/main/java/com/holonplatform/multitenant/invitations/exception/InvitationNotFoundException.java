@@ -5,7 +5,7 @@ public class InvitationNotFoundException extends InvitationException {
     private static final long serialVersionUID = 1L;
     private final String token;
     public InvitationNotFoundException(String token) {
-        super("No invitation found for token '" + token + "'.");
+        super("No invitation found for the supplied token.");
         this.token = token;
     }
     public String getToken() { return token; }

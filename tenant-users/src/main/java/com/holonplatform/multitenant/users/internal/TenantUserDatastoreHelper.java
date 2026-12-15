@@ -4,10 +4,13 @@ import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.core.datastore.beans.BeanDatastoreHelper;
 import com.holonplatform.core.query.QueryFilter;
 import com.holonplatform.multitenant.config.TenantCoreBeanPropertyFix;
+import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserProperties;
+import com.holonplatform.multitenant.users.TenantUserStatus;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 /**
@@ -53,10 +56,16 @@ public class TenantUserDatastoreHelper {
                 .findFirst();
     }
 
+    /**
+     * Finds a membership by tenant and email, case-insensitively. Emails are lowercased on save
+     * (see {@code DatabaseTenantUserService}), so the lookup normalises the supplied value before
+     * comparing it to the stored column.
+     */
     public Optional<TenantUser> findByTenantIdAndEmailIgnoreCase(String tenantId, String email) {
+        String normalized = email == null ? null : email.trim().toLowerCase(Locale.ROOT);
         return helper.findTop(1,
                 QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
-                        .and(QueryFilter.eq(TenantUserProperties.EMAIL, email)))
+                        .and(QueryFilter.eq(TenantUserProperties.EMAIL, normalized)))
                 .findFirst();
     }
 
@@ -65,7 +74,12 @@ public class TenantUserDatastoreHelper {
                 TenantUserProperties.CREATED_AT.asc()).toList();
     }
 
-    public List<TenantUser> findByTenantIdAndRole(String tenantId, String role) {
+    /**
+     * Finds every membership of a tenant with the given role. The role is bound as the enum
+     * (see {@link TenantUserProperties#ROLE}) — binding its name as a String makes Hibernate
+     * reject the query parameter against the {@code @Enumerated} field.
+     */
+    public List<TenantUser> findByTenantIdAndRole(String tenantId, TenantRole role) {
         return helper.findAll(
                 QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.eq(TenantUserProperties.ROLE, role)),
@@ -73,7 +87,7 @@ public class TenantUserDatastoreHelper {
         ).toList();
     }
 
-    public List<TenantUser> findByTenantIdAndStatus(String tenantId, String status) {
+    public List<TenantUser> findByTenantIdAndStatus(String tenantId, TenantUserStatus status) {
         return helper.findAll(
                 QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.eq(TenantUserProperties.STATUS, status)),
@@ -85,24 +99,27 @@ public class TenantUserDatastoreHelper {
         return helper.count(QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId));
     }
 
-    public long countByTenantIdAndStatus(String tenantId, String status) {
+    public long countByTenantIdAndStatus(String tenantId, TenantUserStatus status) {
         return helper.count(
                 QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.eq(TenantUserProperties.STATUS, status))
         );
     }
 
-    public long countByTenantIdAndRole(String tenantId, String role) {
+    public long countByTenantIdAndRole(String tenantId, TenantRole role) {
         return helper.count(
                 QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.eq(TenantUserProperties.ROLE, role))
         );
     }
 
+    /**
+     * Hard-deletes every membership row for a tenant in one bulk statement and returns the number
+     * of deleted rows.
+     */
     public long deleteByTenantId(String tenantId) {
-        Optional<TenantUser> tenantUser = helper.findTop(1, QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId))
-                .findFirst();
-        return helper.delete(tenantUser.orElse(new TenantUser())).getAffectedCount();
+        return helper.bulkDelete(QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId))
+                .getAffectedCount();
     }
 }
 

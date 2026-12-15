@@ -152,7 +152,42 @@ public class Subscription {
                 trialEnd, cancelledAt, externalRef);
     }
 
-    /** Returns a copy with plan and status changed. */
+    /**
+     * Returns a copy with status changed and the cancellation timestamp set.
+     *
+     * @param newStatus    the new status; must not be null
+     * @param newCancelledAt when the cancellation was requested; may be null for non-cancelled statuses
+     * @return the updated copy
+     */
+    public Subscription withStatus(SubscriptionStatus newStatus, Instant newCancelledAt) {
+        return new Subscription(tenantId, plan, newStatus, periodStart, periodEnd,
+                trialEnd, newCancelledAt, externalRef);
+    }
+
+    /**
+     * Returns a copy with the plan changed and the <em>current status preserved</em>.
+     *
+     * <p>Preserving the status is the point: a plan change must never turn a
+     * {@link SubscriptionStatus#PAST_DUE} or {@link SubscriptionStatus#TRIALING} subscription
+     * into an {@link SubscriptionStatus#ACTIVE} one — that would hand out paid access without a
+     * payment. Use {@link #withPlan(TenantPlan, SubscriptionStatus)} when the status is meant
+     * to change as well.
+     *
+     * @param newPlan the new plan; must not be null
+     * @return the updated copy
+     */
+    public Subscription withPlan(TenantPlan newPlan) {
+        return new Subscription(tenantId, newPlan, status, periodStart, periodEnd,
+                trialEnd, cancelledAt, externalRef);
+    }
+
+    /**
+     * Returns a copy with plan and status changed.
+     *
+     * @deprecated prefer {@link #withPlan(TenantPlan)} — forcing a status alongside a plan
+     *             change is how cancelled and past-due subscriptions used to be resurrected.
+     */
+    @Deprecated
     public Subscription withPlan(TenantPlan newPlan, SubscriptionStatus newStatus) {
         return new Subscription(tenantId, newPlan, newStatus, periodStart, periodEnd,
                 trialEnd, cancelledAt, externalRef);

@@ -55,6 +55,8 @@ holon.tenant.required=true
 # "Table ... not found" errors). Also include your framework's static-asset
 # and health-check paths.
 holon.tenant.ignored-paths=/,/login,/signup,/actuator/**,/public/**,/error,/VAADIN/**,/frontend/**,/vaadinServlet/**,/sw.js,/favicon.ico,/manifest.webmanifest,/offline.html,/robots.txt
+# Using tenant-whatsapp? Add /webhook/whatsapp/** — the webhook controller resolves
+# and binds the tenant itself from the configured phone-number mapping.
 
 # ─── Holon Tenant Data (schema-per-tenant isolation) ─────────────────────
 holon.tenant.data.schema-strategy=SCHEMA_PER_TENANT
@@ -238,15 +240,22 @@ public void onOnboarded(TenantOnboardingCompletedEvent event) {
 ```
 
 **Extra safety net (not a substitute for the above):** `TenantOnboardingCompletedEvent`
-implements `com.holonplatform.multitenant.event.TenantScopedEvent`. If your app has AspectJ on
-the classpath (e.g. you already added `spring-boot-starter-aop`/`aspectjweaver` for
-`tenant-audit`/`tenant-quotas`/`tenant-limits`/`tenant-permissions`), `tenant-core`
+implements `com.holonplatform.multitenant.event.TenantScopedEvent`. When AspectJ is on
+the classpath, `tenant-core`
 auto-registers `TenantScopedEventListenerAspect`, which binds `TenantContext` to
 `event.getTenant()` automatically around **any** `@EventListener` method receiving a
 `TenantScopedEvent` — including your own custom events, if you implement the same interface.
 This only helps when AOP auto-proxying is actually active and your listener's first parameter
 is the event itself — keep binding explicitly with `TenantContextTemplate` regardless, since it
 always works with zero extra dependencies.
+
+> **AOP is not optional for this framework.** Every guard — `@Audited`, `@RateLimit`,
+> `@EnforceQuota`, `@RequiresPermission`, `@RequiresPlan`, `@CheckTenantFeature` — is a
+> Spring AOP aspect, and the modules declare `spring-aop`/`aspectjweaver` as
+> `<optional>true</optional>`. The all-in-one starter pulls `spring-boot-starter-aop` for you;
+> if you cherry-pick modules instead, add it yourself. Without it the aspects never activate and
+> every guard silently does nothing — quotas that are never enforced, permission checks that
+> always pass.
 
 ### Rule B — never `@Transactional` a method that spans both the platform schema and a tenant schema
 
@@ -441,3 +450,20 @@ Quick summary — before shipping, confirm:
   (`spring.data.redis.*` properties) — its `TenantRateLimitRedisAutoConfiguration`
   auto-activates a Redis-backed `RedisTenantRateLimiter` that all instances share, the same
   way `tenantDetailsCache` upgrades to Redis when available.
+- [ ] Grant the platform authority to your operator accounts. `TenantAdminService` now fails closed
+  and requires an authenticated principal holding `holon.tenant.admin.required-role` (default
+  `PLATFORM_ADMIN`); without it, suspend/activate/list are refused.
+- [ ] Wrap any platform-schema access of your own in `TenantContext.runInPlatformScope(...)` /
+  `callInPlatformScope(...)`. Routing is fail-closed when no tenant is bound —
+  `holon.tenant.data.fail-on-missing-context=false` restores the old silent fallback if you need
+  time to migrate. Application startup is the one automatic exception (Hibernate dialect
+  detection and platform Flyway migrations run before any tenant exists); the window closes once
+  all singletons are created, so anything running at request time still fails closed — including
+  an actuator `DataSourceHealthIndicator`, which you should point at the platform pool or run in
+  platform scope yourself.
+- [ ] Leave `holon.tenant.permissions.seed-on-onboarding` enabled (the default) unless you
+  provision permissions yourself; otherwise a new workspace has no grants at all, including
+  `ADMIN`, and every permission check denies.
+- [ ] If you cherry-pick modules instead of using the all-in-one starter, add
+  `spring-boot-starter-aspectj` yourself — every guard is an aspect and the modules declare AOP as
+  optional.

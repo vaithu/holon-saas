@@ -11,6 +11,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import com.holonplatform.multitenant.TenantContextTemplate;
@@ -24,6 +27,8 @@ import com.holonplatform.multitenant.demo.service.DemoRoles;
 import com.holonplatform.multitenant.demo.service.DemoTenantProvisioner;
 import com.holonplatform.multitenant.demo.service.PlatformConsoleService;
 import com.holonplatform.multitenant.demo.service.TenantBinding;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
+import com.holonplatform.multitenant.permissions.exception.PermissionDeniedException;
 import com.holonplatform.multitenant.permissions.view.RoleDefinition;
 import com.holonplatform.multitenant.permissions.view.RoleMatrixItem;
 import com.holonplatform.multitenant.permissions.view.TenantRoleManagementService;
@@ -57,6 +62,12 @@ class SaasDemoAdminFeaturesTest {
                 "owner@b3a-" + stamp + ".test", "owner-secret");
         second = provisioner.signUpWorkspace("b3b-" + stamp, "Globex Ltd",
                 "owner@b3b-" + stamp + ".test", "owner-secret");
+
+        // Tenant administration is a platform-operator capability and now fails closed: every
+        // TenantAdminService call requires an authenticated principal holding PLATFORM_ADMIN.
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("operator@platform.test", "n/a",
+                        List.of(new SimpleGrantedAuthority("ROLE_PLATFORM_ADMIN"))));
     }
 
     @AfterEach
@@ -185,7 +196,8 @@ class SaasDemoAdminFeaturesTest {
             assertThat(roleService.isActionPermitted(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT))
                     .isFalse();
 
-            roleService.setActionOverride(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT, true);
+            SystemPermissionContext.runAsSystem(() ->
+                    roleService.setActionOverride(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT, true));
 
             assertThat(roleService.isActionPermitted(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT))
                     .isTrue();
@@ -194,9 +206,9 @@ class SaasDemoAdminFeaturesTest {
 
     @Test
     void anOverrideAppliesToOneWorkspaceOnly() {
-        TenantContextTemplate.run(first, () ->
+        TenantContextTemplate.run(first, () -> SystemPermissionContext.runAsSystem(() ->
                 roleService.setActionOverride(first.tenantId(), DemoRoles.SALESMAN, "sales",
-                        ViewAction.EXPORT, true));
+                        ViewAction.EXPORT, true)));
 
         TenantContextTemplate.run(first, () ->
                 assertThat(roleService.isActionPermitted(first.tenantId(), DemoRoles.SALESMAN,
@@ -212,9 +224,10 @@ class SaasDemoAdminFeaturesTest {
     void resettingARoleRestoresTheBaseline() {
         TenantContextTemplate.run(first, () -> {
             String tenantId = first.tenantId();
-            roleService.setActionOverride(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT, true);
-
-            roleService.resetRoleToDefault(tenantId, DemoRoles.SALESMAN);
+            SystemPermissionContext.runAsSystem(() -> {
+                roleService.setActionOverride(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT, true);
+                roleService.resetRoleToDefault(tenantId, DemoRoles.SALESMAN);
+            });
 
             assertThat(roleService.isActionPermitted(tenantId, DemoRoles.SALESMAN, "sales", ViewAction.EXPORT))
                     .isFalse();
@@ -229,8 +242,9 @@ class SaasDemoAdminFeaturesTest {
         String tenantId = first.tenantId();
 
         TenantContextTemplate.run(first, () -> {
-            RoleDefinition junior = roleService.createCustomRole(tenantId, "junior_salesman",
-                    "Junior salesman", "Learning the ropes", DemoRoles.SALESMAN);
+            RoleDefinition junior = SystemPermissionContext.callAsSystem(() ->
+                    roleService.createCustomRole(tenantId, "junior_salesman",
+                            "Junior salesman", "Learning the ropes", DemoRoles.SALESMAN));
 
             assertThat(junior.roleName()).isEqualTo("JUNIOR_SALESMAN");
             assertThat(junior.isSystemRole()).isFalse();
@@ -243,8 +257,9 @@ class SaasDemoAdminFeaturesTest {
             assertThat(roleService.isActionPermitted(tenantId, "JUNIOR_SALESMAN", "sales", ViewAction.EXPORT))
                     .isFalse();
 
-            assertThatThrownBy(() -> roleService.createCustomRole(tenantId, DemoRoles.SALESMAN,
-                    "Clash", "Should be refused", null))
+            assertThatThrownBy(() -> SystemPermissionContext.runAsSystem(() ->
+                    roleService.createCustomRole(tenantId, DemoRoles.SALESMAN,
+                            "Clash", "Should be refused", null)))
                     .isInstanceOf(IllegalArgumentException.class);
         });
 
@@ -252,6 +267,26 @@ class SaasDemoAdminFeaturesTest {
         TenantContextTemplate.run(second, () ->
                 assertThat(roleService.getRoles(second.tenantId())).extracting(RoleDefinition::roleName)
                         .doesNotContain("JUNIOR_SALESMAN"));
+    }
+
+    // ── Authorization: both surfaces now fail closed ──────────────────────────────────
+
+    @Test
+    void tenantAdministrationIsRefusedWithoutThePlatformRole() {
+        SecurityContextHolder.clearContext();
+
+        assertThatThrownBy(() -> console.suspend(first.tenantId()))
+                .isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void roleMatrixWritesAreRefusedWithoutTheManagePermission() {
+        SecurityContextHolder.clearContext();
+
+        TenantContextTemplate.run(first, () ->
+                assertThatThrownBy(() -> roleService.setActionOverride(first.tenantId(),
+                                DemoRoles.SALESMAN, "sales", ViewAction.EXPORT, true))
+                        .isInstanceOf(PermissionDeniedException.class));
     }
 
     // ── F17: the view registry drives the matrix ───────────────────────────────────────

@@ -66,6 +66,28 @@ class RateLimitAspectTest {
                 .satisfies(ex -> {
                     assertThat(ex.getTenantId()).isEqualTo("acme");
                     assertThat(ex.getLimitKey()).isEqualTo(KEY);
+                    // 429 header metadata survives the aspect boundary
+                    assertThat(ex.getResult().allowed()).isFalse();
+                    assertThat(ex.getRemaining()).isZero();
+                    assertThat(ex.getResetAtEpochMs())
+                            .isGreaterThan(System.currentTimeMillis() - 1_000L);
+                    assertThat(ex.getRetryAfterMs()).isBetween(0L, 60_000L);
+                });
+    }
+
+    // ── unregistered key ──────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("@RateLimit with an unregistered key fails as a rate-limit outcome, not a 500")
+    void unregisteredKey_isRateLimitFailure() {
+        TenantContext.set(TenantDetails.builder("acme")
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+
+        assertThatExceptionOfType(RateLimitExceededException.class)
+                .isThrownBy(() -> target.unregisteredKeyMethod())
+                .satisfies(ex -> {
+                    assertThat(ex.getLimitKey()).isEqualTo("not.registered");
+                    assertThat(ex.getResult().allowed()).isFalse();
                 });
     }
 
@@ -107,6 +129,7 @@ class RateLimitAspectTest {
         void doWork();
         int  computeValue();
         void throwingMethod();
+        void unregisteredKeyMethod();
     }
 
     static class RateLimitedServiceImpl implements RateLimitedService {
@@ -122,6 +145,10 @@ class RateLimitAspectTest {
         @Override
         @RateLimit(key = KEY)
         public void throwingMethod() { throw new IllegalStateException("deliberate"); }
+
+        @Override
+        @RateLimit(key = "not.registered")
+        public void unregisteredKeyMethod() { /* no-op */ }
     }
 
     @Configuration

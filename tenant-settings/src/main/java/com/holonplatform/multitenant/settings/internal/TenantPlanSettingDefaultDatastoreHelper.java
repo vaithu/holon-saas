@@ -40,6 +40,31 @@ public class TenantPlanSettingDefaultDatastoreHelper {
         return helper.save(planSettingDefault).getResult().orElse(planSettingDefault);
     }
 
+    /**
+     * Race-safe upsert of a plan-level default for (plan, key): update first, insert if absent,
+     * retry update on a concurrent unique-constraint race.
+     *
+     * @param plan  the plan; must not be null
+     * @param key   the setting key; must not be null
+     * @param value the value to store; must not be null
+     */
+    public void upsert(TenantPlan plan, String key, String value) {
+        QueryFilter filter = QueryFilter.eq(TenantPlanSettingDefaultProperties.PLAN, plan)
+                .and(QueryFilter.eq(TenantPlanSettingDefaultProperties.SETTING_KEY, key));
+        long updated = helper.bulkUpdate(filter).set("settingValue", value).execute().getAffectedCount();
+        if (updated > 0) {
+            return;
+        }
+        try {
+            helper.insert(TenantPlanSettingDefault.builder(plan, key).settingValue(value).build());
+        } catch (RuntimeException insertFailure) {
+            long retry = helper.bulkUpdate(filter).set("settingValue", value).execute().getAffectedCount();
+            if (retry == 0) {
+                throw insertFailure;
+            }
+        }
+    }
+
     public Optional<TenantPlanSettingDefault> findByPlanAndKey(TenantPlan plan, String key) {
         return helper.findTop(1,
                 QueryFilter.eq(TenantPlanSettingDefaultProperties.PLAN, plan)

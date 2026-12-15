@@ -10,6 +10,8 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
+import jakarta.persistence.Version;
 
 import com.holonplatform.multitenant.convert.StringMapJsonConverter;
 
@@ -23,11 +25,12 @@ import java.util.Objects;
 /**
  * Mutable, JPA-mapped value object representing a pending or completed user invitation.
  *
- * <p>Instances are created via the static {@link #builder(String, String, String)} factory
- * and are directly persistable via Holon's {@code BeanDatastoreHelper} (see
- * {@code UserInvitationDatastoreHelper}), which is why this class exposes standard
- * JavaBean getters/setters in addition to its original record-style accessors
- * ({@link #token()}, {@link #tenantId()}, {@link #status()}, ...).
+ * <p><strong>Token storage:</strong> the {@code token} primary key stores the SHA-256 hex digest
+ * of the invitation token, never the raw token. The raw token is returned only from
+ * {@code TenantInvitationService#invite}/{@code #resend}/{@code #rotateToken} (via the transient
+ * {@link #withRawToken(String)} copy) and is embedded in the accept link sent to the invitee. Any
+ * record loaded from the database therefore cannot be replayed as a live token, and the token is
+ * not printed by {@link #toString()} or written to logs.
  *
  * <p><strong>Mutability note:</strong> unlike its previous record-based incarnation,
  * this class is mutable to satisfy JPA/Datastore requirements (no-arg constructor,
@@ -42,10 +45,19 @@ import java.util.Objects;
 })
 public class UserInvitation {
 
-    /** UUID token embedded in the invitation link (primary key). */
+    /** SHA-256 hex digest of the invitation token (primary key). Never the raw token. */
     @Id
     @Column(name = "token", nullable = false, length = 64)
     private String token;
+
+    /** Optimistic-locking version used to make acceptance transitions atomic. */
+    @Version
+    @Column(name = "version")
+    private Long version;
+
+    /** Raw token exposed only on the instance returned to the sender; never persisted. */
+    @Transient
+    private String rawToken;
 
     /** tenant the user is being invited to */
     @Column(name = "tenant_id", nullable = false, length = 64)
@@ -101,10 +113,12 @@ public class UserInvitation {
     public UserInvitation() {
     }
 
-    private UserInvitation(String token, String tenantId, String email, String invitedByUserId,
-            TenantRole platformRole, String jobRole, InvitationStatus status, Instant createdAt,
-            Instant expiresAt, Instant acceptedAt, Map<String, String> attributes) {
+    private UserInvitation(String token, Long version, String rawToken, String tenantId, String email,
+            String invitedByUserId, TenantRole platformRole, String jobRole, InvitationStatus status,
+            Instant createdAt, Instant expiresAt, Instant acceptedAt, Map<String, String> attributes) {
         this.token = Objects.requireNonNull(token, "token must not be null");
+        this.version = version;
+        this.rawToken = rawToken;
         this.tenantId = Objects.requireNonNull(tenantId, "tenantId must not be null");
         this.email = Objects.requireNonNull(email, "email must not be null");
         this.invitedByUserId = invitedByUserId;
@@ -118,11 +132,25 @@ public class UserInvitation {
     }
 
     // -------------------------------------------------------------------------
-    // Record-style accessors (kept for source compatibility with existing callers)
+    // Record-style accessors
     // -------------------------------------------------------------------------
 
+    /**
+     * Returns the raw invitation token when this instance was returned directly to the inviter,
+     * otherwise the stored SHA-256 token hash. Never log this value.
+     */
     public String token() {
+        return rawToken != null ? rawToken : token;
+    }
+
+    /** Returns the persisted SHA-256 token hash (primary key). */
+    public String tokenHash() {
         return token;
+    }
+
+    /** Returns the transient raw token if this instance carries one, otherwise {@code null}. */
+    public String rawToken() {
+        return rawToken;
     }
 
     public String tenantId() {
@@ -169,12 +197,21 @@ public class UserInvitation {
     // JavaBean getters/setters (required for JPA and Holon BeanDatastoreHelper)
     // -------------------------------------------------------------------------
 
+    /** Returns the persisted SHA-256 token hash (JPA property {@code token}). */
     public String getToken() {
         return token;
     }
 
     public void setToken(String token) {
         this.token = token;
+    }
+
+    public Long getVersion() {
+        return version;
+    }
+
+    public void setVersion(Long version) {
+        this.version = version;
     }
 
     public String getTenantId() {
@@ -272,19 +309,26 @@ public class UserInvitation {
     }
 
     /**
-     * Returns a copy of this invitation with the given status. Kept as a
-     * "returns a new copy" operation (rather than in-place mutation) for source
-     * compatibility with existing callers such as {@code invitation = invitation.withStatus(...)}.
+     * Returns a copy of this invitation with the given status.
      */
     public UserInvitation withStatus(InvitationStatus newStatus) {
-        return new UserInvitation(token, tenantId, email, invitedByUserId, platformRole,
+        return new UserInvitation(token, version, null, tenantId, email, invitedByUserId, platformRole,
                 jobRole, newStatus, createdAt, expiresAt, acceptedAt, attributes);
     }
 
     /** Returns a copy of this invitation marked as accepted now. */
     public UserInvitation accepted() {
-        return new UserInvitation(token, tenantId, email, invitedByUserId, platformRole,
+        return new UserInvitation(token, version, null, tenantId, email, invitedByUserId, platformRole,
                 jobRole, InvitationStatus.ACCEPTED, createdAt, expiresAt, Instant.now(), attributes);
+    }
+
+    /**
+     * Returns a copy of this invitation carrying the raw token for the inviter/sender. The raw
+     * token is transient and never persisted.
+     */
+    public UserInvitation withRawToken(String rawToken) {
+        return new UserInvitation(token, version, rawToken, tenantId, email, invitedByUserId, platformRole,
+                jobRole, status, createdAt, expiresAt, acceptedAt, attributes);
     }
 
     /**
@@ -344,7 +388,9 @@ public class UserInvitation {
 
     @Override
     public String toString() {
-        return "UserInvitation[token=" + token + ", tenantId=" + tenantId + ", email=" + email
+        // Token material is deliberately redacted: this object ends up in logs, exceptions and
+        // framework diagnostics.
+        return "UserInvitation[token=<redacted>, tenantId=" + tenantId + ", email=" + email
                 + ", invitedByUserId=" + invitedByUserId + ", platformRole=" + platformRole
                 + ", jobRole=" + jobRole + ", status=" + status + ", createdAt=" + createdAt
                 + ", expiresAt=" + expiresAt + ", acceptedAt=" + acceptedAt
@@ -391,10 +437,9 @@ public class UserInvitation {
         }
 
         public UserInvitation build() {
-            return new UserInvitation(token, tenantId, email, invitedByUserId, platformRole,
-                    jobRole, status, createdAt, expiresAt, acceptedAt, Map.copyOf(attributes));
+            return new UserInvitation(token, null, null, tenantId, email, invitedByUserId,
+                    platformRole, jobRole, status, createdAt, expiresAt, acceptedAt,
+                    Map.copyOf(attributes));
         }
     }
 }
-
-

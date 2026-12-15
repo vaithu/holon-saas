@@ -1,13 +1,19 @@
 package com.holonplatform.multitenant.quotas.internal;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.quotas.*;
+import com.holonplatform.multitenant.quotas.exception.QuotaConfigurationException;
+import com.holonplatform.multitenant.quotas.exception.QuotaExceededException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
@@ -15,21 +21,37 @@ import java.util.stream.Collectors;
  *
  * <p>Quota definitions are held in memory (registered at startup via {@link #registerQuota}).
  * Current usage is resolved by delegating to registered {@link QuotaUsageProvider} beans.
- * If no provider supports a key, usage is assumed to be 0 (no enforcement).</p>
+ *
+ * <h2>Fail closed</h2>
+ * <p>A quota check that cannot be answered is a misconfiguration, not a licence to skip
+ * enforcement. Unless the {@link QuotaEnforcementPolicy} says otherwise, this implementation
+ * raises {@link QuotaConfigurationException} when:
+ * <ul>
+ *   <li>no {@link QuotaDefinition} is registered for the requested key,</li>
+ *   <li>the tenant's plan has no limit configured in that definition (an explicit {@code -1}
+ *       still means "unlimited"),</li>
+ *   <li>no tenant is bound to {@link TenantContext}, or the bound tenant is not the tenant the
+ *       check was made for.</li>
+ * </ul>
+ *
+ * <h2>Atomic reservation</h2>
+ * <p>{@link #reserve(String, QuotaKey, long)} counts in-flight units in addition to the stored
+ * usage, so concurrent callers cannot all pass at limit-1: the per-key reservation counter is
+ * updated atomically with the check. {@link QuotaReservation#commit()} drops the pending units
+ * and evicts the cached usage so the next check sees the write; {@link QuotaReservation#release()}
+ * simply drops the pending units. The counter is per application instance.
  *
  * <h2>Usage cache (performance at 10k users)</h2>
- * <p>{@code @EnforceQuota} intercepts annotated methods on every call. Without caching,
- * each intercept triggers a {@code SELECT COUNT(*)} against the tenant DB — at 10k
- * concurrent users that can be thousands of count queries per second. A short-lived
- * in-process cache (default: {@value #DEFAULT_CACHE_TTL_MS} ms) dramatically reduces
- * that load. The trade-off is that a user may temporarily exceed a quota by the number
- * of concurrent requests that slip through before the first write invalidates the cache.
- * For strict enforcement, set {@code cacheEnabled = false} at construction time.</p>
+ * <p>{@code @EnforceQuota} intercepts annotated methods on every call. Without caching, each
+ * intercept triggers a {@code SELECT COUNT(*)} against the tenant DB. A short-lived cache
+ * (default: {@value #DEFAULT_CACHE_TTL_MS} ms) dramatically reduces that load. The cache is a
+ * bounded Caffeine cache with a write expiry ({@value #DEFAULT_CACHE_MAX_SIZE} entries,
+ * {@code expireAfterWrite}), so the entries of a deleted tenant or an obsolete quota key are
+ * reclaimed instead of accumulating forever in a plain map.
  *
  * <p>The cache is explicitly invalidated via {@link #invalidateUsageCache(String, QuotaKey)}
- * whenever the quota service itself records a change (e.g. after a successful create call
- * in {@code QuotaEnforcementAspect}). Downstream code that bypasses the aspect and mutates
- * quota-counted resources should call {@code invalidateUsageCache} directly.</p>
+ * whenever the quota service itself records a change (a committed reservation). Downstream code
+ * that mutates quota-counted resources outside {@code @EnforceQuota} should call it too.
  */
 public class DefaultTenantQuotaService implements TenantQuotaService {
 
@@ -37,6 +59,9 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
 
     /** Default cache time-to-live in milliseconds (30 seconds). */
     public static final long DEFAULT_CACHE_TTL_MS = 30_000L;
+
+    /** Default maximum number of cached usage counts. */
+    public static final long DEFAULT_CACHE_MAX_SIZE = 10_000L;
 
     // ── Quota definitions ─────────────────────────────────────────────────────
 
@@ -49,24 +74,26 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
 
     // ── Usage cache ───────────────────────────────────────────────────────────
 
-    /** Cache entry: holds the usage count and the wall-clock expiry time. */
-    private record CacheEntry(long usage, long expiresAtMs) {
-        boolean isExpired() { return System.currentTimeMillis() >= expiresAtMs; }
-    }
+    /** cacheKey = "{tenantId}:{quotaKey}" → usage, bounded and expiring. */
+    private final Cache<String, Long> usageCache;
 
-    /** cacheKey = "{tenantId}:{quotaKey}" → CacheEntry */
-    private final Map<String, CacheEntry> usageCache = new ConcurrentHashMap<>();
+    /**
+     * In-flight reserved units per cache key. Entries are removed when they return to zero, so
+     * an idle tenant occupies nothing.
+     */
+    private final ConcurrentHashMap<String, AtomicLong> pendingUnits = new ConcurrentHashMap<>();
 
     private final boolean cacheEnabled;
-    private final long    cacheTtlMs;
+    private final long cacheTtlMs;
+    private final QuotaEnforcementPolicy policy;
 
-    /** Creates a service with the default 30-second usage cache. */
+    /** Creates a service with the default 30-second usage cache and the strict policy. */
     public DefaultTenantQuotaService(List<QuotaUsageProvider> usageProviders) {
-        this(usageProviders, true, DEFAULT_CACHE_TTL_MS);
+        this(usageProviders, true, DEFAULT_CACHE_TTL_MS, QuotaEnforcementPolicy.strict());
     }
 
     /**
-     * Creates a service with explicit cache configuration.
+     * Creates a service with explicit cache configuration and the strict policy.
      *
      * @param usageProviders providers that compute live counts
      * @param cacheEnabled   {@code false} for strict per-call enforcement
@@ -75,9 +102,29 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
     public DefaultTenantQuotaService(List<QuotaUsageProvider> usageProviders,
                                      boolean cacheEnabled,
                                      long cacheTtlMs) {
+        this(usageProviders, cacheEnabled, cacheTtlMs, QuotaEnforcementPolicy.strict());
+    }
+
+    /**
+     * Creates a service with explicit cache configuration and enforcement policy.
+     *
+     * @param usageProviders providers that compute live counts
+     * @param cacheEnabled   {@code false} for strict per-call enforcement
+     * @param cacheTtlMs     cache time-to-live in milliseconds (ignored when disabled)
+     * @param policy         what to do when a check cannot be answered; {@code null} means strict
+     */
+    public DefaultTenantQuotaService(List<QuotaUsageProvider> usageProviders,
+                                     boolean cacheEnabled,
+                                     long cacheTtlMs,
+                                     QuotaEnforcementPolicy policy) {
         this.usageProviders = usageProviders != null ? List.copyOf(usageProviders) : List.of();
         this.cacheEnabled   = cacheEnabled;
         this.cacheTtlMs     = cacheTtlMs;
+        this.policy         = policy != null ? policy : QuotaEnforcementPolicy.strict();
+        this.usageCache     = Caffeine.newBuilder()
+                .maximumSize(DEFAULT_CACHE_MAX_SIZE)
+                .expireAfterWrite(Math.max(1L, cacheTtlMs), TimeUnit.MILLISECONDS)
+                .build();
     }
 
     @Override
@@ -94,56 +141,149 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
 
         QuotaDefinition def = definitions.get(key.key());
         if (def == null) {
-            log.trace("No quota definition for '{}' — treating as unlimited", key.key());
+            if (policy.failOnUnknownDefinition()) {
+                throw unknownDefinition(key.key());
+            }
+            log.warn("No quota definition for '{}' — treating as unlimited "
+                    + "(holon.tenant.quotas.fail-on-unknown-definition=false)", key.key());
             return QuotaCheckResult.unlimited(key, 0L);
         }
 
-        // Zero-allocation tenant lookup via peekTenantId() first, then full get()
-        // only once we know the tenant ID matches (avoids Optional creation on fast-path miss)
-        String currentTenantId = TenantContext.peekTenantId();
-        if (currentTenantId == null || !currentTenantId.equals(tenantId)) {
-            log.debug("Tenant '{}' not in TenantContext during quota check for '{}' — treating as unlimited",
-                      tenantId, key.key());
-            return QuotaCheckResult.unlimited(key, 0L);
-        }
-        // Tenant ID matches — retrieve full details for plan lookup (one Optional, unavoidable)
-        TenantDetails tenant = TenantContext.get().orElse(null);
+        TenantDetails tenant = requireTenant(tenantId, key.key());
         if (tenant == null) {
             return QuotaCheckResult.unlimited(key, 0L);
         }
+        long limit = requireLimit(def, tenant.plan());
 
-        long limit = def.getLimit(tenant.plan());
+        long usage = resolveUsageCached(tenantId, key) + inFlightUnits(tenantId, key);
         if (limit == -1L) {
-            long usage = resolveUsageCached(tenantId, key);
             return QuotaCheckResult.unlimited(key, usage);
         }
-
-        long usage = resolveUsageCached(tenantId, key);
         return QuotaCheckResult.of(key, limit, usage);
     }
 
     @Override
     public QuotaCheckResult checkQuota(String tenantId, String quotaKeyString) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(quotaKeyString, "quotaKeyString must not be null");
+
         QuotaDefinition def = definitions.get(quotaKeyString);
         if (def == null) {
-            QuotaKey tempKey = new QuotaKey() {
-                @Override public String key()         { return quotaKeyString; }
-                @Override public String description() { return quotaKeyString; }
-            };
-            return QuotaCheckResult.unlimited(tempKey, 0L);
+            if (policy.failOnUnknownDefinition()) {
+                throw new QuotaConfigurationException(quotaKeyString,
+                        "No quota definition is registered for key '" + quotaKeyString
+                                + "'; register one with TenantQuotaService.registerQuota(...) "
+                                + "or set holon.tenant.quotas.fail-on-unknown-definition=false");
+            }
+            log.warn("No quota definition for '{}' — treating as unlimited "
+                    + "(holon.tenant.quotas.fail-on-unknown-definition=false)", quotaKeyString);
+            return QuotaCheckResult.unlimited(anonymousKey(quotaKeyString), 0L);
         }
         return checkQuota(tenantId, def.key());
     }
 
+    // ── Reservation ───────────────────────────────────────────────────────────
+
+    /**
+     * Atomically reserves {@code units} of the quota: the current usage plus the units already
+     * in flight plus the requested units must fit within the limit.
+     *
+     * @throws QuotaExceededException   when the limit would be exceeded
+     * @throws QuotaConfigurationException when the quota cannot be evaluated and the policy fails closed
+     */
+    @Override
+    public QuotaReservation reserve(String tenantId, QuotaKey key, long units) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(key, "key must not be null");
+        if (units <= 0) {
+            throw new IllegalArgumentException("units must be positive");
+        }
+
+        QuotaDefinition def = definitions.get(key.key());
+        if (def == null) {
+            if (policy.failOnUnknownDefinition()) {
+                throw unknownDefinition(key.key());
+            }
+            log.warn("No quota definition for '{}' — reserving nothing for tenant '{}' "
+                    + "(holon.tenant.quotas.fail-on-unknown-definition=false)", key.key(), tenantId);
+            return QuotaReservation.noop(key, units);
+        }
+
+        TenantDetails tenant = requireTenant(tenantId, key.key());
+        if (tenant == null) {
+            return QuotaReservation.noop(key, units);
+        }
+        final long limit = requireLimit(def, tenant.plan());
+
+        String ck = cacheKey(tenantId, key);
+        boolean[] admitted = {false};
+        long[] observed = {0L};
+        long[] seenUsage = {0L};
+
+        // compute() is atomic per key: the in-flight units of this quota can never be
+        // observed or updated by two callers at the same time, and the counter is bumped in
+        // the same atomic step that admits the caller. That is what makes this a reservation
+        // rather than a check-then-act: with a limit of N, the (N+1)-th concurrent caller
+        // sees the units the earlier callers reserved and is refused.
+        //
+        // The usage itself is read *inside* the critical section. Reading it outside would
+        // leave a window: a caller that read a cached 0 just before another caller committed
+        // (and evicted the cache) would still be admitted. Reads are cache hits in the steady
+        // state, and a commit evicts the entry so the read after it cannot be stale.
+        pendingUnits.compute(ck, (k, pending) -> {
+            long inFlight = pending != null ? Math.max(0L, pending.get()) : 0L;
+            long usage = resolveUsageCached(tenantId, key);
+            seenUsage[0] = usage;
+            observed[0] = usage + inFlight;
+            if (limit != -1L && usage + inFlight + units > limit) {
+                // Not admitted: leave the counter as it was.
+                return pending;
+            }
+            admitted[0] = true;
+            AtomicLong counter = pending != null ? pending : new AtomicLong();
+            counter.addAndGet(units);
+            return counter;
+        });
+
+        if (!admitted[0]) {
+            throw new QuotaExceededException(key, limit, observed[0]);
+        }
+        log.trace("Reserved {} unit(s) of '{}' for tenant '{}' (usage={}, limit={})",
+                units, key.key(), tenantId, seenUsage[0], limit);
+        return new DefaultQuotaReservation(tenantId, key, units, ck);
+    }
+
+    @Override
+    public QuotaReservation reserve(String tenantId, String quotaKeyString) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(quotaKeyString, "quotaKeyString must not be null");
+
+        QuotaDefinition def = definitions.get(quotaKeyString);
+        if (def == null) {
+            // checkQuota applies the unknown-definition policy (throws or returns unlimited)
+            QuotaCheckResult result = checkQuota(tenantId, quotaKeyString);
+            return QuotaReservation.noop(result.key(), 1L);
+        }
+        return reserve(tenantId, def.key(), 1L);
+    }
+
     @Override
     public long getLimit(String tenantId, QuotaKey key) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(key, "key must not be null");
+
         QuotaDefinition def = definitions.get(key.key());
-        if (def == null) return -1L;
-        // Zero-allocation: peek tenant ID, compare, then resolve full details only on match
-        String currentTenantId = TenantContext.peekTenantId();
-        if (currentTenantId == null || !currentTenantId.equals(tenantId)) return -1L;
-        TenantDetails tenant = TenantContext.get().orElse(null);
-        return tenant != null ? def.getLimit(tenant.plan()) : -1L;
+        if (def == null) {
+            if (policy.failOnUnknownDefinition()) {
+                throw unknownDefinition(key.key());
+            }
+            return -1L;
+        }
+        TenantDetails tenant = requireTenant(tenantId, key.key());
+        if (tenant == null) {
+            return -1L;
+        }
+        return requireLimit(def, tenant.plan());
     }
 
     @Override
@@ -175,15 +315,18 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
      */
     @Override
     public void invalidateUsageCache(String tenantId, QuotaKey key) {
-        usageCache.remove(cacheKey(tenantId, key));
-        log.trace("Evicted usage cache for quota '{}' in tenant '{}'", key.key(), tenantId);
+        if (key != null) {
+            usageCache.invalidate(cacheKey(tenantId, key));
+            log.trace("Evicted usage cache for quota '{}' in tenant '{}'", key.key(), tenantId);
+        }
     }
 
     /** Clears all cached usage values for a tenant (e.g. on tenant deletion). */
     @Override
     public void invalidateUsageCacheForTenant(String tenantId) {
         String prefix = tenantId + ":";
-        usageCache.keySet().removeIf(k -> k.startsWith(prefix));
+        usageCache.asMap().keySet().removeIf(k -> k.startsWith(prefix));
+        pendingUnits.keySet().removeIf(k -> k.startsWith(prefix));
         log.debug("Evicted all usage cache entries for tenant '{}'", tenantId);
     }
 
@@ -192,53 +335,25 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
     /**
      * Returns the current usage, serving from cache when possible.
      *
-     * <h2>Fast path (cache hit)</h2>
-     * <p>O(1) ConcurrentHashMap lookup — no DB round-trip, no locking.</p>
+     * <p>Caffeine's {@code get(key, loader)} already collapses concurrent loads for the same
+     * key into a single provider call, so the cache-stampede protection the previous
+     * {@code ConcurrentHashMap#compute} implementation provided is kept — while the bounded
+     * size and write expiry are new: the old plain map never reclaimed an entry.
      *
-     * <h2>Slow path (cache miss / expired)</h2>
-     * <p>Uses {@link java.util.concurrent.ConcurrentHashMap#compute} to hold a per-bucket
-     * lock while refreshing. This prevents a <em>cache stampede</em>: under the old
-     * implementation, N threads could all see an expired entry simultaneously and all
-     * call {@link #resolveUsage} in parallel, causing N redundant DB count queries.
-     * With {@code compute()}, only ONE thread per {@code (tenantId, quotaKey)} calls
-     * the provider at a time; other threads for the same key wait for the result.
-     * Threads for DIFFERENT keys are unaffected (ConcurrentHashMap bucket granularity).</p>
-     *
-     * <p><strong>Caveat:</strong> if {@code resolveUsage()} is slow (e.g. remote DB call),
-     * threads waiting for the same key are blocked for that duration. For strict
-     * SLA requirements, replace this with Caffeine's async loading cache.</p>
+     * <p>{@code loader} receives the nullable value; {@code get} skips the loader entirely
+     * while an unexpired entry is present.
      */
     private long resolveUsageCached(String tenantId, QuotaKey key) {
         if (!cacheEnabled) {
             return resolveUsage(tenantId, key);
         }
-
-        String ck = cacheKey(tenantId, key);
-
-        // ── Fast path: check without locking ─────────────────────────────────
-        CacheEntry entry = usageCache.get(ck);
-        if (entry != null && !entry.isExpired()) {
-            log.trace("Usage cache HIT for quota '{}' in tenant '{}'", key.key(), tenantId);
-            return entry.usage();
-        }
-
-        // ── Slow path: compute atomically — prevents stampede ─────────────────
-        // compute() holds the bucket lock for this key, so only ONE thread per
-        // (tenantId, quotaKey) pair calls resolveUsage() when the cache is cold/expired.
-        long[] result = {0L};
-        usageCache.compute(ck, (k, existing) -> {
-            // Double-checked: another thread may have already refreshed the entry
-            // while we were waiting for the bucket lock.
-            if (existing != null && !existing.isExpired()) {
-                result[0] = existing.usage();
-                return existing; // reuse — no DB call needed
-            }
-            result[0] = resolveUsage(tenantId, key);
+        Long usage = usageCache.get(cacheKey(tenantId, key), k -> {
+            long resolved = resolveUsage(tenantId, key);
             log.trace("Usage cache MISS — fetched {} for quota '{}' in tenant '{}'",
-                      result[0], key.key(), tenantId);
-            return new CacheEntry(result[0], System.currentTimeMillis() + cacheTtlMs);
+                    resolved, key.key(), tenantId);
+            return resolved;
         });
-        return result[0];
+        return usage != null ? usage : resolveUsage(tenantId, key);
     }
 
     private long resolveUsage(String tenantId, QuotaKey key) {
@@ -247,9 +362,9 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
             usageProviders.stream()
                 .filter(p -> p.supports(key))
                 .findFirst()
-                .orElse(null));
+                .orElse(NO_PROVIDER));
 
-        if (provider != null) {
+        if (provider != NO_PROVIDER) {
             long usage = provider.getCurrentUsage(tenantId, key);
             log.trace("Usage for quota '{}' in tenant '{}': {}", key.key(), tenantId, usage);
             return usage;
@@ -258,10 +373,165 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
         return 0L;
     }
 
+    /**
+     * Sentinel provider marking "looked up, none registered" so the index never re-scans the
+     * provider list on every check. {@code ConcurrentHashMap} does not accept null values.
+     */
+    private static final QuotaUsageProvider NO_PROVIDER = new QuotaUsageProvider() {
+        @Override public boolean supports(QuotaKey key) { return false; }
+        @Override public long getCurrentUsage(String tenantId, QuotaKey key) { return 0L; }
+    };
+
+    private QuotaConfigurationException unknownDefinition(String quotaKey) {
+        return new QuotaConfigurationException(quotaKey,
+                "No quota definition is registered for key '" + quotaKey
+                        + "'; register one with TenantQuotaService.registerQuota(...) "
+                        + "or set holon.tenant.quotas.fail-on-unknown-definition=false");
+    }
+
+    /**
+     * Validates the tenant context: the caller's tenant id must be the bound one and full
+     * tenant details (the plan) must be present.
+     *
+     * @throws com.holonplatform.multitenant.exception.TenantMismatchException when a different
+     *         tenant is bound — that is never a configuration question, it is a cross-tenant call
+     * @throws QuotaConfigurationException when nothing is bound and the policy fails closed
+     * @return the bound tenant details, or {@code null} when the policy allows lenient handling
+     */
+    private TenantDetails requireTenant(String tenantId, String quotaKey) {
+        TenantContext.requireMatchingTenant(tenantId);
+
+        if (TenantContext.peekTenantId() == null) {
+            if (policy.failOnMissingTenant()) {
+                throw new QuotaConfigurationException(quotaKey,
+                        "Cannot evaluate quota '" + quotaKey + "' for tenant '" + tenantId
+                                + "': no tenant is bound to the current context. Bind one (or set "
+                                + "holon.tenant.quotas.fail-on-missing-tenant=false to treat it as "
+                                + "unlimited)");
+            }
+            log.warn("Tenant '{}' not in TenantContext during quota check for '{}' — treating as "
+                    + "unlimited (holon.tenant.quotas.fail-on-missing-tenant=false)",
+                    tenantId, quotaKey);
+            return null;
+        }
+
+        TenantDetails tenant = TenantContext.get().orElse(null);
+        if (tenant == null) {
+            if (policy.failOnMissingTenant()) {
+                throw new QuotaConfigurationException(quotaKey,
+                        "Cannot evaluate quota '" + quotaKey + "' for tenant '" + tenantId
+                                + "': the tenant context carries no tenant details");
+            }
+            return null;
+        }
+        return tenant;
+    }
+
+    /**
+     * Resolves the limit for the plan, applying the fail-on-missing-plan-limit policy. An
+     * explicit {@code -1} is a configured "unlimited"; an absent plan is a misconfiguration.
+     */
+    private long requireLimit(QuotaDefinition def, com.holonplatform.multitenant.TenantPlan plan) {
+        if (!def.hasLimit(plan)) {
+            if (policy.failOnMissingPlanLimit()) {
+                throw new QuotaConfigurationException(def.key().key(),
+                        "Quota '" + def.key().key() + "' has no limit configured for plan " + plan
+                                + "; add .limit(plan, n) to the definition (or use -1 for "
+                                + "unlimited), or set "
+                                + "holon.tenant.quotas.fail-on-missing-plan-limit=false");
+            }
+            log.warn("Quota '{}' has no limit for plan {} — treating as unlimited",
+                    def.key().key(), plan);
+            return -1L;
+        }
+        return def.getLimit(plan);
+    }
+
+    /** Current in-flight units for the key, never negative. */
+    private long inFlightUnits(String tenantId, QuotaKey key) {
+        AtomicLong pending = pendingUnits.get(cacheKey(tenantId, key));
+        return pending != null ? Math.max(0L, pending.get()) : 0L;
+    }
+
+    private void decrementPending(String cacheKey, long units) {
+        pendingUnits.computeIfPresent(cacheKey, (k, counter) -> {
+            long remaining = counter.addAndGet(-units);
+            // Drop the entry once nothing is in flight, so idle keys take no memory.
+            return remaining > 0 ? counter : null;
+        });
+    }
+
+    private static QuotaKey anonymousKey(String key) {
+        return new QuotaKey() {
+            @Override public String key()         { return key; }
+            @Override public String description() { return key; }
+        };
+    }
+
     private static String cacheKey(String tenantId, QuotaKey key) {
         return tenantId + ":" + key.key();
     }
+
+    /**
+     * Reservation returned by {@link DefaultTenantQuotaService#reserve(String, QuotaKey, long)}.
+     */
+    private final class DefaultQuotaReservation implements QuotaReservation {
+
+        private final String tenantId;
+        private final QuotaKey key;
+        private final long units;
+        private final String cacheKey;
+        /** True only once {@link #commit()} ran — a released reservation is never "committed". */
+        private volatile boolean committed;
+        /** True once either {@link #commit()} or {@link #release()} ran; makes both idempotent. */
+        private volatile boolean finalized;
+
+        DefaultQuotaReservation(String tenantId, QuotaKey key, long units, String cacheKey) {
+            this.tenantId = tenantId;
+            this.key = key;
+            this.units = units;
+            this.cacheKey = cacheKey;
+        }
+
+        @Override
+        public QuotaKey key() {
+            return key;
+        }
+
+        @Override
+        public long units() {
+            return units;
+        }
+
+        @Override
+        public boolean isCommitted() {
+            return committed;
+        }
+
+        @Override
+        public void commit() {
+            if (finalized) {
+                return;
+            }
+            finalized = true;
+            committed = true;
+            // Evict BEFORE dropping the in-flight unit: a caller that reads between the two
+            // steps then sees the fresh usage *and* the still-counted unit (slightly
+            // conservative, never an overshoot). The other order has a window in which the
+            // cache is stale and the unit is no longer counted — exactly one admission too many.
+            invalidateUsageCache(tenantId, key);
+            decrementPending(cacheKey, units);
+            log.trace("Committed {} unit(s) of '{}' for tenant '{}'", units, key.key(), tenantId);
+        }
+
+        @Override
+        public void release() {
+            if (finalized) {
+                return;
+            }
+            finalized = true;
+            decrementPending(cacheKey, units);
+            log.trace("Released {} unit(s) of '{}' for tenant '{}'", units, key.key(), tenantId);
+        }
+    }
 }
-
-
-

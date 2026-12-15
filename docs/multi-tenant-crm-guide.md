@@ -34,8 +34,8 @@ Why: One dependency pulls in the entire backend stack (core, data, security, use
 <dependencyManagement>
     <dependencies>
         <dependency>
-            <groupId>com.holon-platform.saas</groupId>
-            <artifactId>holon-saas-bom</artifactId>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenancy-bom</artifactId>
             <version>1.0.0</version>
             <type>pom</type>
             <scope>import</scope>
@@ -390,20 +390,22 @@ Role hierarchy in your CRM:
 
 ## Step 8 — Audit Trail for Compliance
 
-Why: Enterprise CRM customers (healthcare, finance, legal) require a full audit log of who did what and when. The `@AuditAction` AOP annotation captures this with zero boilerplate.
+Why: Enterprise CRM customers (healthcare, finance, legal) require a full audit log of who did what and when. The `@Audited` AOP annotation captures this with zero boilerplate.
 
 ```java
 // ContactService.java
 @Service
 public class ContactService {
 
-    @AuditAction(action = "CONTACT_DELETED", description = "Contact permanently deleted")
+    @Audited(action = AuditAction.DELETE, resourceType = "Contact",
+             resourceIdExpression = "#contactId", description = "Contact permanently deleted")
     public void deleteContact(String contactId) {
         // The aspect automatically records: actor, tenantId, timestamp, IP
         contactRepository.deleteById(contactId);
     }
 
-    @AuditAction(action = "DEAL_CLOSED_WON", description = "Deal marked as closed-won")
+    @Audited(action = AuditAction.UPDATE, resourceType = "Deal",
+             resourceIdExpression = "#dealId", description = "Deal marked as closed-won")
     public Deal closeWon(String dealId, BigDecimal amount) {
         ...
     }
@@ -731,7 +733,7 @@ crm-saas/
     │   ├── Deal.java
     │   └── Pipeline.java
     ├── service/
-    │   ├── ContactService.java      ← Step 8+10: @AuditAction, @EnforceQuota
+    │   ├── ContactService.java      ← Step 8+10: @Audited, @EnforceQuota
     │   ├── PipelineService.java     ← Step 5: @RequiresPlan, @CheckTenantFeature
     │   ├── FinancialService.java    ← Step 15: @RequiresPermission
     │   ├── CrmUserService.java      ← Step 7: wraps TenantInvitationService + TenantUserService
@@ -748,8 +750,8 @@ crm-saas/
             ├── SignupView.java      ← Step 6: uses SignupService
             ├── ContactsView.java    ← always visible
             ├── DealsView.java       ← always visible
-            ├── PipelineView.java    ← @TenantFeatureRequired(CrmFeatures.PIPELINE)
-            ├── ReportsView.java     ← @TenantPlanRequired(PROFESSIONAL)
+            ├── PipelineView.java    ← gated by a TenantFeature check in a BeforeEnterListener
+            ├── ReportsView.java     ← gated by a TenantPlan check in a BeforeEnterListener
             ├── SettingsView.java    ← uses TenantSettingsService
             ├── UsersView.java       ← uses TenantUserService + TenantInvitationService
             ├── BillingView.java     ← uses TenantBillingService
@@ -763,8 +765,8 @@ crm-saas/
 | Who is making this request? | `TenantResolver` + `TenantContextFilter` — resolved automatically per request |
 | Data never leaks between tenants | `TenantAwareDataSource` routes all JDBC to tenant schema; `TenantIsolationFilter` blocks HTTP cross-tenant access |
 | New customer signs up | `SignupService` (`tenant-signup`) validates, provisions the tenant via `TenantOnboardingService`, creates the owner user, and stores credentials — one call |
-| Different customers get different features | `TenantPlan` enum + `TenantFeature` flags + `@RequiresPlan` / `@TenantFeatureRequired` AOP |
-| Audit log for compliance | `@AuditAction` aspect — annotate a method, get a full audit trail |
+| Different customers get different features | `TenantPlan` enum + `TenantFeature` flags + `@RequiresPlan` / `@CheckTenantFeature` AOP |
+| Audit log for compliance | `@Audited` aspect — annotate a method, get a full audit trail |
 | Per-tenant branding | `TenantSettingsService` with three-tier inheritance |
 | User invites & roles | `TenantInvitationService` (email/token lifecycle: `PENDING` → `ACCEPTED`/`REVOKED`/`EXPIRED`) on top of `TenantUserService` (`INVITED` → `ACTIVE` → `SUSPENDED` → `REMOVED`) |
 | Job-specific permissions | `TenantPermissionService` + `@RequiresPermission` — per-tenant, per-role permission sets beyond `TenantRole` |

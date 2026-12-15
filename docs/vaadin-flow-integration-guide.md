@@ -40,7 +40,7 @@ Two things follow:
    value or the authenticated principal.
 2. **Route authorization runs on those request threads.** The Holon Vaadin navigator's
    `DefaultNavigationTargetBeforeEnterListener` calls `AuthContext.require()` for
-   `@PermitAll` / `@RolesAllowed` / `@RequiresPermissions` views. If no `AuthContext` is
+   `@PermitAll` / `@RolesAllowed` / `@RequiresPermission` views. If no `AuthContext` is
    published, authenticated views render blank.
 
 The framework now addresses both without application code.
@@ -57,8 +57,9 @@ Flow app, prefer **plain routes** plus a **session-cached tenant**:
 public class CustomerListView extends VerticalLayout { /* ... */ }
 ```
 
-Make sure `SessionCachingTenantResolver` is in your resolver chain (it is registered by
-default). It caches the tenant in the HTTP session and returns it on later requests that carry
+Make sure `SessionCachingTenantResolver` is in your resolver chain. It is wrapped around the
+`PATH` strategy automatically, and can be enabled for any strategy with
+`holon.tenant.session-cache=true`. It caches the tenant in the HTTP session and returns it on later requests that carry
 no tenant prefix — which is every in-app request for a plain-route Vaadin UI.
 
 ## Step 2 — Let the framework publish the AuthContext

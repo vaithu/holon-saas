@@ -13,13 +13,32 @@ import java.util.Set;
  *
  * <p>Typical setup at application startup (or in a {@code TenantOnboardedEvent} listener):</p>
  * <pre>
- * permissionService.setPermissions("acme-corp", "ACCOUNTANT",
- *     Set.of("VIEW_FINANCIALS", "APPROVE_INVOICE", "VIEW_CONTACTS"));
- * permissionService.setPermissions("acme-corp", "DRIVER",
- *     Set.of("VIEW_OWN_TASKS", "MANAGE_DELIVERIES"));
- * permissionService.setPermissions("acme-corp", "ADMIN",
- *     Set.of("*"));   // wildcard = all permissions
+ * SystemPermissionContext.runAsSystem(() ->
+ *     permissionService.seedDefaultPermissions("acme-corp"));
+ * // or, for application-specific roles:
+ * SystemPermissionContext.runAsSystem(() -> {
+ *     permissionService.setPermissions("acme-corp", "ACCOUNTANT",
+ *         Set.of("VIEW_FINANCIALS", "APPROVE_INVOICE", "VIEW_CONTACTS"));
+ *     permissionService.setPermissions("acme-corp", "DRIVER",
+ *         Set.of("VIEW_OWN_TASKS", "MANAGE_DELIVERIES"));
+ * });
  * </pre>
+ *
+ * <h2>Authorization</h2>
+ * <p>Mutating methods are guarded by {@code @RequiresPermission("PERMISSION_MANAGE")} and call
+ * {@link com.holonplatform.multitenant.TenantContext#requireMatchingTenant(String)} so a caller
+ * cannot address another tenant by passing its id. Legitimate bootstrap/seeding code enters
+ * {@link SystemPermissionContext} explicitly; there is no implicit bypass for missing
+ * authentication.
+ *
+ * <h2>Bridging the flat permission store and the view/action matrix</h2>
+ * <p>A permission string of the form {@code "viewId:ACTION"} is delegated consistently by both
+ * {@link #currentUserHasPermission(String)} and
+ * {@link #hasPermission(String, String, String)} to the tenant's view/action permission matrix
+ * ({@code TenantRoleManagementService}), so {@code @RequiresPermission("customer-details:CREATE")}
+ * and {@code @SecuredView} always agree. Keys without a colon use the flat role→permission store.
+ * The default seed grants the wildcard {@code "*"} to {@code ADMIN} and {@code OWNER}, which
+ * covers both surfaces.
  */
 public interface TenantPermissionService {
 
@@ -40,7 +59,8 @@ public interface TenantPermissionService {
     String JOB_ROLE_ATTRIBUTE = com.holonplatform.multitenant.TenantUserRoleResolver.JOB_ROLE_ATTRIBUTE;
 
     /**
-     * Replaces the full permission set for a role in a tenant.
+     * Replaces the full permission set for a role in a tenant. Permissions that are not in the
+     * supplied set are revoked.
      * Use {@code "*"} as a permission to grant all permissions (wildcard).
      */
     void setPermissions(String tenantId, String roleName, Set<String> permissions);
@@ -110,6 +130,37 @@ public interface TenantPermissionService {
      * Removes all permission mappings for a tenant (e.g. on tenant deletion).
      */
     void clearPermissions(String tenantId);
+
+    /**
+     * Idempotently grants a newly provisioned tenant its baseline role→permission mappings,
+     * including wildcard <code>"*"</code> for {@code ADMIN} and {@code OWNER}. Existing grants are
+     * kept untouched, so calling this more than once is safe and does not overwrite application
+     * customisations.
+     *
+     * <p>Intended to be called from onboarding/seeding code inside
+     * {@link SystemPermissionContext#runAsSystem(Runnable)}.</p>
+     */
+    default void seedDefaultPermissions(String tenantId) {
+        throw new UnsupportedOperationException(
+                "seedDefaultPermissions is not implemented by " + getClass().getName());
+    }
+
+    /**
+     * Evicts cached user→role resolution for one user in a tenant. Called by user-management
+     * operations after suspend/remove/role-change so the change takes effect immediately rather
+     * than after the cache TTL.
+     */
+    default void invalidateUserCache(String tenantId, String email) {
+        // no-op for implementations without a cache
+    }
+
+    /**
+     * Evicts all cached user→role resolutions for a tenant. Called after tenant-wide permission
+     * changes.
+     */
+    default void invalidateTenantCache(String tenantId) {
+        // no-op for implementations without a cache
+    }
 }
 
 

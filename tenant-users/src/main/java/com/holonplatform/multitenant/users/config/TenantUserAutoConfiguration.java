@@ -2,10 +2,12 @@ package com.holonplatform.multitenant.users.config;
 
 import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
+import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.users.TenantUserService;
 import com.holonplatform.multitenant.users.internal.DatabaseTenantUserService;
 import com.holonplatform.multitenant.users.internal.TenantUserDatastoreHelper;
 import com.holonplatform.multitenant.users.internal.TenantUserServiceRoleResolver;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
@@ -40,8 +42,11 @@ public class TenantUserAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean(TenantUserService.class)
-    public TenantUserService databaseTenantUserService(TenantUserDatastoreHelper datastoreHelper) {
-        return new DatabaseTenantUserService(datastoreHelper);
+    public TenantUserService databaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
+            ObjectProvider<TenantPermissionService> permissionServiceProvider) {
+        // Lazy provider avoids an auto-configuration ordering cycle: tenant-permissions backs off
+        // until the TenantUserRoleResolver bean declared below exists.
+        return new DatabaseTenantUserService(datastoreHelper, permissionServiceProvider.getIfAvailable());
     }
 
     @Bean

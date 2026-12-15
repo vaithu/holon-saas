@@ -94,12 +94,30 @@ class QuotaAspectTest {
     // ── bypass ────────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("@EnforceQuota is bypassed when no tenant in context")
-    void bypassedWithNoTenantContext() {
-        // No TenantContext.set() — system/admin call, no enforcement
+    @DisplayName("@EnforceQuota fails closed when no tenant is bound")
+    void failsClosedWithNoTenantContext() {
+        // No TenantContext.set() — the quota cannot be evaluated against any plan.
         contactCount = 999_999;
 
-        assertThatCode(() -> contactService.createContact("System"))
+        assertThatExceptionOfType(
+                com.holonplatform.multitenant.quotas.exception.QuotaConfigurationException.class)
+                .isThrownBy(() -> contactService.createContact("System"))
+                .withMessageContaining("no tenant is bound");
+    }
+
+    @Test
+    @DisplayName("@EnforceQuota releases its reservation when the business method throws")
+    void releasesReservationOnFailure() {
+        setTenant(TenantPlan.FREE); // limit 500
+        contactCount = 499;         // exactly one unit left
+        quotaService.invalidateUsageCache("acme", QuotaKeys.MAX_CONTACTS);
+
+        assertThatThrownBy(() -> contactService.throwingMethod())
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // The failed call reserved a unit but consumed nothing: if the reservation had leaked,
+        // this call would now see 499 + 1 in flight and be refused.
+        assertThatCode(() -> contactService.createContact("Heidi"))
                 .doesNotThrowAnyException();
     }
 

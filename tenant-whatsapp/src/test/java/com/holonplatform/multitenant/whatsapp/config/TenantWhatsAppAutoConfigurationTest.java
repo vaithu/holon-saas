@@ -5,6 +5,7 @@ import com.holonplatform.multitenant.whatsapp.WhatsAppConversation;
 import com.holonplatform.multitenant.whatsapp.WhatsAppMessage;
 import com.holonplatform.multitenant.whatsapp.internal.DatabaseTenantWhatsAppService;
 import com.holonplatform.multitenant.whatsapp.internal.WhatsAppConversationDatastoreHelper;
+import com.holonplatform.multitenant.whatsapp.exception.WhatsAppNotConfiguredException;
 import com.holonplatform.multitenant.whatsapp.internal.WhatsAppMessageDatastoreHelper;
 import com.holonplatform.multitenant.whatsapp.service.ConversationWindowTracker;
 import org.junit.jupiter.api.DisplayName;
@@ -20,6 +21,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -81,15 +83,13 @@ class TenantWhatsAppAutoConfigurationTest {
     // ── Registered service is functional ─────────────────────────────────────
 
     @Test
-    @DisplayName("auto-configured service can send a text message and persist it")
-    void autoConfig_service_isFunctional() {
+    @DisplayName("auto-configured service fails closed on send when credentials are not configured")
+    void autoConfig_service_failsClosedWhenUnconfigured() {
         contextRunner.run(ctx -> {
             TenantWhatsAppService service = ctx.getBean(TenantWhatsAppService.class);
-            WhatsAppMessage sent = service.sendTextMessage("acme", "+15551234567", "hello there");
-            assertThat(sent).isNotNull();
-            assertThat(sent.getTenantId()).isEqualTo("acme");
-            assertThat(service.listMessages("acme", 0, 10)).contains(sent);
-            assertThat(service.countMessages("acme")).isEqualTo(1L);
+            assertThatThrownBy(() -> service.sendTextMessage("acme", "+15551234567", "hello there"))
+                    .isInstanceOf(WhatsAppNotConfiguredException.class);
+            assertThat(service.listMessages("acme", 0, 10)).isEmpty();
         });
     }
 

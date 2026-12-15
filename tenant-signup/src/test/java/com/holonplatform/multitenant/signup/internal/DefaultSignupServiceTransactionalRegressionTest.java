@@ -91,6 +91,9 @@ class DefaultSignupServiceTransactionalRegressionTest {
 		try (TenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(provider, 10)) {
 			TenantAwareDataSource dataSource =
 					new TenantAwareDataSource(TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+			// Mirrors TenantDataAutoConfiguration: JPA bootstrap may reach the platform connection,
+			// Spring closes the window before the signup flow below runs.
+			dataSource.setStartupPhase(true);
 
 			// Platform-schema table for the JPA-backed credentials store below — created
 			// directly via the platform (no-tenant) connection, mirroring how crm-minimal's
@@ -128,7 +131,9 @@ class DefaultSignupServiceTransactionalRegressionTest {
 							// unlike DefaultSignupServiceTest's plain `new DefaultSignupService(...)`.
 							SignupAutoConfiguration.class))
 					.withUserConfiguration(EntityScanConfig.class, CredentialsStoreConfig.class)
-					.withBean(DataSource.class, () -> dataSource)
+					// Concrete type so Spring invokes the router's SmartInitializingSingleton callback and
+					// closes the application-startup window before the signup flow runs.
+					.withBean(TenantAwareDataSource.class, () -> dataSource)
 					.withBean(TenantOnboardingService.class, () -> onboardingService)
 					.withBean(TenantRepository.class, () -> tenantRepository)
 					.withPropertyValues(
@@ -143,7 +148,7 @@ class DefaultSignupServiceTransactionalRegressionTest {
 						TenantUserService tenantUserService = ctx.getBean(TenantUserService.class);
 
 						SignupRequest request = SignupRequest
-								.builder(tenantId, "owner@" + tenantId + ".test", "s3cr3t!")
+								.builder(tenantId, "owner@" + tenantId + ".test", "s3cr3t!9")
 								.companyName("Acme Inc.")
 								.plan(TenantPlan.STARTER)
 								.build();
@@ -219,6 +224,22 @@ class DefaultSignupServiceTransactionalRegressionTest {
 		@Transactional
 		public void save(String tenantId, String email, String encodedPassword) {
 			entityManager.persist(new TestPlatformAccount(key(tenantId, email), encodedPassword));
+		}
+
+		/**
+		 * Overridden because the interface's default {@code create(...)} calls {@code save(...)} on
+		 * {@code this}: a self-invocation that bypasses the Spring proxy, so the transaction
+		 * annotation on {@code save} would never apply. The annotation belongs on the method the
+		 * framework actually calls through the proxy.
+		 */
+		@Override
+		@Transactional
+		public boolean create(String tenantId, String email, String encodedPassword) {
+			if (existsByEmail(tenantId, email)) {
+				return false;
+			}
+			save(tenantId, email, encodedPassword);
+			return true;
 		}
 
 		private static String key(String tenantId, String email) {

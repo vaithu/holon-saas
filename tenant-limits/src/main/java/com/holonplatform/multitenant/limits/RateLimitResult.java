@@ -4,10 +4,14 @@ package com.holonplatform.multitenant.limits;
  * Result of a single rate-limit acquisition attempt.
  *
  * @param allowed        {@code true} when the request was permitted and a token was consumed
- * @param remaining      tokens still available in the current window (always {@code 0} when denied)
- * @param resetAtEpochMs epoch-millisecond timestamp when the bucket will next be refilled
- *                       (for denied results: earliest moment a token becomes available again;
- *                       for allowed results: end of the current rolling window)
+ * @param remaining      tokens still available in the bucket (always {@code 0} when denied;
+ *                       {@link Long#MAX_VALUE} when the key is unregistered and the limiter's
+ *                       policy allows unregistered keys)
+ * @param resetAtEpochMs epoch-millisecond timestamp at which the limit is restored:
+ *                       for a <em>denied</em> result, the earliest moment a token becomes
+ *                       available again (the value to publish as {@code Retry-After});
+ *                       for an <em>allowed</em> result, when the bucket is back at full capacity
+ *                       — equivalently the end of the window for a fixed-window implementation
  */
 public record RateLimitResult(boolean allowed, long remaining, long resetAtEpochMs) {
 

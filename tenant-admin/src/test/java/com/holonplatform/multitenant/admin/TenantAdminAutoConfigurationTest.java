@@ -2,7 +2,9 @@ package com.holonplatform.multitenant.admin;
 
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.admin.internal.DatabaseTenantAdminService;
+import com.holonplatform.multitenant.admin.internal.SpringSecurityTenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper;
+import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -34,6 +36,42 @@ class TenantAdminAutoConfigurationTest {
             .withUserConfiguration(DatastoreHelperConfig.class);
 
     // ── Default bean registration ─────────────────────────────────────────────
+
+    @Test
+    @DisplayName("auto-config registers the fail-closed Spring Security authorizer by default")
+    void autoConfig_registersDefaultAuthorizer() {
+        // No user-supplied TenantAdminAuthorizer here: the permissive test authorizer would make the
+        // auto-configuration back off, which is exactly what this test must not see.
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(TenantAdminAutoConfiguration.class))
+                .withBean(TenantDetailsDatastoreHelper.class, () -> mock(TenantDetailsDatastoreHelper.class))
+                .withBean(com.holonplatform.multitenant.TenantDetailsRepository.class,
+                        () -> mock(com.holonplatform.multitenant.TenantDetailsRepository.class))
+                .run(ctx -> {
+                    assertThat(ctx).hasSingleBean(TenantAdminAuthorizer.class);
+                    assertThat(ctx.getBean(TenantAdminAuthorizer.class))
+                            .isInstanceOf(SpringSecurityTenantAdminAuthorizer.class);
+                    assertThat(((SpringSecurityTenantAdminAuthorizer)
+                            ctx.getBean(TenantAdminAuthorizer.class)).getRequiredAuthority())
+                            .isEqualTo("PLATFORM_ADMIN");
+                });
+    }
+
+    @Test
+    @DisplayName("auto-config honors holon.tenant.admin.required-role")
+    void autoConfig_honorsRequiredRoleProperty() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(TenantAdminAutoConfiguration.class))
+                .withPropertyValues("holon.tenant.admin.required-role=OPS_ADMIN")
+                .withBean(TenantDetailsDatastoreHelper.class, () -> mock(TenantDetailsDatastoreHelper.class))
+                .withBean(com.holonplatform.multitenant.TenantDetailsRepository.class,
+                        () -> mock(com.holonplatform.multitenant.TenantDetailsRepository.class))
+                .run(ctx -> {
+                    assertThat(((SpringSecurityTenantAdminAuthorizer)
+                            ctx.getBean(TenantAdminAuthorizer.class)).getRequiredAuthority())
+                            .isEqualTo("OPS_ADMIN");
+                });
+    }
 
     @Test
     @DisplayName("auto-config ensures TenantAdminService bean is available")
@@ -120,6 +158,12 @@ class TenantAdminAutoConfigurationTest {
     static class DatastoreHelperConfig {
 
         @Bean
+        TenantAdminAuthorizer tenantAdminAuthorizer() {
+            // Test-only permissive authorizer; production default is SpringSecurityTenantAdminAuthorizer.
+            return operation -> { };
+        }
+
+        @Bean
         TenantDetailsDatastoreHelper tenantDetailsDatastoreHelper() {
             TenantDetailsDatastoreHelper helper = mock(TenantDetailsDatastoreHelper.class);
             Map<String, TenantDetails> store = new ConcurrentHashMap<>();
@@ -131,7 +175,14 @@ class TenantAdminAutoConfigurationTest {
             });
             when(helper.findById(anyString())).thenAnswer(inv ->
                     Optional.ofNullable(store.get((String) inv.getArgument(0))));
-            when(helper.findAll()).thenAnswer(inv -> List.copyOf(store.values()));
+            // Mirrors the real helper, which orders by display name (falling back to tenant id)
+            // in the query itself — the service deliberately no longer re-sorts in memory.
+            when(helper.findAll()).thenAnswer(inv -> store.values().stream()
+                    .sorted(java.util.Comparator
+                            .comparing((TenantDetails t) -> t.name() == null || t.name().isBlank()
+                                    ? t.tenantId() : t.name(), String::compareToIgnoreCase)
+                            .thenComparing(TenantDetails::tenantId))
+                    .toList());
             when(helper.count()).thenAnswer(inv -> (long) store.size());
             return helper;
         }

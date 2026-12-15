@@ -4,16 +4,23 @@ import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.TenantDetailsRepository;
 import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
 import com.holonplatform.multitenant.admin.internal.DatabaseTenantAdminService;
+import com.holonplatform.multitenant.admin.internal.SpringSecurityTenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper;
+import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
+import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.orm.jpa.SharedEntityManagerCreator;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.util.Optional;
 
@@ -26,6 +33,13 @@ import java.util.Optional;
  * {@link TenantDetailsRepository} via {@link TenantDetailsDatastoreHelper} and requires a
  * JPA {@code EntityManagerFactory} bean to be configured (e.g. via
  * {@code holon-starter-jpa-hibernate}).</p>
+ *
+ * <h2>Authorization</h2>
+ * <p>Registers a default {@link TenantAdminAuthorizer} — {@link SpringSecurityTenantAdminAuthorizer}
+ * — requiring the authority named by the property
+ * <code>holon.tenant.admin.required-role</code> (default {@code PLATFORM_ADMIN}). The check fails
+ * closed when no authenticated principal or no matching authority is present. Declare a custom
+ * {@link TenantAdminAuthorizer} bean to replace it.</p>
  *
  * <p>To use a custom persistence-backed implementation, declare a
  * {@code @Bean} of type {@link TenantAdminService} in your application
@@ -75,10 +89,6 @@ public class TenantAdminAutoConfiguration {
      * simple name {@code TenantDetailsDatastoreHelper} (each module owns its own helper
      * independently) — Spring bean names are a flat namespace regardless of type, so the
      * method names must not collide even though the types themselves are distinct.
-     *
-     * <p>Builds its own inline shared {@code EntityManager} (for the raw JPQL used by
-     * {@code TenantDetailsDatastoreHelper#findSlice}) — see {@link #tenantDetailsRepository}'s
-     * Javadoc for why this is deliberate rather than depending on an {@code EntityManager} bean.
      */
     @Bean
     @ConditionalOnMissingBean(TenantDetailsDatastoreHelper.class)
@@ -88,12 +98,30 @@ public class TenantAdminAutoConfiguration {
         return new TenantDetailsDatastoreHelper(repository, entityManager);
     }
 
+    /**
+     * Default fail-closed authorization for platform tenant administration.
+     *
+     * @param requiredRole authority name from {@code holon.tenant.admin.required-role}
+     *                     (default {@code PLATFORM_ADMIN})
+     */
+    @Bean
+    @ConditionalOnMissingBean(TenantAdminAuthorizer.class)
+    public TenantAdminAuthorizer tenantAdminAuthorizer(
+            @Value("${holon.tenant.admin.required-role:PLATFORM_ADMIN}") String requiredRole) {
+        return new SpringSecurityTenantAdminAuthorizer(requiredRole);
+    }
+
     @Bean
     @ConditionalOnMissingBean(TenantAdminService.class)
     public TenantAdminService tenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
-            Optional<TenantDetailsLoader> tenantDetailsLoader) {
-        return new DatabaseTenantAdminService(datastoreHelper, tenantDetailsLoader);
+            Optional<TenantDetailsLoader> tenantDetailsLoader,
+            TenantAdminAuthorizer authorizer,
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<TenantDataPurger> purgers,
+            ObjectProvider<PlatformTransactionManager> transactionManager) {
+        // The transaction manager is handed to the service so it can start each write's
+        // transaction inside platform scope; without it the writes run unwrapped.
+        return new DatabaseTenantAdminService(datastoreHelper, tenantDetailsLoader, authorizer,
+                eventPublisher, purgers.orderedStream().toList(), transactionManager.getIfAvailable());
     }
 }
-
-

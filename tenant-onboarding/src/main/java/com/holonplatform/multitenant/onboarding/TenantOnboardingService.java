@@ -42,6 +42,13 @@ package com.holonplatform.multitenant.onboarding;
 public interface TenantOnboardingService {
 
     /**
+     * Tenant attribute recording when a {@code PROVISIONING} row was written (epoch millis).
+     * Used by {@link #cleanupStaleProvisioning(java.time.Duration)} to age out abandoned
+     * provisioning attempts.
+     */
+    String PROVISIONING_STARTED_AT_ATTRIBUTE = "_provisioningStartedAt";
+
+    /**
      * Onboards a new tenant synchronously.
      *
      * <p>The call blocks until schema provisioning and all Flyway migrations complete.
@@ -63,5 +70,34 @@ public interface TenantOnboardingService {
      * @param tenantId the tenant ID to check; must not be null
      */
     boolean isOnboarded(String tenantId);
+
+    /**
+     * Resumes a tenant left in {@code PROVISIONING} by an earlier interrupted onboarding run:
+     * re-runs schema migration and activates the tenant. If the tenant is already
+     * {@code ACTIVE}, returns it unchanged.
+     *
+     * @param tenantId the tenant ID to resume; must not be null
+     * @return a successful result once the tenant is ACTIVE
+     * @throws com.holonplatform.multitenant.onboarding.exception.TenantOnboardingException
+     *         if the tenant does not exist, is not resumable, or provisioning fails
+     */
+    default TenantOnboardingResult resumeProvisioning(String tenantId) {
+        throw new UnsupportedOperationException(
+                "resumeProvisioning is not implemented by " + getClass().getName());
+    }
+
+    /**
+     * Removes tenants that have been stuck in {@code PROVISIONING} for longer than
+     * {@code maxAge}, dropping their schema (best effort) and freeing their identifier.
+     * Tenants whose provisioning timestamp is unknown are skipped and logged at WARN.
+     *
+     * @param maxAge minimum age of a {@code PROVISIONING} row before it is considered stale;
+     *               must not be null or negative
+     * @return the number of stale tenants cleaned up
+     */
+    default int cleanupStaleProvisioning(java.time.Duration maxAge) {
+        throw new UnsupportedOperationException(
+                "cleanupStaleProvisioning is not implemented by " + getClass().getName());
+    }
 }
 

@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.permissions.internal;
 
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import com.holonplatform.multitenant.permissions.exception.PermissionDeniedException;
@@ -41,6 +42,10 @@ public class PermissionAspect {
     }
 
     private void enforce(RequiresPermission annotation) {
+        if (SystemPermissionContext.isSystemCall()) {
+            log.trace("@RequiresPermission check bypassed for explicit system call");
+            return;
+        }
         String[] permissions = annotation.value();
         log.trace("@RequiresPermission check for {}", java.util.Arrays.toString(permissions));
         for (String permission : permissions) {

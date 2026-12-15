@@ -122,8 +122,9 @@ public class UserDatastoreService {
             throw new IllegalArgumentException("email must not be null or blank");
         }
 
+        // Emails are stored lowercased; normalise the lookup so it is case-insensitive.
         QueryFilter filter = QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
-            .and(QueryFilter.eq(TenantUserProperties.EMAIL, email));
+            .and(QueryFilter.eq(TenantUserProperties.EMAIL, email.trim().toLowerCase(java.util.Locale.ROOT)));
 
         return beanDatastoreHelper.findTop(1, filter, TenantUserProperties.EMAIL.asc())
             .findFirst();
@@ -144,7 +145,7 @@ public class UserDatastoreService {
         }
 
         QueryFilter filter = QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
-            .and(QueryFilter.eq(TenantUserProperties.ROLE, role.name()));
+            .and(QueryFilter.eq(TenantUserProperties.ROLE, role));
 
         return beanDatastoreHelper.findSlice(Integer.MAX_VALUE, 0, filter, TenantUserProperties.EMAIL.asc())
             .toList();
@@ -161,7 +162,7 @@ public class UserDatastoreService {
         }
 
         QueryFilter filter = QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
-            .and(QueryFilter.eq(TenantUserProperties.STATUS, TenantUserStatus.ACTIVE.name()));
+            .and(QueryFilter.eq(TenantUserProperties.STATUS, TenantUserStatus.ACTIVE));
 
         return beanDatastoreHelper.findSlice(Integer.MAX_VALUE, 0, filter, TenantUserProperties.EMAIL.asc())
             .toList();
@@ -178,7 +179,7 @@ public class UserDatastoreService {
         }
 
         QueryFilter filter = QueryFilter.eq(TenantUserProperties.TENANT_ID, tenantId)
-            .and(QueryFilter.eq(TenantUserProperties.STATUS, TenantUserStatus.INVITED.name()));
+            .and(QueryFilter.eq(TenantUserProperties.STATUS, TenantUserStatus.INVITED));
 
         return beanDatastoreHelper.findSlice(Integer.MAX_VALUE, 0, filter, TenantUserProperties.EMAIL.asc())
             .toList();

@@ -132,17 +132,34 @@ class DefaultTenantRoleManagementServiceCachingTest {
     }
 
     @Test
-    void adminRole_shortCircuitsWithoutTouchingCacheOrDatastore() {
+    void adminRole_defaultsToAllowed_butHonorsExplicitDenyOverride() {
         TenantRoleManagementDatastoreHelper datastoreHelper = mock(TenantRoleManagementDatastoreHelper.class);
         ViewRegistry viewRegistry = mock(ViewRegistry.class);
         SystemDefaultPermissionRegistry defaultPermissionRegistry = mock(SystemDefaultPermissionRegistry.class);
         TenantUserRoleResolver roleResolver = mock(TenantUserRoleResolver.class);
 
+        when(datastoreHelper.findOverride(TENANT_ID, "ADMIN", VIEW_ID, ACTION)).thenReturn(Optional.empty());
+
         DefaultTenantRoleManagementService service = new DefaultTenantRoleManagementService(
                 datastoreHelper, viewRegistry, defaultPermissionRegistry, roleResolver);
 
         assertThat(service.isActionPermitted(TENANT_ID, "ADMIN", VIEW_ID, ACTION)).isTrue();
+        verify(datastoreHelper, times(1)).findOverride(TENANT_ID, "ADMIN", VIEW_ID, ACTION);
+    }
 
-        verifyNoInteractions(datastoreHelper);
+    @Test
+    void adminRole_honorsExplicitDenyOverride() {
+        TenantRoleManagementDatastoreHelper datastoreHelper = mock(TenantRoleManagementDatastoreHelper.class);
+        ViewRegistry viewRegistry = mock(ViewRegistry.class);
+        SystemDefaultPermissionRegistry defaultPermissionRegistry = mock(SystemDefaultPermissionRegistry.class);
+        TenantUserRoleResolver roleResolver = mock(TenantUserRoleResolver.class);
+
+        when(datastoreHelper.findOverride(TENANT_ID, "ADMIN", VIEW_ID, ACTION))
+                .thenReturn(Optional.of(new TenantPermissionOverrideEntity(TENANT_ID, "ADMIN", VIEW_ID, ACTION, false)));
+
+        DefaultTenantRoleManagementService service = new DefaultTenantRoleManagementService(
+                datastoreHelper, viewRegistry, defaultPermissionRegistry, roleResolver);
+
+        assertThat(service.isActionPermitted(TENANT_ID, "ADMIN", VIEW_ID, ACTION)).isFalse();
     }
 }

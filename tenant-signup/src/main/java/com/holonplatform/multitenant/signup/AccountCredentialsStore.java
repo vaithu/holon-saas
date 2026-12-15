@@ -60,5 +60,32 @@ public interface AccountCredentialsStore {
      * @param encodedPassword hashed password, ready to persist; must not be null
      */
     void save(String tenantId, String email, String encodedPassword);
+
+    /**
+     * Atomically creates credentials for the tenant/email pair, returning {@code false} when an
+     * account already exists instead of overwriting it.
+     *
+     * <p>Implementations backed by a unique constraint should override this and translate the
+     * constraint violation into {@code false}, so two concurrent signups for the same email
+     * cannot both succeed. The default implementation falls back to
+     * {@link #existsByEmail(String, String)} + {@link #save(String, String, String)} for
+     * backward compatibility (best effort, not atomic).
+     *
+     * <p><strong>Transactional implementations must override this method.</strong> The default
+     * body calls {@code save(...)} on {@code this}, which is a self-invocation: when the bean is
+     * Spring-proxied, the proxy is bypassed and an {@code @Transactional} annotation on
+     * {@code save(...)} is silently ignored, so a JPA {@code persist} fails with
+     * {@code TransactionRequiredException}. Put the annotation on the {@code create(...)} override
+     * instead — that is the method the framework calls through the proxy.
+     *
+     * @return {@code true} if the credentials were created, {@code false} if they already existed
+     */
+    default boolean create(String tenantId, String email, String encodedPassword) {
+        if (existsByEmail(tenantId, email)) {
+            return false;
+        }
+        save(tenantId, email, encodedPassword);
+        return true;
+    }
 }
 

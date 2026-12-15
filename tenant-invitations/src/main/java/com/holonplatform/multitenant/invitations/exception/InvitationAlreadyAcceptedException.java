@@ -4,7 +4,7 @@ package com.holonplatform.multitenant.invitations.exception;
 public class InvitationAlreadyAcceptedException extends InvitationException {
     private static final long serialVersionUID = 1L;
     public InvitationAlreadyAcceptedException(String token, String status) {
-        super("Invitation token '" + token + "' cannot be accepted — current status: " + status);
+        super("Invitation cannot be accepted — current status: " + status);
     }
 }
 

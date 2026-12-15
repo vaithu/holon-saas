@@ -6,12 +6,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
+import java.io.PrintWriter;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -58,6 +67,16 @@ import java.util.concurrent.locks.ReentrantLock;
  * increment. Choosing a victim needs a scan of the entries, but that happens solely on the cold
  * path — at most once per pool creation, over at most {@link #maxSize} entries — so it is
  * irrelevant next to opening a database connection pool.
+ *
+ * <h2>Safe eviction and closing (lease tracking)</h2>
+ * <p>A pool may be evicted while another thread is still checking connections out of it — for
+ * example a busy tenant's pool can be selected as the LRU victim by another tenant's cold path.
+ * Closing that pool immediately used to make the in-flight {@code getConnection()} fail with
+ * "pool closed". Every pool therefore carries a lease count: a checked-out connection (or a
+ * short DataSource-level call) holds a lease, eviction retires the pool under the same
+ * {@code createLock} used for creation, and the physical close happens outside the lock only
+ * once the last lease has been released. Explicit {@link #evict(String)} also takes the lock,
+ * so it can no longer lose a race with creation and leave a live pool behind.
  *
  * <h2>10k-user sizing guidance</h2>
  * <ul>
@@ -112,19 +131,12 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	/**
 	 * HOT TIER — lock-free read path optimized for Virtual Threads.
 	 * Contains every pool that has been created and not yet evicted.
-	 *
-	 * Performance characteristics with Virtual Threads:
-	 * - Cache hit (typical): <100 nanoseconds (lock-free)
-	 * - Cache miss: 1-2 microseconds (allocate new segment + lock)
-	 * - At 100k concurrent VT requests: ~99.9% hit rate expected
-	 *
-	 * ConcurrentHashMap parameters:
-	 * - initialCapacity: 256 (enough for most use cases)
-	 * - loadFactor: 0.75f (standard JDK default)
-	 * - concurrencyLevel: Tuned for Virtual Threads
 	 */
 	private final ConcurrentHashMap<String, Pooled> hotCache =
 			new ConcurrentHashMap<>(256, 0.75f, VIRTUAL_THREAD_CONCURRENCY_LEVEL);
+
+	/** Stable lease-aware DataSource view per tenant key (keeps getDataSource identity stable). */
+	private final ConcurrentHashMap<String, DataSource> leaseViews = new ConcurrentHashMap<>();
 
 	/**
 	 * Source of access stamps. A monotonic counter rather than {@link System#nanoTime()}: the
@@ -135,25 +147,66 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	private final AtomicLong accessClock = new AtomicLong();
 
 	/**
-	 * A cached pool together with the stamp of its most recent use.
+	 * A cached pool together with the stamp of its most recent use and its lease state.
 	 *
 	 * <p>The stamp is mutable and written without any lock on the read path; it is only ever
 	 * read while choosing an eviction victim, where a slightly stale value would at worst pick a
 	 * marginally different victim. Precision is not required — ordering is.
+	 *
+	 * <p>Lease operations are synchronized on this object, which is the ordering point between
+	 * acquiring a leased connection and retiring/closing the pool: a pool is never closed while
+	 * a lease is held, and no new lease can be acquired once it has been retired.
 	 */
 	private static final class Pooled {
-		private final DataSource   dataSource;
-		private volatile long      lastAccess;
+		private final String     key;
+		private final DataSource dataSource;
+		private volatile long    lastAccess;
+		private boolean          retired;
+		private int              leases;
+		private boolean          closed;
 
-		Pooled(DataSource dataSource, long lastAccess) {
+		Pooled(String key, DataSource dataSource, long lastAccess) {
+			this.key        = key;
 			this.dataSource = dataSource;
 			this.lastAccess = lastAccess;
+		}
+
+		synchronized boolean tryAcquire() {
+			if (retired) {
+				return false;
+			}
+			leases++;
+			return true;
+		}
+
+		synchronized void release() {
+			if (leases > 0) {
+				leases--;
+			}
+		}
+
+		synchronized void retire() {
+			retired = true;
+		}
+
+		synchronized boolean shouldCloseNow() {
+			if (!retired || closed || leases > 0) {
+				return false;
+			}
+			closed = true;
+			return true;
+		}
+
+		void touch(long stamp) {
+			lastAccess = stamp;
 		}
 	}
 
 	/**
 	 * COLD TIER guard — held only while creating a new pool or evicting an old one.
-	 * Never held during normal (cache-hit) {@link #getDataSource} calls.
+	 * Never held during normal (cache-hit) {@link #getDataSource} calls, and never held while
+	 * an actual pool {@code close()} is executed (closing can block; holding this lock during it
+	 * used to stall every pool creation in the process).
 	 */
 	private final ReentrantLock createLock = new ReentrantLock();
 
@@ -175,87 +228,112 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	 * Returns the DataSource for the given tenant.
 	 *
 	 * <p><strong>Hot path (cache hit)</strong>: completely lock-free O(1)
-	 * {@link ConcurrentHashMap#get}. With Virtual Threads at 100k concurrent requests,
-	 * this path is taken by ≥99.9% of calls (cached pools never get evicted during normal operation).
-	 * Performance: <100 nanoseconds (pure CPU cache lookup).
+	 * {@link ConcurrentHashMap#get}.
 	 *
 	 * <p><strong>Cold path (cache miss)</strong>: acquires {@link #createLock},
-	 * double-checks the cache, creates the pool, evicts the least recently used entry if
-	 * needed, then releases the lock. With Virtual Threads, this incurs only
-	 * a microsecond penalty due to structured concurrency, not thread switching overhead.
-	 * Performance: 1-2 microseconds (includes VT context switch + lock).
+	 * double-checks the cache, creates the pool, and retires the least recently used entry if
+	 * needed. The retired pool is physically closed after the lock is released.
+	 *
+	 * <p>The returned object is a stable, lease-aware view of the tenant pool: its
+	 * {@link DataSource#getConnection()} acquires a lease so a concurrent eviction cannot close
+	 * the underlying pool mid-query.
 	 */
 	@Override
 	public DataSource getDataSource(String tenantId) {
 		String key = normalize(tenantId);
+		ensurePool(key, tenantId);
+		return leaseViews.computeIfAbsent(key, k -> new LeasedDataSource(k));
+	}
 
+	/**
+	 * Ensures a live (non-retired) pool exists for the key, creating it on the cold path.
+	 * Any evicted victim is retired while holding {@link #createLock} and closed outside it.
+	 */
+	private Pooled ensurePool(String key, String tenantId) {
 		// ── HOT PATH: completely lock-free ────────────────────────────────────
 		Pooled existing = hotCache.get(key);
 		if (existing != null) {
-			existing.lastAccess = accessClock.incrementAndGet();
-			return existing.dataSource;
+			existing.touch(accessClock.incrementAndGet());
+			return existing;
 		}
 
 		// ── COLD PATH: pool creation — one thread at a time ──────────────────
+		Pooled victim = null;
 		createLock.lock();
 		try {
 			// Double-check: another thread may have created it while we waited
 			existing = hotCache.get(key);
 			if (existing != null) {
-				existing.lastAccess = accessClock.incrementAndGet();
-				return existing.dataSource;
+				existing.touch(accessClock.incrementAndGet());
+				return existing;
 			}
 
 			// Evict the least recently used entry if at capacity
 			if (hotCache.size() >= maxSize) {
-				evictLeastRecentlyUsed();
+				victim = detachLeastRecentlyUsedLocked();
 			}
 
 			log.debug("Creating new DataSource pool for tenant '{}'", tenantId);
 			DataSource created = provider.getDataSource(tenantId);
-			hotCache.put(key, new Pooled(created, accessClock.incrementAndGet()));
-			return created;
-
+			Pooled pooled = new Pooled(key, created, accessClock.incrementAndGet());
+			hotCache.put(key, pooled);
+			return pooled;
 		} finally {
 			createLock.unlock();
+			// Closing must not happen while holding createLock: a slow close would stall all
+			// pool creation. The pool is already retired, so leases still in flight defer its
+			// close until they are released.
+			if (victim != null) {
+				closeRetiredIfUnused(victim);
+			}
 		}
 	}
 
 	/**
-	 * Removes and closes the pool that has gone longest without being used.
-	 *
-	 * <p>Must be called while holding {@link #createLock}, so that the scan cannot race with a
-	 * concurrent insertion and overshoot the capacity bound.
+	 * Removes and retires the pool that has gone longest without being used. Must be called
+	 * while holding {@link #createLock}; the caller closes it after releasing the lock.
 	 */
-	private void evictLeastRecentlyUsed() {
-		String victim   = null;
-		long   oldest   = Long.MAX_VALUE;
+	private Pooled detachLeastRecentlyUsedLocked() {
+		String victimKey = null;
+		long   oldest    = Long.MAX_VALUE;
 		for (Map.Entry<String, Pooled> entry : hotCache.entrySet()) {
 			long stamp = entry.getValue().lastAccess;
 			if (stamp < oldest) {
 				oldest = stamp;
-				victim = entry.getKey();
+				victimKey = entry.getKey();
 			}
 		}
-		if (victim == null) {
-			return;
+		if (victimKey == null) {
+			return null;
 		}
-		Pooled evicted = hotCache.remove(victim);
+		Pooled evicted = hotCache.remove(victimKey);
 		if (evicted != null) {
+			evicted.retire();
 			log.info("Evicting least recently used DataSource pool for tenant '{}' (cache full at {})",
-					victim, maxSize);
-			closeQuietly(victim, evicted.dataSource);
+					victimKey, maxSize);
 		}
+		return evicted;
 	}
 
 	@Override
 	public void evict(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
 		String key = normalize(tenantId);
-		Pooled removed = hotCache.remove(key);
+		Pooled removed;
+		createLock.lock();
+		try {
+			// Removal and retirement happen under the same lock as creation, so an eviction
+			// cannot lose a race with a concurrent pool creation and leave a live pool behind.
+			removed = hotCache.remove(key);
+			if (removed != null) {
+				removed.retire();
+			}
+		} finally {
+			createLock.unlock();
+		}
 		if (removed != null) {
 			log.info("Evicted DataSource pool for tenant '{}'", tenantId);
-			closeQuietly(tenantId, removed.dataSource);
+			closeRetiredIfUnused(removed);
 		}
 	}
 
@@ -285,22 +363,41 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 
 	@Override
 	public void close() {
+		List<Pooled> pools;
 		createLock.lock();
 		try {
 			log.info("Closing all {} cached tenant DataSource pools", hotCache.size());
-			hotCache.forEach((id, pooled) -> closeQuietly(id, pooled.dataSource));
+			pools = new ArrayList<>(hotCache.values());
 			hotCache.clear();
+			for (Pooled pooled : pools) {
+				pooled.retire();
+			}
 		} finally {
 			createLock.unlock();
 		}
+		// Physical closes happen outside createLock so a slow pool does not stall creation.
+		for (Pooled pooled : pools) {
+			closeRetiredIfUnused(pooled);
+		}
+		leaseViews.clear();
 	}
 
 	// -------------------------------------------------------------------------
 	// Helpers
 	// -------------------------------------------------------------------------
 
+	private void closeRetiredIfUnused(Pooled pooled) {
+		if (pooled.shouldCloseNow()) {
+			closeQuietly(pooled.key, pooled.dataSource);
+		}
+	}
 
-	private static void closeQuietly(String tenantId, DataSource ds) {
+	private void releaseLease(Pooled pooled) {
+		pooled.release();
+		closeRetiredIfUnused(pooled);
+	}
+
+	private void closeQuietly(String tenantId, DataSource ds) {
 		if (ds instanceof AutoCloseable ac) {
 			try {
 				ac.close();
@@ -314,5 +411,154 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	private static String normalize(String tenantId) {
 		return tenantId != null ? tenantId : NO_TENANT_KEY;
 	}
-}
 
+	/** Maps the internal sentinel key back to {@code null} for provider calls. */
+	private static String denormalize(String key) {
+		return NO_TENANT_KEY.equals(key) ? null : key;
+	}
+
+	@FunctionalInterface
+	private interface SqlDataSourceCall<T> {
+		T apply(DataSource dataSource) throws SQLException;
+	}
+
+	/**
+	 * Stable, lease-aware DataSource view returned by {@link #getDataSource(String)}. Each
+	 * connection checkout acquires a lease on the current pool for that tenant and releases it
+	 * when the connection is closed; if the pool was retired while the connection was in use,
+	 * the lease release performs the deferred close.
+	 */
+	private final class LeasedDataSource implements DataSource {
+
+		private final String key;
+
+		private LeasedDataSource(String key) {
+			this.key = key;
+		}
+
+		private Pooled acquirePool() {
+			String tenantId = denormalize(key);
+			for (;;) {
+				Pooled pooled = hotCache.get(key);
+				if (pooled != null && pooled.tryAcquire()) {
+					pooled.touch(accessClock.incrementAndGet());
+					return pooled;
+				}
+				// The cached pool was retired (or never existed) — create/replace it.
+				ensurePool(key, tenantId);
+			}
+		}
+
+		private <T> T withPool(SqlDataSourceCall<T> call) throws SQLException {
+			Pooled pooled = acquirePool();
+			try {
+				return call.apply(pooled.dataSource);
+			} finally {
+				releaseLease(pooled);
+			}
+		}
+
+		@Override
+		public Connection getConnection() throws SQLException {
+			return checkoutConnection(null, null, false);
+		}
+
+		@Override
+		public Connection getConnection(String username, String password) throws SQLException {
+			return checkoutConnection(username, password, true);
+		}
+
+		private Connection checkoutConnection(String username, String password, boolean withCredentials)
+				throws SQLException {
+			Pooled pooled = acquirePool();
+			Connection connection;
+			try {
+				connection = withCredentials
+						? pooled.dataSource.getConnection(username, password)
+						: pooled.dataSource.getConnection();
+			} catch (SQLException | RuntimeException e) {
+				releaseLease(pooled);
+				throw e;
+			}
+			return wrapConnection(pooled, connection);
+		}
+
+		private Connection wrapConnection(Pooled pooled, Connection delegate) {
+			AtomicBoolean closed = new AtomicBoolean(false);
+			return (Connection) Proxy.newProxyInstance(
+					Connection.class.getClassLoader(),
+					new Class<?>[] { Connection.class },
+					(proxy, method, args) -> {
+						String name = method.getName();
+						if ("close".equals(name)) {
+							if (closed.compareAndSet(false, true)) {
+								try {
+									method.invoke(delegate, args);
+								} finally {
+									releaseLease(pooled);
+								}
+							}
+							return null;
+						}
+						if ("isClosed".equals(name) && closed.get()) {
+							return true;
+						}
+						try {
+							return method.invoke(delegate, args);
+						} catch (InvocationTargetException e) {
+							throw e.getTargetException();
+						}
+					});
+		}
+
+		@Override
+		public PrintWriter getLogWriter() throws SQLException {
+			return withPool(DataSource::getLogWriter);
+		}
+
+		@Override
+		public void setLogWriter(PrintWriter out) throws SQLException {
+			withPool(ds -> {
+				ds.setLogWriter(out);
+				return null;
+			});
+		}
+
+		@Override
+		public void setLoginTimeout(int seconds) throws SQLException {
+			withPool(ds -> {
+				ds.setLoginTimeout(seconds);
+				return null;
+			});
+		}
+
+		@Override
+		public int getLoginTimeout() throws SQLException {
+			return withPool(DataSource::getLoginTimeout);
+		}
+
+		@Override
+		public java.util.logging.Logger getParentLogger() throws SQLFeatureNotSupportedException {
+			Pooled pooled = acquirePool();
+			try {
+				return pooled.dataSource.getParentLogger();
+			} catch (SQLFeatureNotSupportedException e) {
+				throw e;
+			} catch (SQLException e) {
+				throw new SQLFeatureNotSupportedException(e);
+			} finally {
+				releaseLease(pooled);
+			}
+		}
+
+		@Override
+		public <T> T unwrap(Class<T> iface) throws SQLException {
+			return withPool(ds -> ds.unwrap(iface));
+		}
+
+		@Override
+		public boolean isWrapperFor(Class<?> iface) throws SQLException {
+			return withPool(ds -> ds.isWrapperFor(iface));
+		}
+	}
+}

@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.whatsapp.internal;
 import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.core.datastore.beans.BeanDatastoreHelper;
 import com.holonplatform.core.query.QueryFilter;
+import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.config.TenantCoreBeanPropertyFix;
 import com.holonplatform.multitenant.whatsapp.WhatsAppConversation;
 import com.holonplatform.multitenant.whatsapp.WhatsAppConversationProperties;
@@ -36,6 +37,7 @@ public class WhatsAppConversationDatastoreHelper {
     }
 
     public WhatsAppConversation save(WhatsAppConversation conversation) {
+        TenantContext.requireMatchingTenant(conversation.tenantId());
         // Deliberately BeanDatastoreHelper#save (upsert), NOT #insert — ConversationWindowTracker
         // loads an existing WhatsAppConversation (real, already-persisted windowKey), copies it
         // via toBuilder(), mutates it (expiresAt/incrementMessages), and re-saves the rebuilt
@@ -50,6 +52,7 @@ public class WhatsAppConversationDatastoreHelper {
     }
 
     public Optional<WhatsAppConversation> findByTenantIdAndCustomerPhone(String tenantId, String customerPhone) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.findTop(1,
                 QueryFilter.eq(WhatsAppConversationProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.eq(WhatsAppConversationProperties.CUSTOMER_PHONE, customerPhone)))
@@ -57,6 +60,7 @@ public class WhatsAppConversationDatastoreHelper {
     }
 
     public List<WhatsAppConversation> findOpenWindowsForTenant(String tenantId, Instant now) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.findAll(
                 QueryFilter.eq(WhatsAppConversationProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.gt(WhatsAppConversationProperties.EXPIRES_AT, now)),
@@ -65,6 +69,7 @@ public class WhatsAppConversationDatastoreHelper {
     }
 
     public long countOpenWindowsForTenant(String tenantId, Instant now) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.count(
                 QueryFilter.eq(WhatsAppConversationProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.gt(WhatsAppConversationProperties.EXPIRES_AT, now))
@@ -88,6 +93,7 @@ public class WhatsAppConversationDatastoreHelper {
     }
 
     public long deleteByTenantId(String tenantId) {
+        TenantContext.requireMatchingTenant(tenantId);
         List<WhatsAppConversation> toDelete = helper.findAll(
                 QueryFilter.eq(WhatsAppConversationProperties.TENANT_ID, tenantId)).toList();
         toDelete.forEach(helper::delete);

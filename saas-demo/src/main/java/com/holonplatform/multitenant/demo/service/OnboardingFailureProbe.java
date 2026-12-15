@@ -37,6 +37,9 @@ import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 @Service
 public class OnboardingFailureProbe {
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(OnboardingFailureProbe.class);
+
     private static final AtomicInteger SEQUENCE = new AtomicInteger();
 
     private final TenantOnboardingService onboarding;
@@ -134,6 +137,14 @@ public class OnboardingFailureProbe {
      * Flyway start over, which is what an operator clearing a failed migration does anyway.
      */
     private void removeRig(String schema) {
-        platformJdbc.execute("DROP TABLE IF EXISTS \"" + schema + "\".\"flyway_schema_history\"");
+        try {
+            platformJdbc.execute("DROP TABLE IF EXISTS \"" + schema + "\".\"flyway_schema_history\"");
+        } catch (RuntimeException alreadyGone) {
+            // The framework now drops a schema it created when the tenant migration fails, so the
+            // rigged history table is usually gone by the time cleanup runs. H2 refuses
+            // "DROP TABLE IF EXISTS" when the *schema* does not exist, which is not a failure of
+            // the scenario under test — the identifier release and the retry are.
+            log.debug("Rig for schema '{}' was already removed: {}", schema, alreadyGone.getMessage());
+        }
     }
 }

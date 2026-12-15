@@ -5,6 +5,7 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.permissions.internal.TenantCustomRoleEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionOverrideEntity;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import com.holonplatform.multitenant.permissions.internal.TenantRoleManagementDatastoreHelper;
 import com.holonplatform.multitenant.permissions.view.*;
 import org.slf4j.Logger;
@@ -80,6 +81,7 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     @Transactional(readOnly = true)
     public List<RoleDefinition> getRoles(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         List<RoleDefinition> result = new ArrayList<>();
 
@@ -106,9 +108,11 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
 
     @Override
     @Transactional
+    @RequiresPermission("ROLE_MANAGE")
     public RoleDefinition createCustomRole(String tenantId, String roleName, String displayName, String description, String baseRole) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
         if (defaultPermissionRegistry.isSystemRole(normalizedRole)) {
@@ -127,9 +131,11 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
 
     @Override
     @Transactional
+    @RequiresPermission("ROLE_MANAGE")
     public void deleteCustomRole(String tenantId, String roleName) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
         datastoreHelper.deleteCustomRole(tenantId, normalizedRole);
@@ -141,6 +147,7 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     public List<RoleMatrixItem> getRoleMatrix(String tenantId, String roleName) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
 
@@ -197,11 +204,13 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
 
     @Override
     @Transactional
+    @RequiresPermission("ROLE_MANAGE")
     public void setActionOverride(String tenantId, String roleName, String viewId, String action, boolean allowed) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
         Objects.requireNonNull(viewId, "viewId must not be null");
         Objects.requireNonNull(action, "action must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
         String normalizedAction = action.toUpperCase(Locale.ROOT).trim();
@@ -217,10 +226,12 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
 
     @Override
     @Transactional
+    @RequiresPermission("ROLE_MANAGE")
     public void resetViewToDefault(String tenantId, String roleName, String viewId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
         Objects.requireNonNull(viewId, "viewId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
         datastoreHelper.deleteOverridesByView(tenantId, normalizedRole, viewId);
@@ -230,9 +241,11 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
 
     @Override
     @Transactional
+    @RequiresPermission("ROLE_MANAGE")
     public void resetRoleToDefault(String tenantId, String roleName) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
         datastoreHelper.deleteOverridesByRole(tenantId, normalizedRole);
@@ -246,16 +259,9 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
         if (tenantId == null || roleName == null || viewId == null || action == null) {
             return false;
         }
+        TenantContext.requireMatchingTenant(tenantId);
 
         String normalizedRole = roleName.toUpperCase(Locale.ROOT).trim();
-        // OWNER outranks ADMIN (TenantRole.OWNER = all admin rights plus tenant deletion /
-        // ownership transfer), but the baseline SystemDefaultPermissionRegistry registers no
-        // defaults under "OWNER" — so without this short-circuit an owner would be denied
-        // every view and action unless an override was set manually for each one.
-        if (SystemRole.ADMIN.equals(normalizedRole) || SystemRole.OWNER.equals(normalizedRole)) {
-            return true;
-        }
-
         String normalizedAction = action.toUpperCase(Locale.ROOT).trim();
         String cacheKey = tenantId + ":" + normalizedRole + ":" + viewId + ":" + normalizedAction;
 
@@ -265,13 +271,19 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     }
 
     private boolean evaluatePermission(String tenantId, String roleName, String viewId, String action) {
-        // 1. Check explicit override for this specific tenant, role, view, and action
+        // 1. Check explicit override first — including for ADMIN/OWNER, so a tenant can
+        //    explicitly deny a specific action even to a role that defaults to full access.
         Optional<TenantPermissionOverrideEntity> override = datastoreHelper.findOverride(tenantId, roleName, viewId, action);
         if (override.isPresent()) {
             return override.get().isAllowed();
         }
 
-        // 2. Check if custom role has a base role
+        // 2. ADMIN/OWNER default to full access (registry baseline restates this as *:*).
+        if (SystemRole.ADMIN.equals(roleName) || SystemRole.OWNER.equals(roleName)) {
+            return true;
+        }
+
+        // 3. Check if custom role has a base role
         Optional<TenantCustomRoleEntity> customRole = datastoreHelper.findCustomRole(tenantId, roleName);
         if (customRole.isPresent() && customRole.get().getBaseRole() != null) {
             String baseRole = customRole.get().getBaseRole().toUpperCase(Locale.ROOT);
@@ -282,7 +294,7 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
             return defaultPermissionRegistry.isDefaultAllowed(baseRole, viewId, action);
         }
 
-        // 3. Fallback to platform system baseline default
+        // 4. Fallback to platform system baseline default
         return defaultPermissionRegistry.isDefaultAllowed(roleName, viewId, action);
     }
 

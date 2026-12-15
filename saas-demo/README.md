@@ -127,8 +127,9 @@ tests had not caught. All are fixed in the parent modules.
 **Enum-backed JPA fields must be declared as `PathProperty<TheEnum>`, never `StringProperty`.**
 Hibernate validates a query argument against the *field's* Java type, so binding a `String` to a
 field annotated `@Enumerated(EnumType.STRING)` fails at runtime with `QueryArgumentException`.
-Fixed in `AuditEntryProperties` (`ACTION`, `SEVERITY`) and `TenantPlanSettingDefaultProperties`
-(`PLAN`). `TenantUserProperties.ROLE`/`STATUS` still have this shape but are not yet exercised.
+Fixed in `AuditEntryProperties` (`ACTION`, `SEVERITY`), `TenantPlanSettingDefaultProperties`
+(`PLAN`) and — after this demo's sign-up resume path started filtering on them against a real
+datastore — `TenantUserProperties.ROLE`/`STATUS`.
 
 **A `@Transactional` method reached through an un-annotated interface default method bypasses the
 proxy.** `TenantSettingsService.set(tenantId, TenantSetting, value)` is a default method, so it is
@@ -173,8 +174,9 @@ record-style ones, with a comment saying why they must not be removed.
 `StringProperty`. Hibernate validates a query argument against the *field's* Java type, so any
 filter on them failed. They are now `PathProperty<TenantPlan>`,
 `PathProperty<SubscriptionStatus>` and `PathProperty<InvoiceStatus>`, and the helper
-signatures moved to the enums with them. `TenantUserProperties.ROLE`/`STATUS` still carry
-the same defect and are worth fixing before anyone filters on them.
+signatures moved to the enums with them. `TenantUserProperties.ROLE`/`STATUS` carried the same
+defect and have since been fixed the same way (`PathProperty<TenantRole>` /
+`PathProperty<TenantUserStatus>`, helper signatures take the enums).
 
 ### `@SecuredView` auto-discovery finds nothing in a Vaadin application
 

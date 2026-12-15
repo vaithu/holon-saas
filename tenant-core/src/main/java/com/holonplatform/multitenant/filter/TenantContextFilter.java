@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.filter;
 import com.holonplatform.multitenant.*;
 import com.holonplatform.multitenant.event.TenantResolvedEvent;
 import com.holonplatform.multitenant.exception.TenantNotFoundException;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -39,8 +40,19 @@ import java.util.Optional;
  *   <li>{@link TenantContext#set(TenantDetails)} binds the details to the thread.</li>
  *   <li>An optional {@link ApplicationEventPublisher} publishes a
  *       {@link TenantResolvedEvent}.</li>
- *   <li>The {@code finally} block always calls {@link TenantContext#clear()}.</li>
+ *   <li>The {@code finally} block calls {@link TenantContext#clear()} when the request
+ *       is not async-started.</li>
  * </ol>
+ *
+ * <h2>Servlet async dispatch</h2>
+ * <p>When a controller starts async processing ({@code DeferredResult},
+ * {@code CompletableFuture}, {@code Callable}), the container performs a second dispatch of
+ * type {@code ASYNC} on (typically) a different thread. {@code OncePerRequestFilter} skips
+ * async dispatches by default, which used to leave that second dispatch with no tenant
+ * context. This filter deliberately runs on async dispatches, re-binding the tenant saved as
+ * a request attribute during the original dispatch, and only clears the thread-local context
+ * once the request is no longer async-started — so the original dispatch does not wipe the
+ * context while async work is in flight.
  *
  * <p>Register this filter via the auto-configuration (see
  * {@link com.holonplatform.multitenant.config.TenantCoreAutoConfiguration}) or
@@ -81,6 +93,12 @@ public class TenantContextFilter extends OncePerRequestFilter {
 	private List<PathPattern> compiledPatterns = compilePatterns(ignoredPaths);
 
 	private static final PathPatternParser PATTERN_PARSER = new PathPatternParser();
+
+	/**
+	 * Request attribute holding the resolved {@link TenantDetails} for the duration of the
+	 * request, so an ASYNC dispatch can re-bind it without re-running resolution.
+	 */
+	static final String TENANT_ATTRIBUTE = TenantContextFilter.class.getName() + ".TENANT";
 
 	/**
 	 * Creates a new filter.
@@ -144,12 +162,32 @@ public class TenantContextFilter extends OncePerRequestFilter {
 	// Filter logic
 	// -------------------------------------------------------------------------
 
+	/**
+	 * Participates in ASYNC dispatches: without this, {@code OncePerRequestFilter}'s default
+	 * skips them and a {@code DeferredResult}/{@code CompletableFuture} controller would run
+	 * its second dispatch with no tenant bound.
+	 */
+	@Override
+	protected boolean shouldNotFilterAsyncDispatch() {
+		return false;
+	}
+
 	@Override
 	protected void doFilterInternal(HttpServletRequest request,
 			HttpServletResponse response,
 			FilterChain filterChain) throws ServletException, IOException {
 
 		try {
+			if (request.getDispatcherType() == DispatcherType.ASYNC) {
+				Object bound = request.getAttribute(TENANT_ATTRIBUTE);
+				if (bound instanceof TenantDetails tenant) {
+					TenantContext.set(tenant);
+					log.debug("Re-bound tenant '{}' for ASYNC dispatch", tenant.tenantId());
+					filterChain.doFilter(request, response);
+					return;
+				}
+			}
+
 			if (isIgnoredPath(request)) {
 				filterChain.doFilter(request, response);
 				return;
@@ -178,7 +216,10 @@ public class TenantContextFilter extends OncePerRequestFilter {
 			TenantDetails tenant;
 
 			try {
-				tenant = tenantDetailsLoader.load(tenantId);
+				// The tenant registry is platform-schema data. With the fail-closed DataSource
+				// router, loading it before a tenant is bound must be done in explicit platform
+				// scope or the lookup itself would throw TenantContextException.
+				tenant = TenantContext.callInPlatformScope(() -> tenantDetailsLoader.load(tenantId));
 			} catch (TenantNotFoundException e) {
 				log.warn("Tenant '{}' not found", tenantId);
 				if (required) {
@@ -202,13 +243,19 @@ public class TenantContextFilter extends OncePerRequestFilter {
 			}
 
 			TenantContext.set(tenant);
+			request.setAttribute(TENANT_ATTRIBUTE, tenant);
 			publishResolvedEvent(tenant, request);
 
 			log.debug("Tenant context set: id='{}', plan={}", tenantId, tenant.plan());
 			filterChain.doFilter(request, response);
 
 		} finally {
-			TenantContext.clear();
+			// While async processing is in flight the container will dispatch again; keep the
+			// context so the async dispatch can see it (and re-bind from the request attribute
+			// if it runs on another thread). Once the request is not async-started, clear.
+			if (!request.isAsyncStarted()) {
+				TenantContext.clear();
+			}
 		}
 	}
 

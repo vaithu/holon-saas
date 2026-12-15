@@ -30,11 +30,41 @@ import java.util.Objects;
  *     .severity(AuditSeverity.WARNING)
  *     .build();
  * }</pre>
+ *
+ * <h2>Immutability</h2>
+ * <p>An audit trail is only worth keeping if its rows cannot be rewritten. Every setter on
+ * this class therefore refuses to run once the instance has been written to, or read from,
+ * the database: {@link #id} is the sole mutable-in-flight field, and an instance becomes
+ * immutable as soon as JPA signals {@link PostLoad}, {@link PostPersist} or
+ * {@link PostUpdate} for it. Attempts to change a persisted entry throw
+ * {@link UnsupportedOperationException}; a JPA {@link PreUpdate} callback additionally
+ * refuses any ORM-level <em>UPDATE</em> of an audit row with an
+ * {@link IllegalStateException}.
+ *
+ * <p>The setters themselves are kept (public, JavaBean-shaped) on purpose: Holon's
+ * {@code BeanDatastore} maps a bean instance onto a freshly constructed JPA entity through
+ * the bean property set, so an entity without writable properties cannot be inserted at
+ * all. The guard is therefore a write-once, not a compile-time lock — a newly built or
+ * freshly deserialised instance is writable, a stored one is not.
+ *
+ * <p>The only supported way to remove audit rows is
+ * {@link TenantAuditService#deleteAll(String)} (GDPR erasure, gated on the {@code ADMIN}
+ * permission), which issues a bulk {@code DELETE} and therefore deliberately bypasses the
+ * per-row {@link PreRemove}/{@link PreUpdate} callbacks.
+ *
+ * <h2>Indexes</h2>
+ * <p>The declared indexes are created by Hibernate when the schema is generated from the
+ * entities. Tenant schemas in this framework are normally created from the bundled Flyway
+ * scripts instead (see {@code V1.1__tenant_framework_module_tables.sql} in
+ * {@code tenant-onboarding}); those scripts own the DDL for {@code audit_entries} and must
+ * declare the same index list, including
+ * {@code CREATE INDEX IF NOT EXISTS idx_tenant_severity ON audit_entries (tenant_id, severity)}.
  */
 @Entity(name = "auditentry")
 @Table(name = "audit_entries", indexes = {
     @Index(name = "idx_tenant_created", columnList = "tenant_id, created_at"),
-    @Index(name = "idx_tenant_action", columnList = "tenant_id, action")
+    @Index(name = "idx_tenant_action", columnList = "tenant_id, action"),
+    @Index(name = "idx_tenant_severity", columnList = "tenant_id, severity")
 })
 public class AuditEntry {
 
@@ -71,6 +101,12 @@ public class AuditEntry {
     @Column(nullable = false)
     private Instant createdAt;
 
+    /**
+     * Write-once guard. {@code transient} (both to JPA and to Java serialization) — it is
+     * set by the JPA lifecycle callbacks below and never persisted.
+     */
+    private transient boolean immutable;
+
     // ── Constructors ───────────────────────────────────────────────────────────
 
     public AuditEntry() {
@@ -98,6 +134,7 @@ public class AuditEntry {
     }
 
     public void setId(Long id) {
+        requireMutable("id");
         this.id = id;
     }
 
@@ -106,6 +143,7 @@ public class AuditEntry {
     }
 
     public void setTenantId(String tenantId) {
+        requireMutable("tenantId");
         this.tenantId = tenantId;
     }
 
@@ -114,6 +152,7 @@ public class AuditEntry {
     }
 
     public void setAction(AuditAction action) {
+        requireMutable("action");
         this.action = action;
     }
 
@@ -122,6 +161,7 @@ public class AuditEntry {
     }
 
     public void setActor(String actor) {
+        requireMutable("actor");
         this.actor = actor;
     }
 
@@ -130,6 +170,7 @@ public class AuditEntry {
     }
 
     public void setResourceType(String resourceType) {
+        requireMutable("resourceType");
         this.resourceType = resourceType;
     }
 
@@ -138,6 +179,7 @@ public class AuditEntry {
     }
 
     public void setResourceId(String resourceId) {
+        requireMutable("resourceId");
         this.resourceId = resourceId;
     }
 
@@ -146,6 +188,7 @@ public class AuditEntry {
     }
 
     public void setDescription(String description) {
+        requireMutable("description");
         this.description = description;
     }
 
@@ -154,6 +197,7 @@ public class AuditEntry {
     }
 
     public void setIpAddress(String ipAddress) {
+        requireMutable("ipAddress");
         this.ipAddress = ipAddress;
     }
 
@@ -162,6 +206,7 @@ public class AuditEntry {
     }
 
     public void setSeverity(AuditSeverity severity) {
+        requireMutable("severity");
         this.severity = severity;
     }
 
@@ -170,7 +215,47 @@ public class AuditEntry {
     }
 
     public void setCreatedAt(Instant createdAt) {
+        requireMutable("createdAt");
         this.createdAt = createdAt;
+    }
+
+    // ── Immutability ───────────────────────────────────────────────────────────
+
+    /**
+     * Marks this instance as immutable. Invoked by JPA once the instance has been loaded from
+     * or written to the database.
+     */
+    @PostLoad
+    @PostPersist
+    void markImmutable() {
+        this.immutable = true;
+    }
+
+    /** JPA lifecycle guard — an audit row is never updated in place. */
+    @PreUpdate
+    void refuseUpdate() {
+        throw new IllegalStateException(
+                "Audit entries are immutable and cannot be updated: " + describe());
+    }
+
+    /** JPA lifecycle guard — audit rows are only removed through a bulk erasure. */
+    @PreRemove
+    void refuseRemove() {
+        throw new IllegalStateException(
+                "Audit entries cannot be deleted individually; use TenantAuditService.deleteAll: "
+                        + describe());
+    }
+
+    private void requireMutable(String property) {
+        if (this.immutable) {
+            throw new UnsupportedOperationException(
+                    "Audit entry is immutable after creation; cannot change '" + property + "' on "
+                            + describe());
+        }
+    }
+
+    private String describe() {
+        return "auditentry[id=" + id + ", tenantId=" + tenantId + ", action=" + action + "]";
     }
 
     // ── Record-style accessors ───────────────────────────────────────────────

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, "fix/**", "feature/**" ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      # holon-saas compiles against Holon Platform 12.0.0, which is not on Maven Central.
+      # This step installs it from the forks. It needs com.iyensoft:parent:2.1.0 to be
+      # resolvable: either publish it, or provide a settings.xml with the private repository
+      # as the MAVEN_SETTINGS repository secret.
+      - name: Install Holon 12.0.0 from forks
+        env:
+          MAVEN_SETTINGS: ${{ secrets.MAVEN_SETTINGS }}
+        run: |
+          if [ -n "$MAVEN_SETTINGS" ]; then
+            printf '%s' "$MAVEN_SETTINGS" > "$RUNNER_TEMP/settings.xml"
+            export MAVEN_SETTINGS="$RUNNER_TEMP/settings.xml"
+          fi
+          ./tools/build-holon-forks.sh
+
+      - name: Build and test
+        run: mvn -B -ntp verify

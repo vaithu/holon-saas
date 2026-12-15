@@ -142,6 +142,7 @@ class TenantInvitationAutoConfigurationTest {
         @Bean
         TenantUserService tenantUserService() {
             TenantUserService mock = mock(TenantUserService.class);
+            when(mock.findByEmail(anyString(), anyString())).thenReturn(Optional.empty());
             when(mock.invite(anyString(), anyString(), anyString(), any(TenantRole.class)))
                     .thenAnswer(inv -> TenantUser.builder(inv.getArgument(1), inv.getArgument(0), inv.getArgument(2))
                             .role(inv.getArgument(3)).build());

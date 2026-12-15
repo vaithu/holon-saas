@@ -8,7 +8,11 @@ import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.TenantUserRoleResolver.ResolvedTenantUserRole;
 import com.holonplatform.multitenant.permissions.RolePermissions;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
+import com.holonplatform.multitenant.permissions.view.SystemDefaultPermissionRegistry;
+import com.holonplatform.multitenant.permissions.view.SystemRole;
 import com.holonplatform.multitenant.permissions.view.TenantRoleManagementService;
+import com.holonplatform.multitenant.permissions.view.internal.DefaultSystemDefaultPermissionRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -35,30 +39,30 @@ import java.util.stream.Collectors;
  *   <li><strong>Virtual Thread safe:</strong> No ThreadLocal memory leaks</li>
  * </ul>
  *
- * <h2>Performance Notes</h2>
- * <p>With Java 25 Virtual Threads:</p>
- * <ul>
- *   <li>1M concurrent requests = ~8GB memory (vs 1TB with platform threads)</li>
- *   <li>Cache miss penalty: ~1-2 microseconds (VT context switch)</li>
- *   <li>Can safely handle 100k+ concurrent permission checks</li>
- *   <li>Expected cache hit rate: >99% (same user checked multiple times per request)</li>
- * </ul>
- *
  * <h2>Unified key format — bridging the view/action permission matrix</h2>
  * <p>This module exposes two ways to describe a permission: a flat, opaque key
  * (e.g. {@code "VIEW_FINANCIALS"}, granted/revoked via {@link #setPermissions}) and a
  * {@code viewId}/{@code action} pair managed through
  * {@link com.holonplatform.multitenant.permissions.view.TenantRoleManagementService} (the
  * per-tenant, per-role permission matrix backing {@code @SecuredView} /
- * {@code TenantViewAccessChecker} / {@code UIPermissionHelper}). To avoid these two stores
- * silently diverging, any permission string of the form {@code "viewId:ACTION"} passed to
- * {@link #currentUserHasPermission(String)} (and therefore to {@code @RequiresPermission})
- * is delegated to {@code TenantRoleManagementService.currentUserCanPerformAction(viewId,
- * action)} instead of being looked up in the flat permission store — so
- * {@code @RequiresPermission("customer-details:CREATE")} enforces exactly the same decision
- * as the Tenant Owner Permission Matrix UI for that view and action. Plain keys with no
- * colon (or when no {@code TenantRoleManagementService} bean is available) keep using the
- * flat permission store as before.</p>
+ * {@code TenantViewAccessChecker} / {@code UIPermissionHelper}). The bridging rule is applied
+ * consistently by <strong>both</strong> {@link #currentUserHasPermission(String)} and
+ * {@link #hasPermission(String, String, String)}:</p>
+ * <ul>
+ *   <li>a permission string of the form {@code "viewId:ACTION"} is delegated to
+ *       {@code TenantRoleManagementService.isActionPermitted(...)} for the resolved role (so
+ *       {@code @RequiresPermission("customer-details:CREATE")} enforces exactly the same decision
+ *       as the permission matrix UI);</li>
+ *   <li>keys with no colon use the flat role→permission store, honouring the {@code "*"} wildcard;</li>
+ *   <li>when no {@code TenantRoleManagementService} bean is available, a colon key falls back to the
+ *       flat store with a warning.</li>
+ * </ul>
+ *
+ * <h2>Authorization of the write surface</h2>
+ * <p>Mutators are guarded with {@code @RequiresPermission("PERMISSION_MANAGE")} and validate the
+ * caller-supplied tenant id via {@link TenantContext#requireMatchingTenant(String)}. Seeding runs
+ * under {@link com.holonplatform.multitenant.permissions.SystemPermissionContext}, never as a
+ * silent "no authentication" bypass.</p>
  */
 @Service
 @ConditionalOnBean(TenantPermissionDatastoreHelper.class)
@@ -70,6 +74,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     private final TenantPermissionDatastoreHelper datastoreHelper;
     private final TenantUserRoleResolver tenantUserRoleResolver;
     private final ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider;
+    private final SystemDefaultPermissionRegistry defaultPermissionRegistry;
 
     // ── Virtual Thread-optimized user cache ────────────────────────────────────
 
@@ -100,19 +105,46 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
 
     /**
      * Creates a new service backed by the given {@link Cache} instead of the default
-     * per-JVM Caffeine cache — e.g. to share user resolution across instances, or to tune
-     * capacity/TTL differently from the 30s/10,000-entry default.
+     * per-JVM Caffeine cache.
      */
     public VirtualThreadOptimizedTenantPermissionService(
             TenantPermissionDatastoreHelper datastoreHelper,
             TenantUserRoleResolver tenantUserRoleResolver,
             ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
             Cache userResolutionCache) {
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                userResolutionCache, new DefaultSystemDefaultPermissionRegistry());
+    }
+
+    /**
+     * Creates a new service with an explicit system-default registry and the default cache.
+     */
+    public VirtualThreadOptimizedTenantPermissionService(
+            TenantPermissionDatastoreHelper datastoreHelper,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry) {
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                defaultUserResolutionCache(), defaultPermissionRegistry);
+    }
+
+    /**
+     * Creates a new service with an explicit cache and system-default registry (used by
+     * auto-configuration so seeding follows the application's registered defaults).
+     */
+    public VirtualThreadOptimizedTenantPermissionService(
+            TenantPermissionDatastoreHelper datastoreHelper,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            Cache userResolutionCache,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.tenantUserRoleResolver = Objects.requireNonNull(tenantUserRoleResolver, "tenantUserRoleResolver must not be null");
         this.roleManagementServiceProvider = Objects.requireNonNull(
                 roleManagementServiceProvider, "roleManagementServiceProvider must not be null");
         this.userResolutionCache = Objects.requireNonNull(userResolutionCache, "userResolutionCache must not be null");
+        this.defaultPermissionRegistry = Objects.requireNonNull(defaultPermissionRegistry,
+                "defaultPermissionRegistry must not be null");
         log.info("Initialized VirtualThreadOptimizedTenantPermissionService with cache '{}'",
                 userResolutionCache.getName());
     }
@@ -131,14 +163,12 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     @Transactional(readOnly = true)
     public boolean currentUserHasPermission(String permission) {
         if (permission != null) {
-            int separator = permission.indexOf(':');
-            if (separator > 0 && separator < permission.length() - 1) {
+            String[] bridged = splitViewAction(permission);
+            if (bridged != null) {
                 TenantRoleManagementService roleManagementService = roleManagementServiceProvider.getIfAvailable();
                 if (roleManagementService != null) {
-                    String viewId = permission.substring(0, separator);
-                    String action = permission.substring(separator + 1);
                     log.trace("Delegating view/action permission '{}' to TenantRoleManagementService", permission);
-                    return roleManagementService.currentUserCanPerformAction(viewId, action);
+                    return roleManagementService.currentUserCanPerformAction(bridged[0], bridged[1]);
                 }
                 log.warn("Permission '{}' looks like a 'viewId:ACTION' key, but no "
                         + "TenantRoleManagementService bean is available — falling back to the flat "
@@ -157,6 +187,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     public Set<String> getPermissions(String tenantId, String roleName) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         return datastoreHelper.findByTenantIdAndRoleName(tenantId, roleName)
                 .stream()
@@ -170,6 +201,17 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
         Objects.requireNonNull(permission, "permission must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        String[] bridged = splitViewAction(permission);
+        if (bridged != null) {
+            TenantRoleManagementService roleManagementService = roleManagementServiceProvider.getIfAvailable();
+            if (roleManagementService != null) {
+                return roleManagementService.isActionPermitted(tenantId, roleName, bridged[0], bridged[1]);
+            }
+            log.warn("Permission '{}' looks like a 'viewId:ACTION' key, but no "
+                    + "TenantRoleManagementService bean is available — falling back to the flat store.", permission);
+        }
 
         return datastoreHelper.findByTenantIdAndRoleNameAndPermission(tenantId, roleName, "*").isPresent()
                 || datastoreHelper.findByTenantIdAndRoleNameAndPermission(tenantId, roleName, permission).isPresent();
@@ -179,6 +221,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     @Transactional(readOnly = true)
     public Map<String, Set<String>> getAllPermissions(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         return datastoreHelper.findByTenantId(tenantId)
                 .stream()
@@ -191,10 +234,27 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     @Transactional(readOnly = true)
     public List<RolePermissions> listRolePermissions(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         return getAllPermissions(tenantId).entrySet().stream()
                 .map(e -> new RolePermissions(tenantId, e.getKey(), e.getValue()))
                 .collect(Collectors.toUnmodifiableList());
+    }
+
+    /**
+     * Returns {@code [viewId, action]} when {@code permission} has the {@code "viewId:ACTION"}
+     * shape, otherwise {@code null}. Shared by every permission-check entry point so the bridge
+     * behaves identically everywhere.
+     */
+    private static String[] splitViewAction(String permission) {
+        if (permission == null) {
+            return null;
+        }
+        int separator = permission.indexOf(':');
+        if (separator > 0 && separator < permission.length() - 1) {
+            return new String[] { permission.substring(0, separator), permission.substring(separator + 1) };
+        }
+        return null;
     }
 
     // ── Virtual Thread-optimized user resolution ────────────────────────────────
@@ -225,8 +285,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
      * Checks if the given user role has the specified permission.
      *
      * <p>Checks the user's job-specific role first, falling back to the platform role.
-     * Both checks honor the wildcard {@code "*"} permission via
-     * {@link #hasPermission(String, String, String)}.
+     * Both checks honor the wildcard {@code "*"} permission and the {@code viewId:ACTION}
+     * matrix bridge via {@link #hasPermission(String, String, String)}.
      */
     private boolean hasPermission(ResolvedTenantUserRole role, String permission) {
         if (role.jobRole() != null && hasPermission(role.tenantId(), role.jobRole(), permission)) {
@@ -235,17 +295,55 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         return hasPermission(role.tenantId(), role.platformRole(), permission);
     }
 
+    // ── Cache invalidation ───────────────────────────────────────────────────────
+
+    @Override
+    public void invalidateUserCache(String tenantId, String email) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(email, "email must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        String prefix = tenantId + "|";
+        boolean evictedPrecisely = nativeCaffeineCache()
+                .map(nativeCache -> {
+                    nativeCache.asMap().keySet().stream()
+                            .filter(key -> key instanceof String s
+                                    && s.startsWith(prefix)
+                                    && s.substring(prefix.length()).equalsIgnoreCase(email))
+                            .collect(Collectors.toList())
+                            .forEach(nativeCache::invalidate);
+                    return true;
+                })
+                .orElse(false);
+        if (!evictedPrecisely) {
+            userResolutionCache.clear();
+        }
+    }
+
+    @Override
+    public void invalidateTenantCache(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        String prefix = tenantId + "|";
+        boolean evictedPrecisely = nativeCaffeineCache()
+                .map(nativeCache -> {
+                    nativeCache.asMap().keySet().stream()
+                            .filter(key -> key instanceof String s && s.startsWith(prefix))
+                            .collect(Collectors.toList())
+                            .forEach(nativeCache::invalidate);
+                    return true;
+                })
+                .orElse(false);
+        if (!evictedPrecisely) {
+            userResolutionCache.clear();
+        }
+    }
+
     // ── Monitoring & Metrics ─────────────────────────────────────────────────────
 
     /**
      * Returns cache statistics for monitoring, when {@link #userResolutionCache} is
      * Caffeine-backed (the default). Returns {@link CacheStats#empty()} for any other
-     * {@link Cache} implementation (e.g. a shared, non-Caffeine cache supplied via the
-     * 4-arg constructor), since Spring's {@link Cache} abstraction itself exposes no
-     * statistics API.
-     *
-     * Useful for tracking Virtual Thread cache performance.
-     * Example: If hit rate < 80%, may need to increase cache size
+     * {@link Cache} implementation.
      */
     public CacheStats getCacheStats() {
         return nativeCaffeineCache()
@@ -275,9 +373,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
 
     /**
      * Unwraps {@link #userResolutionCache} to the underlying Caffeine
-     * {@link com.github.benmanes.caffeine.cache.Cache}, when it is a {@link CaffeineCache}
-     * (true for the default cache, and for any Caffeine-backed {@link Cache} passed to the
-     * 4-arg constructor). Empty for any other {@link Cache} implementation.
+     * {@link com.github.benmanes.caffeine.cache.Cache}, when it is a {@link CaffeineCache}.
      */
     private Optional<com.github.benmanes.caffeine.cache.Cache<Object, Object>> nativeCaffeineCache() {
         if (userResolutionCache instanceof CaffeineCache caffeineCache) {
@@ -290,82 +386,152 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
 
     @Override
     @Transactional
+    @RequiresPermission("PERMISSION_MANAGE")
     public void setPermissions(String tenantId, String roleName, Set<String> permissions) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
         Objects.requireNonNull(permissions, "permissions must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
+        // Replace, not add: remove grants that are no longer in the requested set.
+        Set<String> existingPermissions = datastoreHelper.findByTenantIdAndRoleName(tenantId, roleName)
+                .stream()
+                .map(PermissionEntity::getPermission)
+                .collect(Collectors.toSet());
+        for (String existing : existingPermissions) {
+            if (!permissions.contains(existing)) {
+                datastoreHelper.deleteByTenantIdAndRoleNameAndPermission(tenantId, roleName, existing);
+            }
+        }
         for (String permission : permissions) {
-            datastoreHelper.findByTenantIdAndRoleNameAndPermission(tenantId, roleName, permission)
-                    .orElseGet(() -> {
-                        PermissionEntity entity = new PermissionEntity(tenantId, roleName, permission);
-                        return datastoreHelper.save(entity);
-                    });
+            if (!existingPermissions.contains(permission)) {
+                datastoreHelper.save(new PermissionEntity(tenantId, roleName, permission));
+            }
         }
 
-        log.info("Set {} permissions for role '{}' in tenant '{}'",
-                permissions.size(), roleName, tenantId);
+        invalidateTenantCache(tenantId);
+        log.info("Replaced permissions for role '{}' in tenant '{}' with {} grants",
+                roleName, tenantId, permissions.size());
     }
 
     @Override
     @Transactional
+    @RequiresPermission("PERMISSION_MANAGE")
     public void grantPermissions(String tenantId, String roleName, Set<String> permissions) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
         Objects.requireNonNull(permissions, "permissions must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         for (String permission : permissions) {
             datastoreHelper.findByTenantIdAndRoleNameAndPermission(tenantId, roleName, permission)
-                    .orElseGet(() -> {
-                        PermissionEntity entity = new PermissionEntity(tenantId, roleName, permission);
-                        return datastoreHelper.save(entity);
-                    });
+                    .orElseGet(() -> datastoreHelper.save(
+                            new PermissionEntity(tenantId, roleName, permission)));
         }
 
+        invalidateTenantCache(tenantId);
         log.info("Granted {} permissions to role '{}' in tenant '{}'",
                 permissions.size(), roleName, tenantId);
     }
 
     @Override
     @Transactional
+    @RequiresPermission("PERMISSION_MANAGE")
     public void revokePermissions(String tenantId, String roleName, Set<String> permissions) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(roleName, "roleName must not be null");
         Objects.requireNonNull(permissions, "permissions must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
 
         for (String permission : permissions) {
             datastoreHelper.deleteByTenantIdAndRoleNameAndPermission(tenantId, roleName, permission);
         }
 
+        invalidateTenantCache(tenantId);
         log.info("Revoked {} permissions from role '{}' in tenant '{}'",
                 permissions.size(), roleName, tenantId);
     }
 
     @Override
     @Transactional
+    @RequiresPermission("PERMISSION_MANAGE")
     public void clearPermissions(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         datastoreHelper.deleteByTenantId(tenantId);
-
-        // Invalidate any cached users for this tenant. Spring's Cache abstraction exposes no
-        // key-enumeration API, so this only precisely evicts per-tenant entries when the cache
-        // is Caffeine-backed (the default); for any other Cache implementation, fall back to a
-        // full clear — a safe superset (a spurious cache miss for another tenant, never stale data).
-        String prefix = tenantId + "|";
-        boolean evictedPrecisely = nativeCaffeineCache()
-                .map(native_ -> {
-                    native_.asMap().keySet().stream()
-                            .filter(key -> key instanceof String s && s.startsWith(prefix))
-                            .collect(Collectors.toList())
-                            .forEach(native_::invalidate);
-                    return true;
-                })
-                .orElse(false);
-        if (!evictedPrecisely) {
-            userResolutionCache.clear();
-        }
+        invalidateTenantCache(tenantId);
 
         log.info("Cleared all permissions for tenant '{}'", tenantId);
     }
-}
 
+    @Override
+    @Transactional
+    @RequiresPermission("PERMISSION_MANAGE")
+    public void seedDefaultPermissions(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        Map<String, Set<String>> defaults = defaultGrants();
+
+        int created = 0;
+        for (Map.Entry<String, Set<String>> roleEntry : defaults.entrySet()) {
+            String roleName = roleEntry.getKey();
+            for (String permission : roleEntry.getValue()) {
+                if (datastoreHelper.findByTenantIdAndRoleNameAndPermission(tenantId, roleName, permission).isEmpty()) {
+                    datastoreHelper.save(new PermissionEntity(tenantId, roleName, permission));
+                    created++;
+                }
+            }
+        }
+
+        invalidateTenantCache(tenantId);
+        log.info("Seeded default permissions for tenant '{}' ({} new grant(s))", tenantId, created);
+    }
+
+    /**
+     * Builds the baseline role→permission grants for a new tenant from the
+     * {@link SystemDefaultPermissionRegistry}, with the wildcard {@code "*"} guaranteed for
+     * {@code ADMIN} and {@code OWNER}.
+     */
+    private Map<String, Set<String>> defaultGrants() {
+        Map<String, Set<String>> grants = new TreeMap<>();
+        grants.computeIfAbsent(SystemRole.ADMIN, k -> new LinkedHashSet<>()).add("*");
+        grants.computeIfAbsent(SystemRole.OWNER, k -> new LinkedHashSet<>()).add("*");
+
+        Set<String> knownRoles = defaultPermissionRegistry.getKnownSystemRoles();
+        if (knownRoles != null) {
+            for (String role : knownRoles) {
+                if (role == null || role.isBlank()) {
+                    continue;
+                }
+                String normalizedRole = role.toUpperCase(Locale.ROOT).trim();
+                Map<String, Set<String>> viewDefaults =
+                        defaultPermissionRegistry.getDefaultRolePermissions(normalizedRole);
+                if (viewDefaults == null) {
+                    continue;
+                }
+                for (Map.Entry<String, Set<String>> viewEntry : viewDefaults.entrySet()) {
+                    String viewId = viewEntry.getKey();
+                    Set<String> actions = viewEntry.getValue();
+                    if (viewId == null || actions == null || actions.isEmpty()) {
+                        continue;
+                    }
+                    if ("*".equals(viewId)) {
+                        // Wildcard view defaults are represented by the flat wildcard "*".
+                        grants.computeIfAbsent(normalizedRole, k -> new LinkedHashSet<>()).add("*");
+                        continue;
+                    }
+                    for (String action : actions) {
+                        if (action == null || action.isBlank()) {
+                            continue;
+                        }
+                        String normalizedAction = action.toUpperCase(Locale.ROOT).trim();
+                        grants.computeIfAbsent(normalizedRole, k -> new LinkedHashSet<>())
+                                .add("*".equals(normalizedAction) ? viewId + ":*" : viewId + ":" + normalizedAction);
+                    }
+                }
+            }
+        }
+        return grants;
+    }
+}

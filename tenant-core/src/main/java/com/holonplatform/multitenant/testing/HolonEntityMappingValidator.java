@@ -374,17 +374,44 @@ public final class HolonEntityMappingValidator {
 	 * than an error.
 	 */
 	private static void checkMisleadingTransientAnnotations(Class<?> entityClass, List<Issue> issues) {
-		Set<String> transientMemberNames = new LinkedHashSet<>();
+		Set<String> transientFieldNames = new LinkedHashSet<>();
 		for (Field field : entityClass.getDeclaredFields()) {
 			if (hasAnnotation(field.getAnnotations(), "jakarta.persistence.Transient")) {
-				transientMemberNames.add(field.getName());
+				transientFieldNames.add(field.getName());
 			}
 		}
+		Set<String> transientMethodNames = new LinkedHashSet<>();
 		for (Method method : entityClass.getDeclaredMethods()) {
 			if (hasAnnotation(method.getAnnotations(), "jakarta.persistence.Transient")) {
-				transientMemberNames.add(method.getName());
+				transientMethodNames.add(method.getName());
 			}
 		}
+
+		// A @Transient field that a BeanPropertyPostProcessor has already excluded outright
+		// (IgnoreMode.IGNORE_PROPERTY — what TenantCoreBeanPropertyFix now does for every
+		// @Transient field) is exactly what the annotation was meant to achieve, so there is
+		// nothing for a developer to do: report it as INFO instead of WARNING.
+		BeanPropertySet<?> propertySet = null;
+		try {
+			propertySet = BeanIntrospector.get().getPropertySet(entityClass);
+		} catch (Exception ignored) {
+			// Introspection failed — fall through and keep the warning for every member.
+		}
+
+		Set<String> transientMemberNames = new LinkedHashSet<>(transientMethodNames);
+		for (String fieldName : transientFieldNames) {
+			boolean stillVisible = propertySet == null
+					|| propertySet.stream().anyMatch(p -> p.getName().equals(fieldName));
+			if (stillVisible) {
+				transientMemberNames.add(fieldName);
+			} else {
+				issues.add(new Issue(entityClass, fieldName, Severity.INFO,
+						"@Transient field that is already excluded from Holon's bean property model "
+								+ "(IgnoreMode.IGNORE_PROPERTY, applied by TenantCoreBeanPropertyFix). "
+								+ "The Datastore neither reads nor writes it — the annotation's intent holds."));
+			}
+		}
+
 		for (String name : transientMemberNames) {
 			issues.add(new Issue(entityClass, name, Severity.WARNING,
 					"@Transient does not exclude this property from Holon's Datastore write path the "

@@ -1,14 +1,39 @@
 package com.holonplatform.multitenant.limits;
 
 import java.time.Duration;
+import java.util.Optional;
 
 /**
- * Service for managing per-tenant rate limits using a sliding-window token-bucket algorithm.
+ * Service for managing per-tenant rate limits.
  *
  * <h2>Algorithm</h2>
- * <p>Each tenant + key combination owns a token bucket refilled at a fixed rate.
- * {@link #tryAcquire} atomically checks and decrements the bucket; if empty it
- * returns {@code false} (caller decides whether to reject or block).
+ * <p>Each tenant + key combination owns a token bucket refilled at a fixed continuous rate.
+ * {@link #tryAcquire} atomically refills the bucket, then tries to consume one token; if the
+ * bucket is empty it returns {@code false} (the caller decides whether to reject or wait).
+ *
+ * <p>Note that this is a <em>token bucket</em> (continuous refill, fractional tokens), not a
+ * sliding-window counter: there is no window the requests are counted in, and the limit holds at
+ * every instant rather than being averaged over a period. The Redis-backed implementation in
+ * {@code tenant-cache-redis} deliberately uses a fixed-window counter instead — see its Javadoc.
+ *
+ * <h2>Per-instance vs shared</h2>
+ * <p>The default implementation, {@code TokenBucketRateLimiter}, keeps its buckets in the local
+ * JVM. With {@code N} application instances behind a load balancer, each instance allows the
+ * configured rate independently, so a tenant can consume up to {@code N} times its quota. For a
+ * limit that holds across instances, use the Redis-backed
+ * {@code com.holonplatform.multitenant.cache.redis.ratelimit.RedisTenantRateLimiter} shipped by
+ * {@code tenant-cache-redis}, which stores the counter in Redis and is registered in place of
+ * this limiter by its auto-configuration.
+ *
+ * <h2>Unregistered keys</h2>
+ * <p>{@link #attempt(String, String)} (and therefore {@link #tryAcquire} and
+ * {@link #acquireOrThrow}) must <em>never</em> fail with an {@code IllegalArgumentException} on
+ * the request path when a key has no registered {@link LimitDefinition}: a typo in an
+ * {@code @RateLimit} key would otherwise surface as a 500 rather than as a rate-limit outcome.
+ * The default implementation treats such a key as <em>denied</em> (fail closed) and logs an
+ * error naming the key; applications that prefer to let unregistered keys through can set
+ * {@code holon.tenant.rate-limit.deny-unknown-keys=false}, which makes the request pass and logs
+ * a warning instead.
  *
  * <h2>Key naming</h2>
  * <p>Use dot-notation keys that correspond to {@link TenantLimitKeys} constants,
@@ -26,27 +51,95 @@ public interface TenantRateLimiter {
     boolean tryAcquire(String tenantId, String key);
 
     /**
+     * Attempts to acquire one permit and returns the full outcome, including the remaining
+     * tokens and the reset timestamp — the values needed for {@code X-RateLimit-*} and
+     * {@code Retry-After} response headers.
+     *
+     * <p>Never throws for an unregistered key: see the class Javadoc for the deny/allow policy.
+     *
+     * <p>The default implementation delegates to {@link #tryAcquire} and approximates the reset
+     * time with the end of the definition's window. Implementations that know better (the token
+     * bucket knows exactly when the next token appears) override it.
+     *
+     * @param tenantId the tenant; must not be null
+     * @param key      the rate-limit key; must not be null
+     * @return the acquisition outcome; never null
+     */
+    default RateLimitResult attempt(String tenantId, String key) {
+        Optional<LimitDefinition> maybeDefinition = findDefinition(key);
+        if (maybeDefinition.isEmpty()) {
+            // The implementation-specific deny/allow policy is not reachable from this default
+            // method; fail closed rather than throwing on the request path.
+            return RateLimitResult.denied(System.currentTimeMillis());
+        }
+        LimitDefinition def = maybeDefinition.get();
+        boolean allowed = tryAcquire(tenantId, key);
+        long remaining = remaining(tenantId, key);
+        long resetAt = System.currentTimeMillis() + def.window().toMillis();
+        return allowed
+                ? RateLimitResult.allowed(remaining, resetAt)
+                : RateLimitResult.denied(resetAt);
+    }
+
+    /**
      * Acquires one permit or throws {@link RateLimitExceededException}.
+     *
+     * <p>The exception carries the {@link RateLimitResult} from {@link #attempt}, so an HTTP
+     * layer can emit the {@code Retry-After} header without re-querying the limiter.
      *
      * @param tenantId  the tenant; must not be null
      * @param key       the rate-limit key; must not be null
      * @throws RateLimitExceededException if the limit is exceeded
      */
     default void acquireOrThrow(String tenantId, String key) {
-        if (!tryAcquire(tenantId, key)) {
-            LimitDefinition def = getDefinition(key);
-            throw new RateLimitExceededException(tenantId, key,
-                    def.maxRequests(), def.window().toSeconds());
+        RateLimitResult result = attempt(tenantId, key);
+        if (result.allowed()) {
+            return;
         }
+        Optional<LimitDefinition> def = findDefinition(key);
+        if (def.isPresent()) {
+            throw new RateLimitExceededException(tenantId, key,
+                    def.get().maxRequests(), def.get().window().toSeconds(), result);
+        }
+        // An unregistered key can be denied (default) or allowed by the implementation's
+        // policy. If it was denied, surface that as a rate-limit outcome, never as an
+        // IllegalArgumentException / HTTP 500.
+        throw new RateLimitExceededException(tenantId, key, 0L, 0L, result,
+                "Rate limit exceeded for tenant '" + tenantId + "' on '" + key
+                        + "': no LimitDefinition is registered for this key");
     }
 
     /**
      * Returns the {@link LimitDefinition} configured for the given key.
      *
+     * <p>This is a configuration lookup, not a request-path operation: it throws
+     * {@link IllegalArgumentException} for an unregistered key. Use {@link #attempt} (or
+     * {@link #tryAcquire}) on the request path, which applies the deny/allow policy described in
+     * the class Javadoc instead.
+     *
      * @param key the rate-limit key; must not be null
      * @return the limit definition; never null
      */
     LimitDefinition getDefinition(String key);
+
+    /**
+     * Looks up the {@link LimitDefinition} for a key without throwing.
+     *
+     * <p>Request-path code that wants to know the configured limit (for example to populate
+     * {@code X-RateLimit-Limit} headers, or to build an exception) should use this method
+     * instead of {@link #getDefinition(String)}, so that an unregistered key cannot turn into an
+     * {@code IllegalArgumentException} deep inside the request.
+     *
+     * @param key the rate-limit key; must not be null
+     * @return the definition, or {@link Optional#empty()} when the key is not registered
+     */
+    default Optional<LimitDefinition> findDefinition(String key) {
+        try {
+            return Optional.ofNullable(getDefinition(key));
+        } catch (IllegalArgumentException e) {
+            return Optional.empty();
+        }
+    }
 
     /**
      * Registers (or replaces) the limit definition for a key.
@@ -135,4 +228,3 @@ public interface TenantRateLimiter {
         }
     }
 }
-

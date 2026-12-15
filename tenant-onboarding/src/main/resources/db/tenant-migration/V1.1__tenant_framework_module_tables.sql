@@ -65,8 +65,9 @@ CREATE TABLE IF NOT EXISTS audit_entries (
     severity      VARCHAR(255)  NOT NULL,
     created_at    TIMESTAMP     NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_tenant_created ON audit_entries (tenant_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_tenant_action  ON audit_entries (tenant_id, action);
+CREATE INDEX IF NOT EXISTS idx_tenant_created  ON audit_entries (tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tenant_action   ON audit_entries (tenant_id, action);
+CREATE INDEX IF NOT EXISTS idx_tenant_severity ON audit_entries (tenant_id, severity);
 
 -- ── tenant-billing ──────────────────────────────────────────────────────
 -- Mirrors com.holonplatform.multitenant.billing.Invoice.
@@ -109,6 +110,9 @@ CREATE INDEX IF NOT EXISTS idx_tenant_billing_subscription_status ON tenant_bill
 -- Mirrors com.holonplatform.multitenant.invitations.UserInvitation
 CREATE TABLE IF NOT EXISTS user_invitation (
     token              VARCHAR(64)   NOT NULL PRIMARY KEY,
+    -- Optimistic-locking counter (UserInvitation#version, @Version): acceptance transitions
+    -- are compare-and-set, so a row that changed underneath the caller is not overwritten.
+    version            BIGINT,
     tenant_id          VARCHAR(64)   NOT NULL,
     email              VARCHAR(255)  NOT NULL,
     invited_by_user_id VARCHAR(255),

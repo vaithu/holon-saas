@@ -44,6 +44,7 @@ class AuditAspectTest {
         TenantContext.clear();
         auditService.deleteAll("acme");
         auditService.deleteAll("system");
+        auditService.clearFailureLog();
     }
 
     // ── @Audited — success path ────────────────────────────────────────────────
@@ -73,6 +74,18 @@ class AuditAspectTest {
         assertThat(auditService.count("system")).isEqualTo(1);
     }
 
+    @Test
+    @DisplayName("@Audited populates the client IP address from the configured IpAddressResolver")
+    void audited_populatesIpAddress() {
+        TenantContext.set(TenantDetails.builder("acme")
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+
+        target.doUpdate("resource-1");
+
+        AuditEntry entry = auditService.findByTenant("acme", 0, 1).get(0);
+        assertThat(entry.getIpAddress()).isEqualTo(TestConfig.CLIENT_IP);
+    }
+
     // ── @Audited — failure path ────────────────────────────────────────────────
 
     @Test
@@ -88,6 +101,22 @@ class AuditAspectTest {
         AuditEntry entry = auditService.findByTenant("acme", 0, 1).get(0);
         assertThat(entry.getSeverity()).isEqualTo(AuditSeverity.WARNING);
         assertThat(entry.getDescription()).contains("FAILED");
+    }
+
+    @Test
+    @DisplayName("success and failure entries go through different write paths (log vs logFailure)")
+    void audited_routesSuccessAndFailureWrites() {
+        TenantContext.set(TenantDetails.builder("acme")
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+
+        target.doUpdate("resource-1");
+        assertThatThrownBy(() -> target.doFailingOp()).isInstanceOf(RuntimeException.class);
+
+        // Only the failing invocation went through the independent-transaction write path.
+        assertThat(auditService.failureEntries()).hasSize(1);
+        AuditEntry failureEntry = auditService.failureEntries().get(0);
+        assertThat(failureEntry.getAction()).isEqualTo(AuditAction.DELETE);
+        assertThat(failureEntry.getSeverity()).isEqualTo(AuditSeverity.WARNING);
     }
 
     @Test
@@ -133,11 +162,27 @@ class AuditAspectTest {
     static class FakeTenantAuditService implements TenantAuditService {
 
         private final Map<String, List<AuditEntry>> entriesByTenant = new ConcurrentHashMap<>();
+        private final List<AuditEntry> failureEntries = new CopyOnWriteArrayList<>();
 
         @Override
         public void log(AuditEntry entry) {
             Objects.requireNonNull(entry, "entry must not be null");
             entriesByTenant.computeIfAbsent(entry.getTenantId(), t -> new CopyOnWriteArrayList<>()).add(entry);
+        }
+
+        @Override
+        public void logFailure(AuditEntry entry) {
+            Objects.requireNonNull(entry, "entry must not be null");
+            failureEntries.add(entry);
+            log(entry);
+        }
+
+        List<AuditEntry> failureEntries() {
+            return List.copyOf(failureEntries);
+        }
+
+        void clearFailureLog() {
+            failureEntries.clear();
         }
 
         @Override
@@ -191,6 +236,8 @@ class AuditAspectTest {
     @EnableAspectJAutoProxy
     static class TestConfig {
 
+        static final String CLIENT_IP = "203.0.113.7";
+
         @Bean
         FakeTenantAuditService tenantAuditService() {
             return new FakeTenantAuditService();
@@ -202,9 +249,14 @@ class AuditAspectTest {
         }
 
         @Bean
+        IpAddressResolver ipAddressResolver() {
+            return () -> CLIENT_IP;
+        }
+
+        @Bean
         com.holonplatform.multitenant.audit.internal.AuditAspect auditAspect(
-                TenantAuditService s, ActorResolver r) {
-            return new com.holonplatform.multitenant.audit.internal.AuditAspect(s, r);
+                TenantAuditService s, ActorResolver r, IpAddressResolver ip) {
+            return new com.holonplatform.multitenant.audit.internal.AuditAspect(s, r, ip);
         }
 
         @Bean

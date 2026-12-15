@@ -12,11 +12,15 @@ import com.holonplatform.multitenant.permissions.config.TenantPermissionAutoConf
 import com.holonplatform.multitenant.quotas.config.TenantQuotaAutoConfiguration;
 import com.holonplatform.multitenant.security.config.TenantSecurityAutoConfiguration;
 import com.holonplatform.multitenant.settings.config.TenantSettingsAutoConfiguration;
+import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.signup.config.SignupAutoConfiguration;
 import com.holonplatform.multitenant.users.config.TenantUserAutoConfiguration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 
@@ -129,6 +133,22 @@ public class HolonSaasAutoConfiguration {
                     + "the application is still running on a bounded platform-thread pool.",
                     javaFeatureVersion);
         }
+    }
+
+    /**
+     * Seeds default permissions for every newly provisioned workspace.
+     *
+     * <p>Disable with {@code holon.tenant.permissions.seed-on-onboarding=false} if the application
+     * provisions permissions itself.</p>
+     */
+    @Bean
+    @ConditionalOnBean(TenantPermissionService.class)
+    @ConditionalOnMissingBean(TenantPermissionSeedingListener.class)
+    @ConditionalOnProperty(name = "holon.tenant.permissions.seed-on-onboarding",
+            havingValue = "true", matchIfMissing = true)
+    public TenantPermissionSeedingListener tenantPermissionSeedingListener(
+            TenantPermissionService permissionService) {
+        return new TenantPermissionSeedingListener(permissionService);
     }
 
     /**

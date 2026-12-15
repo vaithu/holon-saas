@@ -1,16 +1,22 @@
 package com.holonplatform.multitenant.billing.internal;
 
+import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.billing.Invoice;
 import com.holonplatform.multitenant.billing.Subscription;
 import com.holonplatform.multitenant.billing.SubscriptionStatus;
 import com.holonplatform.multitenant.billing.TenantBillingException;
 import com.holonplatform.multitenant.billing.TenantBillingService;
+import com.holonplatform.multitenant.event.TenantPlanChangedEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -20,6 +26,27 @@ import java.util.Optional;
  *
  * <p>Persists subscription and invoice data to the relational database via
  * {@link SubscriptionDatastoreHelper} and {@link InvoiceDatastoreHelper}.
+ *
+ * <h2>Subscription lifecycle</h2>
+ * <p>Status changes are validated against
+ * {@link SubscriptionStatus#canTransitionTo(SubscriptionStatus)} and written with a
+ * compare-and-set {@code UPDATE} filtered on the status the service read
+ * ({@link SubscriptionDatastoreHelper#transition(Subscription, Subscription)}). An invalid
+ * transition, or a concurrent change that makes the read stale, raises
+ * {@link TenantBillingException} instead of writing a status the caller did not derive from the
+ * current row.
+ *
+ * <h2>Plan is a single source of truth</h2>
+ * <p>Feature and quota checks read {@link com.holonplatform.multitenant.TenantDetails#plan()},
+ * not the subscription row. {@link #changePlan(String, TenantPlan)} therefore publishes a
+ * {@link TenantPlanChangedEvent} — after the transaction commits, never before — so the module
+ * that owns the tenant record can update it and evict its cache. Without that, a tenant would
+ * be billed for one plan and authorized for another.
+ *
+ * <h2>Invoices</h2>
+ * <p>Invoice rows are append-only apart from the one legal in-place change, the transition to
+ * {@link com.holonplatform.multitenant.billing.InvoiceStatus#PAID}, which is applied as a
+ * guarded {@code UPDATE ... WHERE status <> 'PAID'} so it can never be reverted or overwritten.
  */
 @Service
 public class DatabaseTenantBillingService implements TenantBillingService {
@@ -28,105 +55,290 @@ public class DatabaseTenantBillingService implements TenantBillingService {
 
     private final SubscriptionDatastoreHelper subscriptionDatastoreHelper;
     private final InvoiceDatastoreHelper invoiceDatastoreHelper;
+    private final ApplicationEventPublisher eventPublisher;
 
+    /**
+     * Creates a service that never publishes {@link TenantPlanChangedEvent}.
+     *
+     * @deprecated use
+     *             {@link #DatabaseTenantBillingService(SubscriptionDatastoreHelper, InvoiceDatastoreHelper, ApplicationEventPublisher)};
+     *             without a publisher a plan change is invisible to feature and quota checks.
+     */
+    @Deprecated
     public DatabaseTenantBillingService(SubscriptionDatastoreHelper subscriptionDatastoreHelper,
             InvoiceDatastoreHelper invoiceDatastoreHelper) {
+        this(subscriptionDatastoreHelper, invoiceDatastoreHelper, event -> {
+            // no-op publisher: kept for source compatibility only
+        });
+    }
+
+    public DatabaseTenantBillingService(SubscriptionDatastoreHelper subscriptionDatastoreHelper,
+            InvoiceDatastoreHelper invoiceDatastoreHelper,
+            ApplicationEventPublisher eventPublisher) {
         this.subscriptionDatastoreHelper = Objects.requireNonNull(subscriptionDatastoreHelper,
                 "subscriptionDatastoreHelper must not be null");
         this.invoiceDatastoreHelper = Objects.requireNonNull(invoiceDatastoreHelper,
                 "invoiceDatastoreHelper must not be null");
+        this.eventPublisher = Objects.requireNonNull(eventPublisher,
+                "eventPublisher must not be null");
     }
 
     // ── Subscription CRUD ─────────────────────────────────────────────────────
 
+    /**
+     * Creates the subscription for a tenant.
+     *
+     * <p>Deliberately not an upsert: saving over an existing subscription is exactly how a stale
+     * read would overwrite a concurrent change, and how a cancelled subscription would be
+     * resurrected. Re-saving the identical subscription is a no-op; saving a <em>different</em>
+     * one over an existing row is refused — use {@link #changePlan}, {@link #cancel} or
+     * {@link #expire}.
+     */
     @Override
     @Transactional
     public Subscription save(Subscription subscription) {
         Objects.requireNonNull(subscription, "subscription must not be null");
-        subscriptionDatastoreHelper.save(subscription);
-        log.info("Saved subscription for tenant '{}': plan={}, status={}",
-                subscription.tenantId(), subscription.plan(), subscription.status());
-        return subscription;
+        String tenantId = subscription.tenantId();
+        TenantContext.requireMatchingTenant(tenantId);
+
+        Optional<Subscription> existing = subscriptionDatastoreHelper.findByTenantId(tenantId);
+        if (existing.isPresent()) {
+            Subscription current = existing.get();
+            if (current.equals(subscription)) {
+                log.debug("Subscription for tenant '{}' is unchanged", tenantId);
+                return current;
+            }
+            throw new TenantBillingException(tenantId,
+                    "A subscription already exists for tenant '" + tenantId + "' (status "
+                            + current.status() + "); use changePlan/cancel/expire instead of "
+                            + "overwriting it");
+        }
+
+        Subscription stored = subscriptionDatastoreHelper.insert(subscription);
+        log.info("Created subscription for tenant '{}': plan={}, status={}",
+                tenantId, subscription.plan(), subscription.status());
+        return stored;
     }
 
     @Override
     @Transactional(readOnly = true)
     public Optional<Subscription> findByTenant(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         return subscriptionDatastoreHelper.findByTenantId(tenantId);
     }
 
+    /**
+     * Moves a live subscription to another plan.
+     *
+     * <p>The status is <em>preserved</em>: a plan change does not activate a trial, a past-due
+     * subscription, or a cancelled one. A {@link SubscriptionStatus#CANCELLED} or
+     * {@link SubscriptionStatus#EXPIRED} subscription is refused outright — that is a
+     * resurrection, not a plan change.
+     *
+     * <p>On success a {@link TenantPlanChangedEvent} is published after commit.
+     */
     @Override
     @Transactional
     public Subscription changePlan(String tenantId, TenantPlan newPlan) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(newPlan, "newPlan must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
         Subscription current = require(tenantId);
-        Subscription updated = current.withPlan(newPlan, SubscriptionStatus.ACTIVE);
-        subscriptionDatastoreHelper.save(updated);
-        log.info("Changed plan for tenant '{}' to {}", tenantId, newPlan);
+        if (!current.status().canChangePlan()) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot change the plan of a " + current.status() + " subscription for tenant '"
+                            + tenantId + "': the subscription is no longer active. Create a new "
+                            + "subscription instead.");
+        }
+        if (current.plan() == newPlan) {
+            log.debug("Tenant '{}' is already on plan {}", tenantId, newPlan);
+            return current;
+        }
+
+        Subscription updated = current.withPlan(newPlan);
+        applyTransition(current, updated, "plan change");
+
+        publishPlanChangedAfterCommit(tenantId, current.plan(), newPlan);
+        log.info("Changed plan for tenant '{}' from {} to {} (status unchanged: {})",
+                tenantId, current.plan(), newPlan, updated.status());
         return updated;
     }
 
+    /**
+     * Cancels the subscription, recording {@code cancelledAt}.
+     *
+     * <p>Idempotent: cancelling an already cancelled subscription returns it untouched, so the
+     * original cancellation timestamp is preserved. An already expired subscription is refused.
+     */
     @Override
     @Transactional
     public Subscription cancel(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
         Subscription current = require(tenantId);
-        Subscription updated = current.withStatus(SubscriptionStatus.CANCELLED);
-        subscriptionDatastoreHelper.save(updated);
-        log.info("Cancelled subscription for tenant '{}'", tenantId);
+        if (current.status() == SubscriptionStatus.CANCELLED) {
+            log.debug("Subscription for tenant '{}' is already cancelled", tenantId);
+            return current;
+        }
+        if (!current.status().canTransitionTo(SubscriptionStatus.CANCELLED)) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot cancel a " + current.status() + " subscription for tenant '"
+                            + tenantId + "'");
+        }
+
+        Instant now = Instant.now();
+        Subscription updated = current.withStatus(SubscriptionStatus.CANCELLED,
+                current.cancelledAt() != null ? current.cancelledAt() : now);
+        applyTransition(current, updated, "cancellation");
+        log.info("Cancelled subscription for tenant '{}' at {}", tenantId, updated.cancelledAt());
         return updated;
     }
 
+    /**
+     * Expires the subscription.
+     *
+     * <p>Idempotent: expiring an already expired subscription returns it untouched.
+     * {@link SubscriptionStatus#EXPIRED} is terminal — nothing in this service can move a
+     * subscription out of it.
+     */
     @Override
     @Transactional
     public Subscription expire(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
         Subscription current = require(tenantId);
+        if (current.status() == SubscriptionStatus.EXPIRED) {
+            log.debug("Subscription for tenant '{}' is already expired", tenantId);
+            return current;
+        }
+        if (!current.status().canTransitionTo(SubscriptionStatus.EXPIRED)) {
+            throw new TenantBillingException(tenantId,
+                    "Cannot expire a " + current.status() + " subscription for tenant '"
+                            + tenantId + "'");
+        }
+
         Subscription updated = current.withStatus(SubscriptionStatus.EXPIRED);
-        subscriptionDatastoreHelper.save(updated);
+        applyTransition(current, updated, "expiry");
         log.info("Expired subscription for tenant '{}'", tenantId);
         return updated;
     }
 
     // ── Invoice tracking ──────────────────────────────────────────────────────
 
+    /**
+     * Records an invoice, idempotently.
+     *
+     * <ul>
+     *   <li>When an invoice with the same {@code externalRef} already exists it is treated as the
+     *       same invoice — a payment provider replaying a callback cannot create a second row.</li>
+     *   <li>When an invoice with the same {@code invoiceId} already exists, an identical copy is
+     *       a no-op replay; a copy that carries the transition to PAID settles it through the
+     *       guarded update; anything else is refused, because an already issued invoice must not
+     *       be rewritten.</li>
+     *   <li>A {@link com.holonplatform.multitenant.billing.InvoiceStatus#PAID} invoice is final:
+     *       a stale OPEN copy cannot revert it.</li>
+     * </ul>
+     */
     @Override
     @Transactional
     public Invoice saveInvoice(Invoice invoice) {
         Objects.requireNonNull(invoice, "invoice must not be null");
-        invoiceDatastoreHelper.save(invoice);
+        TenantContext.requireMatchingTenant(invoice.tenantId());
+
+        if (hasText(invoice.externalRef())) {
+            Optional<Invoice> byReference = invoiceDatastoreHelper.findByExternalRef(invoice.externalRef());
+            if (byReference.isPresent()) {
+                Invoice existing = byReference.get();
+                requireSameTenant(existing, invoice.tenantId(), "external reference '" + invoice.externalRef() + "'");
+                return reconcile(existing, invoice, true);
+            }
+        }
+
+        Optional<Invoice> byId = invoiceDatastoreHelper.findById(invoice.invoiceId());
+        if (byId.isPresent()) {
+            Invoice existing = byId.get();
+            requireSameTenant(existing, invoice.tenantId(), "invoice id '" + invoice.invoiceId() + "'");
+            return reconcile(existing, invoice, false);
+        }
+
+        Invoice stored = invoiceDatastoreHelper.insert(invoice);
         log.info("Saved invoice '{}' for tenant '{}'", invoice.invoiceId(), invoice.tenantId());
-        return invoice;
+        return stored;
     }
 
+    /**
+     * Settles an invoice through the guarded, monotonic transition to
+     * {@link com.holonplatform.multitenant.billing.InvoiceStatus#PAID}.
+     *
+     * @param tenantId  the tenant; must not be null
+     * @param invoiceId the invoice to settle; must not be null
+     * @param paidAt    when the payment was recorded; {@code now} when null
+     * @return the settled invoice
+     * @throws TenantBillingException when the invoice does not exist or belongs to another tenant
+     */
+    @Override
+    @Transactional
+    public Invoice markInvoicePaid(String tenantId, String invoiceId, Instant paidAt) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+
+        Invoice existing = invoiceDatastoreHelper.findById(invoiceId)
+                .orElseThrow(() -> new TenantBillingException(tenantId,
+                        "No invoice '" + invoiceId + "' found for tenant '" + tenantId + "'"));
+        requireSameTenant(existing, tenantId, "invoice id '" + invoiceId + "'");
+
+        if (existing.isPaid()) {
+            // Monotonic: already settled, keep the original paidAt.
+            return existing;
+        }
+        return settle(existing, paidAt != null ? paidAt : Instant.now());
+    }
+
+    /**
+     * Returns a page of invoices, newest first, with the pagination applied in the query.
+     */
     @Override
     @Transactional(readOnly = true)
     public List<Invoice> findInvoices(String tenantId, int offset, int limit) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
-        return invoiceDatastoreHelper.findByTenant(tenantId).stream()
-                .skip(offset)
-                .limit(limit)
-                .toList();
+        TenantContext.requireMatchingTenant(tenantId);
+        if (offset < 0) {
+            throw new IllegalArgumentException("offset must not be negative");
+        }
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be greater than zero");
+        }
+        return invoiceDatastoreHelper.findByTenant(tenantId, offset, limit);
     }
 
     @Override
     @Transactional(readOnly = true)
     public long countInvoices(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
         return invoiceDatastoreHelper.countByTenant(tenantId);
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
 
+    /**
+     * Removes all billing data for a tenant with bulk deletes.
+     */
     @Override
     @Transactional
     public void deleteAll(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
-        subscriptionDatastoreHelper.deleteByTenantId(tenantId);
-        invoiceDatastoreHelper.deleteByTenantId(tenantId);
-        log.info("Deleted all billing data for tenant '{}'", tenantId);
+        TenantContext.requireMatchingTenant(tenantId);
+
+        long subscriptions = subscriptionDatastoreHelper.deleteByTenantId(tenantId);
+        long invoices = invoiceDatastoreHelper.deleteByTenantId(tenantId);
+        log.info("Deleted {} subscription(s) and {} invoice(s) for tenant '{}'",
+                subscriptions, invoices, tenantId);
     }
 
     // ── Internal ──────────────────────────────────────────────────────────────
@@ -135,5 +347,102 @@ public class DatabaseTenantBillingService implements TenantBillingService {
         return subscriptionDatastoreHelper.findByTenantId(tenantId)
                 .orElseThrow(() -> new TenantBillingException(tenantId,
                         "No subscription found for tenant: " + tenantId));
+    }
+
+    /**
+     * Writes a validated status transition with a compare-and-set update and fails loudly when
+     * the row changed underneath.
+     */
+    private void applyTransition(Subscription current, Subscription desired, String operation) {
+        long affected = subscriptionDatastoreHelper.transition(current, desired);
+        if (affected == 0) {
+            throw new TenantBillingException(current.tenantId(),
+                    "Concurrent modification detected during " + operation + " for tenant '"
+                            + current.tenantId() + "': the subscription is no longer in status "
+                            + current.status() + "; reload and retry");
+        }
+    }
+
+    /**
+     * Reconciles an already stored invoice with a submitted copy, applying the idempotency and
+     * monotonicity rules documented on {@link #saveInvoice(Invoice)}.
+     */
+    private Invoice reconcile(Invoice existing, Invoice submitted, boolean matchedByExternalRef) {
+        if (existing.equals(submitted)) {
+            return existing; // idempotent replay
+        }
+        if (existing.isPaid()) {
+            if (!submitted.isPaid()) {
+                throw new TenantBillingException(existing.tenantId(),
+                        "Invoice '" + existing.invoiceId() + "' is already PAID and cannot revert to "
+                                + submitted.status());
+            }
+            return existing; // second confirmation of the same payment — keep the first paidAt
+        }
+        if (submitted.isPaid()) {
+            return settle(existing, submitted.paidAt() != null ? submitted.paidAt() : Instant.now());
+        }
+        if (matchedByExternalRef) {
+            // The billing system's reference identifies one invoice; a replayed callback for the
+            // same reference is the same invoice, whatever local id the replay carries.
+            log.debug("Invoice '{}' already recorded under external reference '{}'",
+                    existing.invoiceId(), existing.externalRef());
+            return existing;
+        }
+        throw new TenantBillingException(existing.tenantId(),
+                "Invoice '" + existing.invoiceId() + "' already exists and differs from the submitted "
+                        + "copy; issued invoices are append-only until they are paid");
+    }
+
+    /**
+     * Applies the guarded PAID transition.
+     */
+    private Invoice settle(Invoice existing, Instant paidAt) {
+        long affected = invoiceDatastoreHelper.markPaid(existing.invoiceId(), paidAt);
+        if (affected == 0) {
+            // Someone else settled it between the read and the update — return their result.
+            Invoice settled = invoiceDatastoreHelper.findById(existing.invoiceId()).orElse(existing);
+            if (settled.isPaid()) {
+                log.debug("Invoice '{}' was settled concurrently", existing.invoiceId());
+                return settled;
+            }
+            throw new TenantBillingException(existing.tenantId(),
+                    "Could not mark invoice '" + existing.invoiceId()
+                            + "' as paid (concurrent modification)");
+        }
+        Invoice paid = existing.markPaid(paidAt);
+        log.info("Invoice '{}' for tenant '{}' marked PAID", paid.invoiceId(), paid.tenantId());
+        return paid;
+    }
+
+    private void requireSameTenant(Invoice invoice, String tenantId, String what) {
+        if (!invoice.tenantId().equals(tenantId)) {
+            throw new TenantBillingException(tenantId,
+                    what + " belongs to another tenant; refusing to touch it");
+        }
+    }
+
+    /**
+     * Publishes {@link TenantPlanChangedEvent} once the surrounding transaction has committed,
+     * so listeners never react to (or update the tenant record for) a plan change that rolls
+     * back.
+     */
+    private void publishPlanChangedAfterCommit(String tenantId, TenantPlan previousPlan, TenantPlan newPlan) {
+        TenantPlanChangedEvent event =
+                new TenantPlanChangedEvent(this, tenantId, previousPlan, newPlan);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    eventPublisher.publishEvent(event);
+                }
+            });
+        } else {
+            eventPublisher.publishEvent(event);
+        }
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 }

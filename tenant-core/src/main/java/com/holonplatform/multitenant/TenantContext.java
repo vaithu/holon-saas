@@ -20,7 +20,8 @@ import java.util.Optional;
  *   <li>The {@link com.holonplatform.multitenant.filter.TenantContextFilter}
  *       calls {@link #set(TenantDetails)} at the beginning of every HTTP request.</li>
  *   <li>Service / UI code calls {@link #get()} or {@link #require()} to read the current tenant.</li>
- *   <li>The filter always calls {@link #clear()} in a {@code finally} block to prevent leaks.</li>
+ *   <li>The filter calls {@link #clear()} in a {@code finally} block when the request is not
+ *       async-started (an async dispatch re-binds the tenant from a request attribute).</li>
  * </ol>
  *
  * <h2>Virtual Thread Usage Pattern</h2>
@@ -144,6 +145,95 @@ public final class TenantContext {
 	public static String peekTenantId() {
 		TenantDetails tenant = CONTEXT.get();
 		return (tenant != null) ? tenant.tenantId() : null;
+	}
+
+	// -------------------------------------------------------------------------
+	// Cross-tenant guard
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Verifies that a caller-supplied tenant id matches the tenant bound to the current thread.
+	 *
+	 * <p>Tenant-scoped services must call this before using a {@code tenantId} argument to filter
+	 * or address data: the argument is only a filter value, so without this check a caller can
+	 * reach another tenant's rows simply by passing a different id.</p>
+	 *
+	 * <ul>
+	 *   <li>A tenant is bound and the id matches — returns normally.</li>
+	 *   <li>A tenant is bound and the id differs (or is {@code null}) — throws
+	 *       {@link com.holonplatform.multitenant.exception.TenantMismatchException}.</li>
+	 *   <li>No tenant is bound — returns normally. Platform and background code binds the context
+	 *       explicitly with {@link TenantContextTemplate}; there is nothing to compare against,
+	 *       and failing here would break legitimate platform-scope callers.</li>
+	 * </ul>
+	 *
+	 * @param tenantId the tenant id supplied by the caller
+	 * @throws com.holonplatform.multitenant.exception.TenantMismatchException if a tenant is bound
+	 *         and {@code tenantId} does not match it
+	 */
+	public static void requireMatchingTenant(String tenantId) {
+		String bound = peekTenantId();
+		if (bound == null) {
+			return;
+		}
+		if (tenantId == null || !bound.equals(tenantId)) {
+			throw new com.holonplatform.multitenant.exception.TenantMismatchException(tenantId, bound);
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Platform scope
+	// -------------------------------------------------------------------------
+
+	private static final ThreadLocal<Boolean> PLATFORM_SCOPE = new ThreadLocal<>();
+
+	/**
+	 * Returns {@code true} while the current thread is inside {@link #runInPlatformScope(Runnable)}
+	 * or {@link #callInPlatformScope(java.util.function.Supplier)}.
+	 *
+	 * <p>The tenant-aware DataSource uses this marker to decide whether a request for a connection
+	 * with no tenant bound is legitimate platform-schema access (sign-up, onboarding, tenant
+	 * administration) or a lost tenant context, which must fail instead of silently reading the
+	 * platform schema.</p>
+	 */
+	public static boolean isPlatformScope() {
+		return Boolean.TRUE.equals(PLATFORM_SCOPE.get());
+	}
+
+	/**
+	 * Runs {@code action} in platform scope: the marker is set for the duration of the call and
+	 * the previous state is restored afterwards, so nesting is safe.
+	 */
+	public static void runInPlatformScope(Runnable action) {
+		Boolean previous = PLATFORM_SCOPE.get();
+		PLATFORM_SCOPE.set(Boolean.TRUE);
+		try {
+			action.run();
+		} finally {
+			if (previous == null) {
+				PLATFORM_SCOPE.remove();
+			} else {
+				PLATFORM_SCOPE.set(previous);
+			}
+		}
+	}
+
+	/**
+	 * Calls {@code action} in platform scope and returns its result. See
+	 * {@link #runInPlatformScope(Runnable)}.
+	 */
+	public static <T> T callInPlatformScope(java.util.function.Supplier<T> action) {
+		Boolean previous = PLATFORM_SCOPE.get();
+		PLATFORM_SCOPE.set(Boolean.TRUE);
+		try {
+			return action.get();
+		} finally {
+			if (previous == null) {
+				PLATFORM_SCOPE.remove();
+			} else {
+				PLATFORM_SCOPE.set(previous);
+			}
+		}
 	}
 }
 

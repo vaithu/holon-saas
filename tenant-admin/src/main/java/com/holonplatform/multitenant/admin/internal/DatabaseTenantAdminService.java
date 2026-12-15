@@ -1,18 +1,28 @@
 package com.holonplatform.multitenant.admin.internal;
 
 import com.holonplatform.multitenant.CachingTenantDetailsLoader;
+import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
+import com.holonplatform.multitenant.admin.service.TenantDataPurger;
+import com.holonplatform.multitenant.event.TenantStatusChangedEvent;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Holon Datastore-backed {@link TenantAdminService} implementation.
@@ -23,108 +33,231 @@ import java.util.Optional;
  * seed any sample data — production deployments start with an empty tenant table. A Holon
  * {@code Datastore} bean (e.g. via {@code holon-datastore-jpa}) must be configured for this
  * implementation to be usable.
+ *
+ * <h2>Authorization</h2>
+ * <p>This is a platform-level service: every public method calls
+ * {@link TenantAdminAuthorizer#authorize(String)} before reading or mutating the control-plane
+ * tenant registry. The default authorizer is a fail-closed Spring Security check configured by
+ * {@code holon.tenant.admin.required-role} (default {@code PLATFORM_ADMIN}).</p>
+ *
+ * <h2>Platform scope, and why the transaction is started inside it</h2>
+ * <p>The {@code tenant} table lives in the platform schema, and tenant-data routes fail closed
+ * when neither a tenant nor a platform scope is active. Every write here therefore runs inside
+ * {@link TenantContext#callInPlatformScope(java.util.function.Supplier)}.
+ *
+ * <p>The transaction is started <em>inside</em> that scope rather than by a plain
+ * {@code @Transactional} annotation on the method. A JPA transaction acquires its JDBC connection
+ * when it <em>begins</em> — which for an annotated method is at the proxy, before the method body
+ * runs — so an annotation combined with an in-body platform scope would ask the router for a
+ * connection while no scope was active yet and fail with
+ * {@code CannotCreateTransactionException ... No tenant context bound}. Starting the transaction
+ * programmatically, after the scope is active, makes {@code TenantAdminService} usable as-is:
+ * callers do not have to know about any of this.</p>
+ *
+ * <h2>Lifecycle</h2>
+ * <ul>
+ *   <li>{@link #suspend(String)} / {@link #activate(String)} persist the new status, then — after
+ *       the transaction commits — evict cached tenant details and publish a
+ *       {@link TenantStatusChangedEvent}. Nothing observers depend on is visible before commit.</li>
+ *   <li>{@link #delete(String)} requires the tenant to already be in
+ *       {@link TenantStatus#DELETED} state. It removes only the tenant registry row; data owned by
+ *       other modules must be purged by {@link TenantDataPurger} beans (the status event is also
+ *       published after commit). Without a purger, a tenant created again with the same id would
+ *       inherit the previous tenant's rows.</li>
+ * </ul>
  */
 @Service
 public class DatabaseTenantAdminService implements TenantAdminService {
 
+    private static final Logger log = LoggerFactory.getLogger(DatabaseTenantAdminService.class);
+
     private final TenantDetailsDatastoreHelper datastoreHelper;
     private final Optional<TenantDetailsLoader> tenantDetailsLoader;
+    private final TenantAdminAuthorizer authorizer;
+    private final ApplicationEventPublisher eventPublisher;
+    private final List<TenantDataPurger> purgers;
+    /** {@code null} when no transaction manager was supplied (unit tests): writes then run unwrapped. */
+    private final TransactionTemplate transactionTemplate;
 
+    /**
+     * Backwards-compatible constructor.
+     *
+     * @deprecated Use the full constructor so the configured authorizer, event publisher and
+     *             purge participants are supplied; this constructor uses the default Spring
+     *             Security authorizer and an in-process no-op event publisher.
+     */
+    @Deprecated
     public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
             Optional<TenantDetailsLoader> tenantDetailsLoader) {
+        this(datastoreHelper, tenantDetailsLoader,
+                new SpringSecurityTenantAdminAuthorizer(),
+                event -> { },
+                List.of(),
+                null);
+    }
+
+    public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
+            Optional<TenantDetailsLoader> tenantDetailsLoader,
+            TenantAdminAuthorizer authorizer,
+            ApplicationEventPublisher eventPublisher,
+            List<TenantDataPurger> purgers) {
+        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers, null);
+    }
+
+    /**
+     * Full constructor.
+     *
+     * @param transactionManager used to run every write in a transaction that begins
+     *                           <em>after</em> platform scope is active; {@code null} (unit tests,
+     *                           or a context without JPA) runs the writes unwrapped
+     */
+    public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
+            Optional<TenantDetailsLoader> tenantDetailsLoader,
+            TenantAdminAuthorizer authorizer,
+            ApplicationEventPublisher eventPublisher,
+            List<TenantDataPurger> purgers,
+            PlatformTransactionManager transactionManager) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
-        this.tenantDetailsLoader = tenantDetailsLoader;
+        this.tenantDetailsLoader = Objects.requireNonNull(tenantDetailsLoader, "tenantDetailsLoader must not be null");
+        this.authorizer = Objects.requireNonNull(authorizer, "authorizer must not be null");
+        this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
+        this.purgers = purgers != null ? List.copyOf(purgers) : List.of();
+        this.transactionTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
     }
 
     @Override
     public List<TenantDetails> findAll() {
-        return sortedByNameOrTenantId(datastoreHelper.findAll());
+        authorizer.authorize("findAll");
+        return TenantContext.callInPlatformScope(datastoreHelper::findAll);
     }
 
     @Override
     public List<TenantDetails> search(String searchTerm) {
-        if (searchTerm == null || searchTerm.isBlank()) {
-            return findAll();
-        }
-        return sortedByNameOrTenantId(datastoreHelper.search(searchTerm));
+        authorizer.authorize("search");
+        return TenantContext.callInPlatformScope(() ->
+                searchTerm == null || searchTerm.isBlank()
+                        ? datastoreHelper.findAll()
+                        : datastoreHelper.search(searchTerm));
     }
 
     @Override
     public Optional<TenantDetails> findById(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
-        return datastoreHelper.findById(tenantId);
+        authorizer.authorize("findById");
+        return TenantContext.callInPlatformScope(() -> datastoreHelper.findById(tenantId));
     }
 
     @Override
-    @Transactional
     public TenantDetails save(TenantDetails tenant) {
         Objects.requireNonNull(tenant, "tenant must not be null");
-        TenantDetails saved = datastoreHelper.save(tenant);
-        invalidateCache(saved.tenantId());
-        return saved;
+        authorizer.authorize("save");
+        return inPlatformTransaction(() -> {
+            TenantDetails saved = datastoreHelper.save(tenant);
+            afterCommit(() -> invalidateCache(saved.tenantId()));
+            return saved;
+        });
     }
 
     @Override
-    @Transactional
     public void delete(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
-        datastoreHelper.delete(tenantId);
-        invalidateCache(tenantId);
+        authorizer.authorize("delete");
+        inPlatformTransaction(() -> {
+            Optional<TenantDetails> existing = datastoreHelper.findById(tenantId);
+            if (existing.isEmpty()) {
+                afterCommit(() -> invalidateCache(tenantId));
+                return;
+            }
+            TenantDetails tenant = existing.get();
+            if (tenant.status() != TenantStatus.DELETED) {
+                throw new IllegalStateException("Tenant '" + tenantId
+                        + "' must be in DELETED status before it can be removed (current status: "
+                        + tenant.status() + ")");
+            }
+            datastoreHelper.delete(tenantId);
+            afterCommit(() -> {
+                invalidateCache(tenantId);
+                publishStatusChanged(tenantId, TenantStatus.DELETED, TenantStatus.DELETED);
+                purgeData(tenantId);
+            });
+        });
     }
 
     @Override
-    @Transactional
     public TenantDetails suspend(String tenantId) {
-        TenantDetails existing = require(tenantId);
-        TenantDetails suspended = existing.toBuilder().status(TenantStatus.SUSPENDED).build();
-        TenantDetails saved = datastoreHelper.save(suspended);
-        invalidateCache(tenantId);
-        return saved;
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        authorizer.authorize("suspend");
+        return inPlatformTransaction(() -> {
+            TenantDetails existing = requireInternal(tenantId);
+            TenantDetails suspended = existing.toBuilder().status(TenantStatus.SUSPENDED).build();
+            TenantDetails saved = datastoreHelper.save(suspended);
+            afterCommit(() -> {
+                invalidateCache(tenantId);
+                if (existing.status() != TenantStatus.SUSPENDED) {
+                    publishStatusChanged(tenantId, existing.status(), TenantStatus.SUSPENDED);
+                }
+            });
+            return saved;
+        });
     }
 
     @Override
-    @Transactional
     public TenantDetails activate(String tenantId) {
-        TenantDetails existing = require(tenantId);
-        TenantDetails activated = existing.toBuilder().status(TenantStatus.ACTIVE).build();
-        TenantDetails saved = datastoreHelper.save(activated);
-        invalidateCache(tenantId);
-        return saved;
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        authorizer.authorize("activate");
+        return inPlatformTransaction(() -> {
+            TenantDetails existing = requireInternal(tenantId);
+            TenantDetails activated = existing.toBuilder().status(TenantStatus.ACTIVE).build();
+            TenantDetails saved = datastoreHelper.save(activated);
+            afterCommit(() -> {
+                invalidateCache(tenantId);
+                if (existing.status() != TenantStatus.ACTIVE) {
+                    publishStatusChanged(tenantId, existing.status(), TenantStatus.ACTIVE);
+                }
+            });
+            return saved;
+        });
     }
 
     @Override
     public long countAll() {
-        return datastoreHelper.count();
+        authorizer.authorize("countAll");
+        return TenantContext.callInPlatformScope(datastoreHelper::count);
     }
 
     @Override
     public long countByStatus(TenantStatus status) {
         Objects.requireNonNull(status, "status must not be null");
-        return datastoreHelper.countByStatus(status);
+        authorizer.authorize("countByStatus");
+        return TenantContext.callInPlatformScope(() -> datastoreHelper.countByStatus(status));
     }
 
     @Override
     public long countByPlan(TenantPlan plan) {
         Objects.requireNonNull(plan, "plan must not be null");
-        return datastoreHelper.countByPlan(plan);
+        authorizer.authorize("countByPlan");
+        return TenantContext.callInPlatformScope(() -> datastoreHelper.countByPlan(plan));
     }
 
     @Override
     public List<TenantDetails> findSlice(int offset, int limit, String searchTerm) {
-        return datastoreHelper.findSlice(offset, limit, searchTerm);
+        validatePagination(offset, limit);
+        authorizer.authorize("findSlice");
+        return TenantContext.callInPlatformScope(() -> datastoreHelper.findSlice(offset, limit, searchTerm));
     }
 
     @Override
     public long count(String searchTerm) {
-        return datastoreHelper.count(searchTerm);
+        authorizer.authorize("count");
+        return TenantContext.callInPlatformScope(() -> datastoreHelper.count(searchTerm));
     }
 
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
-    private TenantDetails require(String tenantId) {
-        return findById(tenantId)
+    private TenantDetails requireInternal(String tenantId) {
+        return datastoreHelper.findById(tenantId)
                 .orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
     }
 
@@ -139,9 +272,67 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                 .ifPresent(cache -> cache.invalidate(tenantId));
     }
 
-    private static List<TenantDetails> sortedByNameOrTenantId(List<TenantDetails> tenants) {
-        return tenants.stream()
-                .sorted(Comparator.comparing(t -> t.name() != null ? t.name() : t.tenantId()))
-                .toList();
+    private void publishStatusChanged(String tenantId, TenantStatus previous, TenantStatus next) {
+        try {
+            eventPublisher.publishEvent(new TenantStatusChangedEvent(this, tenantId, previous, next));
+        } catch (RuntimeException e) {
+            log.error("Failed to publish TenantStatusChangedEvent for tenant '{}' ({} -> {})",
+                    tenantId, previous, next, e);
+        }
+    }
+
+    private void purgeData(String tenantId) {
+        for (TenantDataPurger purger : purgers) {
+            try {
+                purger.purge(tenantId);
+            } catch (RuntimeException e) {
+                log.error("TenantDataPurger '{}' failed to purge data for tenant '{}'",
+                        purger.getClass().getName(), tenantId, e);
+            }
+        }
+    }
+
+    /**
+     * Runs {@code action} in platform scope, in a transaction that begins <em>after</em> the scope
+     * is active — see the class Javadoc for why an {@code @Transactional} annotation is not
+     * enough here. Without a transaction manager the action simply runs in platform scope.
+     */
+    private <T> T inPlatformTransaction(Supplier<T> action) {
+        return TenantContext.callInPlatformScope(() -> transactionTemplate != null
+                ? transactionTemplate.execute(status -> action.get())
+                : action.get());
+    }
+
+    private void inPlatformTransaction(Runnable action) {
+        inPlatformTransaction(() -> {
+            action.run();
+            return null;
+        });
+    }
+
+    /**
+     * Runs the action after the surrounding transaction commits, or immediately when no
+     * transaction synchronization is active (unit tests / non-transactional callers).
+     */
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
+    }
+
+    private static void validatePagination(int offset, int limit) {
+        if (offset < 0) {
+            throw new IllegalArgumentException("offset must not be negative");
+        }
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit must be greater than zero");
+        }
     }
 }

@@ -77,6 +77,7 @@ public class TenantSecurityAutoConfiguration {
 
 		TenantIsolationFilter filter = new TenantIsolationFilter(tenantIdExtractor);
 		filter.setEnforced(properties.isIsolationEnforced());
+		filter.setExemptPaths(properties.getIsolationExemptPaths());
 		filter.setEventPublisher(eventPublisher);
 
 		FilterRegistrationBean<TenantIsolationFilter> registration =

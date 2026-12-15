@@ -14,14 +14,19 @@ import java.util.Map;
  * holon.tenant.whatsapp.shared.phone-number-id=123456789012345
  * holon.tenant.whatsapp.shared.waba-id=987654321098765
  * holon.tenant.whatsapp.webhook.verify-token=my-secret-verify-token
+ * holon.tenant.whatsapp.webhook.app-secret=${WHATSAPP_APP_SECRET}
+ * holon.tenant.whatsapp.webhook.phone-number-tenant-map.123456789012345=acme
  * </pre>
  *
  * <h3>DEDICATED mode (per-tenant credentials)</h3>
- * <p>Implement {@code TenantWhatsAppCredentialsProvider} and expose it as a Spring bean.
- * The auto-configuration will prefer it over the shared credentials.</p>
+ * <p>Implement {@link com.holonplatform.multitenant.whatsapp.spi.TenantWhatsAppCredentialsProvider}
+ * and expose it as a Spring bean. When {@code mode=DEDICATED} the auto-configuration resolves the
+ * Cloud API client per tenant from that provider and fails with
+ * {@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppNotConfiguredException} when the
+ * tenant has no credentials.</p>
  *
  * <h3>Plan-based marketing quotas</h3>
- * Override the default limits per plan:
+ * Override the default limits per plan (use {@code -1} for unlimited):
  * <pre>
  * holon.tenant.whatsapp.plan-marketing-limits.FREE=50
  * holon.tenant.whatsapp.plan-marketing-limits.STARTER=200
@@ -51,8 +56,8 @@ public class TenantWhatsAppProperties {
     private WebhookConfig webhook = new WebhookConfig();
 
     /**
-     * Fallback tenantId to associate inbound webhooks with when no tenantId
-     * can be derived from the request (typically in SHARED mode with a single tenant).
+     * Fallback tenantId to associate inbound webhooks with when no phone-number-id mapping
+     * matches (typically in SHARED mode with a single tenant).
      */
     private String defaultTenantId;
 
@@ -115,22 +120,40 @@ public class TenantWhatsAppProperties {
         /**
          * Token you set in the Meta App Dashboard → Webhooks.
          * Must match the {@code hub.verify_token} parameter Meta sends during setup.
+         * There is no default: when unset, webhook verification is rejected.
          */
-        private String verifyToken = "change-me-verify-token";
+        private String verifyToken;
+
         /**
          * Meta App Secret used to verify the {@code X-Hub-Signature-256} header on
          * every incoming webhook POST request. Found in:
          * Meta for Developers → App → Settings → Basic → App Secret.
          *
-         * <p>When set, every POST that does not carry a valid HMAC-SHA256 signature
-         * is rejected with HTTP 403. When left blank, signature verification is
-         * skipped (development mode only).</p>
+         * <p>Signature verification is mandatory: when this property is blank/unset every
+         * incoming webhook POST is rejected with HTTP 403. There is no "skip verification"
+         * mode.</p>
          *
          * <p><strong>Never commit the real app secret to source control.</strong>
          * Inject it via an environment variable:
          * {@code holon.tenant.whatsapp.webhook.app-secret=${WHATSAPP_APP_SECRET}}</p>
          */
         private String appSecret;
+
+        /**
+         * Mapping from Meta {@code phone_number_id} (found in the webhook payload at
+         * {@code entry[].changes[].value.metadata.phone_number_id}) to the owning tenant id.
+         * This is the primary and safe way to resolve the tenant for an inbound webhook.
+         */
+        private Map<String, String> phoneNumberTenantMap = new LinkedHashMap<>();
+
+        /**
+         * Legacy fallback: when {@code true}, a caller-supplied {@code tenantId} query
+         * parameter (or path variable) is accepted when no phone-number-id mapping matches.
+         * Off by default because it is caller-controlled; enable only for backwards
+         * compatibility with single-tenant deployments.
+         */
+        private boolean allowTenantIdQueryParam = false;
+
         /** Whether to enable the webhook controller. Default: {@code true}. */
         private boolean enabled = true;
 
@@ -138,10 +161,11 @@ public class TenantWhatsAppProperties {
         public void setVerifyToken(String v) { this.verifyToken = v; }
         public String getAppSecret() { return appSecret; }
         public void setAppSecret(String v) { this.appSecret = v; }
+        public Map<String, String> getPhoneNumberTenantMap() { return phoneNumberTenantMap; }
+        public void setPhoneNumberTenantMap(Map<String, String> v) { this.phoneNumberTenantMap = v; }
+        public boolean isAllowTenantIdQueryParam() { return allowTenantIdQueryParam; }
+        public void setAllowTenantIdQueryParam(boolean v) { this.allowTenantIdQueryParam = v; }
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean v) { this.enabled = v; }
     }
 }
-
-
-

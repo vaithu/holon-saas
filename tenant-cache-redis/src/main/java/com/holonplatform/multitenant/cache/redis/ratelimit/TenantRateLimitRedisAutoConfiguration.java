@@ -45,8 +45,12 @@ public class TenantRateLimitRedisAutoConfiguration {
     @Bean
     @ConditionalOnBean(StringRedisTemplate.class)
     @ConditionalOnMissingBean(TenantRateLimiter.class)
-    public RedisTenantRateLimiter tenantRateLimiter(StringRedisTemplate redisTemplate) {
-        RedisTenantRateLimiter limiter = new RedisTenantRateLimiter(redisTemplate);
+    public RedisTenantRateLimiter tenantRateLimiter(StringRedisTemplate redisTemplate,
+            org.springframework.core.env.Environment environment) {
+        // Same policy property as the per-JVM limiter, so both implementations behave alike.
+        boolean denyUnknownKeys = environment.getProperty(
+                "holon.tenant.rate-limit.deny-unknown-keys", Boolean.class, Boolean.TRUE);
+        RedisTenantRateLimiter limiter = new RedisTenantRateLimiter(redisTemplate, denyUnknownKeys);
         // Same well-known defaults as TenantRateLimitAutoConfiguration's local implementation.
         limiter.registerDefinition(TenantLimitKeys.API_REQUESTS,       TenantLimitKeys.API_REQUESTS_DEFAULT);
         limiter.registerDefinition(TenantLimitKeys.EMAIL_SENDS,        TenantLimitKeys.EMAIL_SENDS_DEFAULT);

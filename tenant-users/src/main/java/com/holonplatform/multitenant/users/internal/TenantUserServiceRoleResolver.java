@@ -36,7 +36,9 @@ public class TenantUserServiceRoleResolver implements TenantUserRoleResolver {
     @Override
     public Optional<ResolvedTenantUserRole> resolve(String tenantId, String email) {
         return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, email)
-                .filter(user -> user.getStatus() != TenantUserStatus.REMOVED)
+                // Only ACTIVE memberships may authorize anything. SUSPENDED, INVITED and REMOVED
+                // users must resolve to no role at all.
+                .filter(user -> user.getStatus() == TenantUserStatus.ACTIVE)
                 .map(this::toResolvedRole);
     }
 

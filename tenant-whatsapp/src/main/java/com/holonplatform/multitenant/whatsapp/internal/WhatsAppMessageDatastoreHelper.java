@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.whatsapp.internal;
 import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.core.datastore.beans.BeanDatastoreHelper;
 import com.holonplatform.core.query.QueryFilter;
+import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.config.TenantCoreBeanPropertyFix;
 import com.holonplatform.multitenant.whatsapp.WhatsAppMessage;
 import com.holonplatform.multitenant.whatsapp.WhatsAppMessageProperties;
@@ -37,6 +38,7 @@ public class WhatsAppMessageDatastoreHelper {
     }
 
     public WhatsAppMessage save(WhatsAppMessage message) {
+        TenantContext.requireMatchingTenant(message.tenantId());
         // Deliberately BeanDatastoreHelper#save (upsert), NOT #insert — updateDeliveryStatus()
         // loads an existing WhatsAppMessage (real, already-persisted localId), copies it via
         // toBuilder(), mutates the status/deliveredAt/readAt fields, and re-saves the rebuilt
@@ -51,6 +53,7 @@ public class WhatsAppMessageDatastoreHelper {
     }
 
     public Optional<WhatsAppMessage> findByMessageId(String tenantId, String messageId) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.findTop(1,
                 QueryFilter.eq(WhatsAppMessageProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.eq(WhatsAppMessageProperties.MESSAGE_ID, messageId)))
@@ -58,11 +61,13 @@ public class WhatsAppMessageDatastoreHelper {
     }
 
     public List<WhatsAppMessage> findByTenantId(String tenantId) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.findAll(QueryFilter.eq(WhatsAppMessageProperties.TENANT_ID, tenantId),
                 WhatsAppMessageProperties.CREATED_AT.desc()).toList();
     }
 
     public List<WhatsAppMessage> findByTenantIdAndPhone(String tenantId, String phone) {
+        TenantContext.requireMatchingTenant(tenantId);
         QueryFilter phoneFilter = QueryFilter.anyOf(
                 QueryFilter.eq(WhatsAppMessageProperties.TO, phone),
                 QueryFilter.eq(WhatsAppMessageProperties.FROM, phone))
@@ -74,6 +79,7 @@ public class WhatsAppMessageDatastoreHelper {
     }
 
     public List<WhatsAppMessage> findByTenantIdAndCreatedAtBetween(String tenantId, Instant from, Instant to) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.findAll(
                 QueryFilter.eq(WhatsAppMessageProperties.TENANT_ID, tenantId)
                         .and(QueryFilter.goe(WhatsAppMessageProperties.CREATED_AT, from))
@@ -83,10 +89,12 @@ public class WhatsAppMessageDatastoreHelper {
     }
 
     public long countByTenantId(String tenantId) {
+        TenantContext.requireMatchingTenant(tenantId);
         return helper.count(QueryFilter.eq(WhatsAppMessageProperties.TENANT_ID, tenantId));
     }
 
     public long deleteByTenantId(String tenantId) {
+        TenantContext.requireMatchingTenant(tenantId);
         List<WhatsAppMessage> toDelete = helper.findAll(
                 QueryFilter.eq(WhatsAppMessageProperties.TENANT_ID, tenantId)).toList();
         toDelete.forEach(helper::delete);

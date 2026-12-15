@@ -209,10 +209,9 @@ public class PlatformConsoleService {
             return subscription;
         });
 
-        TenantBinding.onControlPlane(() ->
-                adminService.save(tenant.toBuilder().plan(newPlan).build()));
-        invalidateCachedDetails(tenantId);
-
+        // The tenant registry follows automatically: billing publishes TenantPlanChangedEvent
+        // after commit and tenant-onboarding copies the plan onto the tenant record and evicts
+        // the cached details. Writing it here as well would be a second, competing write path.
         log.info("Workspace '{}' moved to plan {} by the platform operator", tenantId, newPlan);
         return updated;
     }

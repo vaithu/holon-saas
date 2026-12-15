@@ -86,6 +86,27 @@
             <groupId>com.holon-platform.core</groupId>
             <artifactId>holon-spring-security</artifactId>
         </dependency>
+        <!--
+            AOP is REQUIRED here, not optional.
+            Every guard in this framework (@Audited, @RateLimit, @EnforceQuota,
+            @RequiresPermission, @RequiresPlan, @CheckTenantFeature) is implemented as a Spring
+            AOP aspect, and each module declares spring-aop / aspectjweaver as
+            <optional>true</optional> so that module-only consumers are not forced to use AOP.
+            Without this dependency the aspects never activate and every guard silently does
+            nothing — a quota that is never enforced and a permission check that always passes.
+            Applications that cherry-pick modules instead of using this starter must add
+            spring-boot-starter-aop themselves.
+        -->
+        <dependency>
+            <!-- Spring Boot 4 renamed the AOP starter: spring-boot-starter-aop no longer exists. -->
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-aspectj</artifactId>
+        </dependency>
+        <!-- SpEL is required by @Audited's resourceIdExpression and by the permission aspects. -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-expression</artifactId>
+        </dependency>
         <!-- Optional WhatsApp integration  include it to add the messaging channel -->
         <dependency>
             <groupId>com.holon-platform.multi-tenancy</groupId>

@@ -10,10 +10,14 @@ import org.springframework.context.ApplicationEventPublisher;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Orchestrates Flyway database migrations for tenant schemas.
@@ -29,6 +33,13 @@ import java.util.Optional;
  *   <li>Runs Flyway migrations against the tenant's DataSource.</li>
  *   <li>Publishes a {@link TenantMigrationCompletedEvent} on success.</li>
  * </ol>
+ *
+ * <h2>Failure cleanup</h2>
+ * <p>A failed Flyway run would otherwise leave behind a schema with a partial Flyway history
+ * and a cached pool pointing at it. With {@code baselineOnMigrate(true)} the next attempt
+ * would then baseline the half-built schema and fail on "already exists" on replay. The run
+ * therefore records whether <em>it</em> created the schema; on failure it evicts the tenant
+ * pool and, only if this run created it, drops the schema before re-throwing.
  *
  * <h2>Migration SQL location</h2>
  * <p>Default: {@code classpath:db/tenant-migration}. Override via
@@ -77,6 +88,14 @@ public class TenantSchemaInitializer {
 	 * {@link #dialect} is also set.
 	 */
 	private boolean autoCreateSchema = true;
+
+	/**
+	 * Optional source of tenant ids for {@link #migrateAll()}. Because the pool registry is
+	 * lazy (empty at startup), {@code migrateAll()} cannot enumerate tenants from it; the
+	 * application (or auto-configuration) supplies the tenant repository's ids here, or calls
+	 * {@link #migrateAll(Collection)} with an explicit list.
+	 */
+	private Supplier<Collection<String>> tenantIdProvider;
 
 	/** Optional Spring event publisher. */
 	private ApplicationEventPublisher eventPublisher;
@@ -130,6 +149,15 @@ public class TenantSchemaInitializer {
 		this.autoCreateSchema = autoCreateSchema;
 	}
 
+	/**
+	 * Sets the source of tenant ids used by {@link #migrateAll()}. Typically wired to the
+	 * tenant repository by auto-configuration. Without a provider, {@link #migrateAll()} logs
+	 * a warning and migrates nothing; use {@link #migrateAll(Collection)} for an explicit list.
+	 */
+	public void setTenantIdProvider(Supplier<Collection<String>> tenantIdProvider) {
+		this.tenantIdProvider = tenantIdProvider;
+	}
+
 	/** Wires the optional Spring event publisher. */
 	public void setEventPublisher(ApplicationEventPublisher eventPublisher) {
 		this.eventPublisher = eventPublisher;
@@ -142,14 +170,9 @@ public class TenantSchemaInitializer {
 	/**
 	 * Provisions and migrates the schema for the given tenant.
 	 *
-	 * <p>Steps:
-	 * <ol>
-	 *   <li>Run Flyway migrations against the tenant's DataSource.</li>
-	 *   <li>Publish {@link TenantMigrationCompletedEvent}.</li>
-	 * </ol>
-	 *
 	 * @param tenantId the tenant to migrate; must not be null
-	 * @throws TenantMigrationException if migration fails
+	 * @throws TenantMigrationException if migration fails (after evicting the pool and
+	 *         dropping the schema if this run created it)
 	 */
 	public void migrate(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
@@ -157,8 +180,9 @@ public class TenantSchemaInitializer {
 
 		log.info("Starting schema migration for tenant '{}' (schema: '{}')", tenantId, schema);
 
+		boolean createdSchema = false;
 		try {
-			ensureSchemaExists(schema);
+			createdSchema = ensureSchemaExists(schema);
 
 			// Get the tenant-specific DataSource
 			DataSource tenantDs = registry.getDataSource(tenantId);
@@ -179,17 +203,76 @@ public class TenantSchemaInitializer {
 			publishEvent(tenantId, schema, migrations);
 
 		} catch (Exception e) {
+			cleanupFailedMigration(tenantId, schema, createdSchema, e);
 			throw new TenantMigrationException(tenantId, schema, e);
 		}
 	}
 
 	/**
-	 * Migrates all tenants currently cached in the registry.
-	 * Use at startup to bring all active tenants up to the latest schema version.
+	 * Migrates all tenants reported by the configured
+	 * {@code setTenantIdProvider(...)} tenant id provider.
+	 *
+	 * <p>This deliberately no longer iterates the lazy pool registry
+	 * ({@code registry.activeTenantIds()}), which is empty at startup and made a startup
+	 * migration a silent no-op. Configure a provider (auto-configuration wires the tenant
+	 * repository) or use {@link #migrateAll(Collection)} with an explicit list.
 	 */
 	public void migrateAll() {
-		log.info("Running schema migrations for {} active tenants", registry.size());
-		registry.activeTenantIds().forEach(this::migrate);
+		if (tenantIdProvider == null) {
+			log.warn("migrateAll() called but no tenant id provider is configured — no tenants migrated. "
+					+ "Configure one with setTenantIdProvider(...) (auto-configuration wires the tenant "
+					+ "repository) or call migrateAll(Collection<String>) with an explicit list.");
+			return;
+		}
+		Collection<String> tenantIds = tenantIdProvider.get();
+		migrateAll(tenantIds != null ? tenantIds : List.of());
+	}
+
+	/**
+	 * Migrates the explicit list of tenants. Use at startup (or from an admin job) to bring
+	 * known tenants up to the latest schema version.
+	 *
+	 * @param tenantIds the tenant ids to migrate; must not be null (null entries are skipped)
+	 */
+	public void migrateAll(Collection<String> tenantIds) {
+		Objects.requireNonNull(tenantIds, "tenantIds must not be null");
+		log.info("Running schema migrations for {} tenants", tenantIds.size());
+		for (String tenantId : tenantIds) {
+			if (tenantId != null) {
+				migrate(tenantId);
+			}
+		}
+	}
+
+	/**
+	 * Drops the schema for the given tenant and evicts its cached pool. Intended for cleanup
+	 * when a provisioning run created a tenant row and schema but then failed before the tenant
+	 * became usable. Idempotent ({@code DROP SCHEMA IF EXISTS}).
+	 *
+	 * @param tenantId the tenant whose schema should be removed; must not be null
+	 * @throws TenantMigrationException if the drop fails
+	 */
+	public void dropSchema(String tenantId) {
+		Objects.requireNonNull(tenantId, "tenantId must not be null");
+		String schema = schemaNameResolver.resolveSchema(tenantId);
+		log.info("Dropping schema '{}' for tenant '{}'", schema, tenantId);
+
+		try {
+			registry.evict(tenantId);
+		} catch (Exception e) {
+			log.error("Failed to evict pool for tenant '{}' while dropping schema", tenantId, e);
+		}
+
+		Optional<String> dropSql = dropSchemaSql(schema);
+		if (dropSql.isEmpty()) {
+			return;
+		}
+		try {
+			executeDropSql(dropSql.get());
+			log.info("Dropped schema '{}' for tenant '{}'", schema, tenantId);
+		} catch (Exception e) {
+			throw new TenantMigrationException(tenantId, schema, e);
+		}
 	}
 
 	// -------------------------------------------------------------------------
@@ -203,22 +286,85 @@ public class TenantSchemaInitializer {
 	 * <p>No-op when {@link #autoCreateSchema} is {@code false}, when {@link #dialect} is
 	 * unset, or when the configured dialect has no create-schema DDL equivalent (see
 	 * {@link DatabaseDialect#buildCreateSchemaSql(String)}, e.g. Oracle).
+	 *
+	 * @return {@code true} if this call created the schema (it did not exist beforehand)
 	 */
-	private void ensureSchemaExists(String schema) throws SQLException {
+	private boolean ensureSchemaExists(String schema) throws SQLException {
 		if (!autoCreateSchema || dialect == null) {
-			return;
+			return false;
 		}
 		Optional<String> createSchemaSql = dialect.buildCreateSchemaSql(schema);
 		if (createSchemaSql.isEmpty()) {
-			return;
+			return false;
 		}
 
 		DataSource bootstrapDs = registry.getDataSource(null);
+		try (Connection connection = bootstrapDs.getConnection()) {
+			boolean existedBefore = schemaExists(connection, schema);
+			try (Statement statement = connection.createStatement()) {
+				statement.execute(createSchemaSql.get());
+			}
+			if (!existedBefore) {
+				log.debug("Created schema '{}' (dialect: {})", schema, dialect);
+				return true;
+			}
+			log.debug("Ensured schema '{}' exists (dialect: {})", schema, dialect);
+			return false;
+		}
+	}
+
+	private void cleanupFailedMigration(String tenantId, String schema, boolean createdSchema, Exception failure) {
+		try {
+			registry.evict(tenantId);
+		} catch (Exception evictEx) {
+			log.error("Failed to evict tenant pool for '{}' after migration failure", tenantId, evictEx);
+			failure.addSuppressed(evictEx);
+		}
+		if (createdSchema) {
+			Optional<String> dropSql = dropSchemaSql(schema);
+			if (dropSql.isPresent()) {
+				try {
+					executeDropSql(dropSql.get());
+					log.warn("Dropped schema '{}' for tenant '{}' after failed migration", schema, tenantId);
+				} catch (Exception dropEx) {
+					log.error("Failed to drop schema '{}' for tenant '{}' after failed migration",
+							schema, tenantId, dropEx);
+					failure.addSuppressed(dropEx);
+				}
+			}
+		}
+	}
+
+	private Optional<String> dropSchemaSql(String schema) {
+		if (dialect == null) {
+			log.warn("Cannot drop schema '{}' — no DatabaseDialect configured", schema);
+			return Optional.empty();
+		}
+		Optional<String> dropSql = dialect.buildDropSchemaSql(schema);
+		if (dropSql.isEmpty()) {
+			log.warn("Dialect {} has no drop-schema SQL — schema '{}' was left in place", dialect, schema);
+		}
+		return dropSql;
+	}
+
+	private void executeDropSql(String dropSql) throws SQLException {
+		DataSource bootstrapDs = registry.getDataSource(null);
 		try (Connection connection = bootstrapDs.getConnection();
 				Statement statement = connection.createStatement()) {
-			statement.execute(createSchemaSql.get());
-			log.debug("Ensured schema '{}' exists (dialect: {})", schema, dialect);
+			statement.execute(dropSql);
 		}
+	}
+
+	private static boolean schemaExists(Connection connection, String schema) throws SQLException {
+		try (ResultSet rs = connection.getMetaData().getSchemas()) {
+			while (rs.next()) {
+				String name = rs.getString("TABLE_SCHEM");
+				if (name != null && name.equalsIgnoreCase(schema)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private void publishEvent(String tenantId, String schema, int migrationsApplied) {
@@ -232,4 +378,3 @@ public class TenantSchemaInitializer {
 		}
 	}
 }
-

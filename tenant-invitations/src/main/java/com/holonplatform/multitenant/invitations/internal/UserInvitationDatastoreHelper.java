@@ -47,8 +47,11 @@ public class UserInvitationDatastoreHelper {
         return helper.save(invitation).getResult().orElse(invitation);
     }
 
-    public Optional<UserInvitation> findByToken(String token) {
-        return helper.findTop(1, QueryFilter.eq(UserInvitationProperties.TOKEN, token)).findFirst();
+    /**
+     * Finds an invitation by the stored token hash (never by the raw token).
+     */
+    public Optional<UserInvitation> findByToken(String tokenHash) {
+        return helper.findTop(1, QueryFilter.eq(UserInvitationProperties.TOKEN, tokenHash)).findFirst();
     }
 
     /** Returns all invitations for a tenant in a given status, newest first. */
@@ -86,6 +89,11 @@ public class UserInvitationDatastoreHelper {
                 QueryFilter.eq(UserInvitationProperties.STATUS, InvitationStatus.PENDING)
                         .and(QueryFilter.lt(UserInvitationProperties.EXPIRES_AT, now))
         ).toList();
+    }
+
+    /** Deletes one invitation by its stored token hash; returns the number of deleted rows. */
+    public long deleteByToken(String tokenHash) {
+        return helper.bulkDelete(QueryFilter.eq(UserInvitationProperties.TOKEN, tokenHash)).getAffectedCount();
     }
 
     /** Deletes all invitation records for a tenant; returns the number of deleted rows. */

@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.users;
 
 import com.holonplatform.core.Validator;
 import com.holonplatform.core.property.NumericProperty;
+import com.holonplatform.core.property.PathProperty;
 import com.holonplatform.core.property.StringProperty;
 import com.holonplatform.core.property.TemporalProperty;
 import com.holonplatform.core.property.PropertySet;
@@ -90,18 +91,26 @@ public interface TenantUserProperties {
     /**
      * User role within this tenant (VIEWER, MEMBER, ADMIN, OWNER).
      * Required, determines permissions and feature access.
+     *
+     * <p>Declared as a {@code PathProperty<TenantRole>} rather than a {@code StringProperty}
+     * because the underlying field is an {@code @Enumerated(EnumType.STRING)} enum. Hibernate
+     * validates a query argument against the <em>field's</em> Java type, so binding a String
+     * to it fails at runtime with {@code QueryArgumentException} even though the column is a
+     * varchar — every role/status filter used to blow up against a real JPA datastore.
      */
-    StringProperty ROLE = StringProperty.create("role")
+    PathProperty<TenantRole> ROLE = PathProperty.create("role", TenantRole.class)
         .messageCode("user.role")
-        .withValidator(Validator.notBlank());
+        .withValidator(Validator.notNull());
 
     /**
      * Current status of user membership (INVITED, ACTIVE, SUSPENDED, REMOVED).
      * Required, controls whether user can access the tenant.
+     *
+     * <p>Typed as the enum for the same reason as {@link #ROLE}.
      */
-    StringProperty STATUS = StringProperty.create("status")
+    PathProperty<TenantUserStatus> STATUS = PathProperty.create("status", TenantUserStatus.class)
         .messageCode("user.status")
-        .withValidator(Validator.notBlank());
+        .withValidator(Validator.notNull());
 
     // ── Timestamps ─────────────────────────────────────────────────────────────
 

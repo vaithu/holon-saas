@@ -52,9 +52,15 @@ flowchart TD
    annotation (Layer 4, `H`) enforces the *same* permission decision as the Navigation and UI
    Component layers whenever it's given a `"viewId:ACTION"` key — it delegates internally to
    the identical `TenantRoleManagementService` used by Layers `F`/`G`, instead of a separate
-   store. See [Step 5](#step-5-protect-business-services-with-requirespermission) for the
-   exact key format and the one case (flat, non-view-scoped permission keys) where a
-   genuinely separate store is used on purpose.
+   store. The bridge is applied consistently by both `currentUserHasPermission(...)` and
+   `hasPermission(tenantId, roleName, ...)`. Keys without a colon (for example `ADMIN`,
+   `USER_MANAGE`, `PERMISSION_MANAGE`) use the flat role→permission store on purpose;
+   `seedDefaultPermissions(tenantId)` grants that store its baseline, including the wildcard
+   `"*"` for `ADMIN` and `OWNER`. Explicit permission overrides (including denies) take
+   precedence over the `ADMIN`/`OWNER` full-access default in the view/action matrix. See
+   [Step 5](#step-5-protect-business-services-with-requirespermission). Permissions writes are
+   `@RequiresPermission`-guarded and bootstrap code enters `SystemPermissionContext`
+   explicitly.
 
 ---
 

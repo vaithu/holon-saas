@@ -22,8 +22,11 @@ import java.util.Optional;
  *   <li><b>Plan-based quota enforcement</b> – marketing sends are blocked once the
  *       tenant's monthly marketing quota (determined by {@link com.holonplatform.multitenant.TenantPlan})
  *       is reached.  Use {@link #getUsageStats(String, YearMonth)} to monitor usage.</li>
- *   <li><b>Rate limiting</b> – the default implementation integrates with
- *       {@code TenantRateLimiter} to prevent burst sends.</li>
+ *   <li><b>Fail closed</b> – when the module/tenant has no credentials, send operations
+ *       throw {@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppNotConfiguredException};
+ *       when no free service window is open, free-form text/media sends throw
+ *       {@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppConversationWindowClosedException}
+ *       instead of silently queuing a placeholder message.</li>
  * </ol>
  */
 public interface TenantWhatsAppService {
@@ -33,12 +36,14 @@ public interface TenantWhatsAppService {
     /**
      * Sends a plain-text message to a customer phone number.
      * <p>
-     * The method automatically picks the cheapest path:
-     * if a service window is open the message is sent as a free reply;
-     * otherwise it queues a UTILITY template as a fallback.
+     * If a free 24-hour service window is open the message is sent as a free reply.
+     * If no window is open, or the module is not configured, the call fails with a typed
+     * exception ({@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppConversationWindowClosedException}
+     * or {@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppNotConfiguredException});
+     * use {@link #sendTemplateMessage} to start a new conversation.
      * </p>
      *
-     * @param tenantId tenant identifier
+     * @param tenantId tenant identifier (validated against the bound tenant context)
      * @param to       recipient phone in E.164 format
      * @param text     message text (max 4 096 characters)
      * @return the persisted {@link WhatsAppMessage}
@@ -60,7 +65,11 @@ public interface TenantWhatsAppService {
                                         Map<String, String> params);
 
     /**
-     * Sends a media message (image, document, audio, video).
+     * Sends a media message (image, document, audio, video). Requires an open 24-hour
+     * service window (otherwise throws
+     * {@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppConversationWindowClosedException})
+     * and configured credentials (otherwise throws
+     * {@link com.holonplatform.multitenant.whatsapp.exception.WhatsAppNotConfiguredException}).
      *
      * @param tenantId  tenant identifier
      * @param to        recipient phone in E.164 format
@@ -266,7 +275,8 @@ public interface TenantWhatsAppService {
     /**
      * Processes a raw webhook payload received from Meta.
      * Implementations update message delivery statuses and open/refresh
-     * service windows for inbound messages.
+     * service windows for inbound messages. Processing is idempotent per Meta message id
+     * and processing failures are thrown (not swallowed).
      *
      * @param tenantId identifier of the tenant that owns the WABA
      * @param payload  raw JSON string from Meta

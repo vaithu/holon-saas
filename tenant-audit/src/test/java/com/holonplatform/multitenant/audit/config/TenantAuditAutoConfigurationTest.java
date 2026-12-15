@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -97,6 +98,27 @@ class TenantAuditAutoConfigurationTest {
                 });
     }
 
+    // ── IpAddressResolver ────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("auto-config registers a default IpAddressResolver")
+    void autoConfig_registersDefaultIpAddressResolver() {
+        contextRunner.run(ctx -> {
+            assertThat(ctx).hasSingleBean(com.holonplatform.multitenant.audit.IpAddressResolver.class);
+            assertThat(ctx.getBean(com.holonplatform.multitenant.audit.IpAddressResolver.class))
+                    .isInstanceOf(com.holonplatform.multitenant.audit.internal.HttpRequestIpAddressResolver.class);
+        });
+    }
+
+    @Test
+    @DisplayName("auto-config backs off IpAddressResolver when custom bean is declared")
+    void autoConfig_backsOff_whenCustomIpAddressResolverPresent() {
+        contextRunner
+                .withUserConfiguration(CustomIpAddressResolverConfig.class)
+                .run(ctx -> assertThat(ctx.getBean(com.holonplatform.multitenant.audit.IpAddressResolver.class))
+                        .isInstanceOf(CustomIpAddressResolverConfig.CustomIpResolver.class));
+    }
+
     // ── AuditAspect ───────────────────────────────────────────────────────────
 
     @Test
@@ -137,10 +159,13 @@ class TenantAuditAutoConfigurationTest {
                 store.computeIfAbsent(entry.getTenantId(), t -> new CopyOnWriteArrayList<>()).add(entry);
                 return entry;
             });
-            when(helper.findByTenantIdOrderByCreatedAtDesc(anyString())).thenAnswer(inv -> {
+            when(helper.findByTenantIdOrderByCreatedAtDesc(anyString(), anyInt(), anyInt())).thenAnswer(inv -> {
                 List<AuditEntry> list = new ArrayList<>(store.getOrDefault(inv.getArgument(0), List.of()));
                 list.sort(Comparator.comparing(AuditEntry::getCreatedAt).reversed());
-                return list;
+                List<AuditEntry> sliced = new ArrayList<>(list);
+                int offset = Math.min(Math.max(inv.getArgument(1), 0), sliced.size());
+                int limit = Math.max(inv.getArgument(2), 0);
+                return sliced.subList(offset, Math.min(offset + limit, sliced.size()));
             });
             when(helper.countByTenantId(anyString())).thenAnswer(inv ->
                     (long) store.getOrDefault(inv.getArgument(0), List.of()).size());
@@ -175,6 +200,18 @@ class TenantAuditAutoConfigurationTest {
         static class CustomActorResolver implements ActorResolver {
             @Override
             public String resolveActor() { return "custom-actor"; }
+        }
+    }
+
+    static class CustomIpAddressResolverConfig {
+        @Bean
+        com.holonplatform.multitenant.audit.IpAddressResolver ipAddressResolver() {
+            return new CustomIpResolver();
+        }
+
+        static class CustomIpResolver implements com.holonplatform.multitenant.audit.IpAddressResolver {
+            @Override
+            public String resolveIpAddress() { return "198.51.100.1"; }
         }
     }
 

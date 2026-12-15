@@ -156,5 +156,110 @@ class TenantAwareAsyncTest {
 
 		assertThat(contextAfterCall.get()).isFalse();
 	}
+
+	// -------------------------------------------------------------------------
+	// Restore semantics: CallerRunsPolicy / synchronous executors / nesting
+	// -------------------------------------------------------------------------
+
+	@Test
+	void taskDecorator_restoresCallerTenant_whenTaskRunsOnSubmittingThread() {
+		TenantDetails tenant = TenantDetails.builder("acme").build();
+		TenantContext.set(tenant);
+		TenantAwareTaskDecorator decorator = new TenantAwareTaskDecorator();
+
+		AtomicReference<String> inside = new AtomicReference<>();
+		Runnable decorated = decorator.decorate(
+				() -> inside.set(TenantContext.currentTenantId().orElse(null)));
+
+		// Synchronous execution — e.g. ThreadPoolExecutor with CallerRunsPolicy
+		decorated.run();
+
+		assertThat(inside.get()).isEqualTo("acme");
+		assertThat(TenantContext.currentTenantId()).contains("acme");
+	}
+
+	@Test
+	void taskDecorator_restoresPreviousWorkerTenant_whenNestedOnWorkerThread() throws Exception {
+		TenantDetails acme = TenantDetails.builder("acme").build();
+		TenantContext.set(acme);
+		TenantAwareTaskDecorator decorator = new TenantAwareTaskDecorator();
+
+		AtomicReference<String> inside = new AtomicReference<>();
+		Runnable decorated = decorator.decorate(
+				() -> inside.set(TenantContext.currentTenantId().orElse(null)));
+
+		AtomicReference<String> after = new AtomicReference<>();
+		Thread worker = new Thread(() -> {
+			TenantContext.set(TenantDetails.builder("outer").build());
+			decorated.run();
+			after.set(TenantContext.currentTenantId().orElse(null));
+			TenantContext.clear();
+		});
+		worker.start();
+		worker.join();
+
+		assertThat(inside.get()).isEqualTo("acme");
+		assertThat(after.get()).isEqualTo("outer");
+	}
+
+	@Test
+	void tenantContextRunnable_restoresCallerTenant_whenRunSynchronously() {
+		TenantContext.set(TenantDetails.builder("acme").build());
+		AtomicReference<String> inside = new AtomicReference<>();
+		TenantContextRunnable wrapped = TenantContextRunnable.of(
+				() -> inside.set(TenantContext.currentTenantId().orElse(null)));
+
+		wrapped.run();
+
+		assertThat(inside.get()).isEqualTo("acme");
+		assertThat(TenantContext.currentTenantId()).contains("acme");
+	}
+
+	@Test
+	void tenantContextCallable_restoresPreviousWorkerTenant_whenNested() throws Exception {
+		TenantContext.set(TenantDetails.builder("acme").build());
+		AtomicReference<String> inside = new AtomicReference<>();
+		TenantContextCallable<Void> callable = TenantContextCallable.of(() -> {
+			inside.set(TenantContext.currentTenantId().orElse(null));
+			return null;
+		});
+
+		AtomicReference<String> after = new AtomicReference<>();
+		Thread worker = new Thread(() -> {
+			TenantContext.set(TenantDetails.builder("outer").build());
+			try {
+				callable.call();
+			} catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+			after.set(TenantContext.currentTenantId().orElse(null));
+			TenantContext.clear();
+		});
+		worker.start();
+		worker.join();
+
+		assertThat(inside.get()).isEqualTo("acme");
+		assertThat(after.get()).isEqualTo("outer");
+	}
+
+	@Test
+	void taskDecorator_withNoCapturedTenant_doesNotInheritWorkerTenant() throws Exception {
+		TenantAwareTaskDecorator decorator = new TenantAwareTaskDecorator();
+		AtomicReference<Boolean> sawTenant = new AtomicReference<>();
+		Runnable decorated = decorator.decorate(() -> sawTenant.set(TenantContext.isSet()));
+
+		AtomicReference<Boolean> restored = new AtomicReference<>();
+		Thread worker = new Thread(() -> {
+			TenantContext.set(TenantDetails.builder("outer").build());
+			decorated.run();
+			restored.set(TenantContext.isSet());
+			TenantContext.clear();
+		});
+		worker.start();
+		worker.join();
+
+		assertThat(sawTenant.get()).isFalse();
+		assertThat(restored.get()).isTrue();
+	}
 }
 

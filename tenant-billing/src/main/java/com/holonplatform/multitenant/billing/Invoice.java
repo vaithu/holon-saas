@@ -131,10 +131,23 @@ public class Invoice {
         return status == InvoiceStatus.PAID;
     }
 
-    /** Returns a copy with status changed to PAID and paidAt set. */
+    /**
+     * Returns a copy with status changed to PAID and {@code paidAt} set.
+     *
+     * <p>Monotonic: an invoice that is already {@link InvoiceStatus#PAID} is returned unchanged,
+     * so a stale copy of the row can never reopen a settled invoice or overwrite the original
+     * payment timestamp.
+     *
+     * @param paidInstant when the payment was recorded
+     * @return the paid copy, or this instance when already paid
+     */
     public Invoice markPaid(Instant paidInstant) {
+        if (status == InvoiceStatus.PAID) {
+            return this;
+        }
         return new Invoice(invoiceId, tenantId, amountDue, currency,
-                InvoiceStatus.PAID, issuedAt, paidInstant, externalRef);
+                InvoiceStatus.PAID, issuedAt,
+                paidAt != null ? paidAt : paidInstant, externalRef);
     }
 
     @Override

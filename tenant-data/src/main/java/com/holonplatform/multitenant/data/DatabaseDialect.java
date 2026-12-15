@@ -32,13 +32,15 @@ public enum DatabaseDialect {
 	 * PostgreSQL — uses {@code SET search_path TO "<schema>"}.
 	 * Also compatible with CockroachDB.
 	 */
-	POSTGRESQL("SET search_path TO \"%s\"", "CREATE SCHEMA IF NOT EXISTS \"%1$s\""),
+	POSTGRESQL("SET search_path TO \"%s\"", "CREATE SCHEMA IF NOT EXISTS \"%1$s\"",
+			"DROP SCHEMA IF EXISTS \"%1$s\" CASCADE"),
 
 	/**
 	 * H2 in-memory / file database — uses {@code SET SCHEMA "<schema>"}.
 	 * Primarily useful for integration tests.
 	 */
-	H2("SET SCHEMA \"%s\"", "CREATE SCHEMA IF NOT EXISTS \"%1$s\""),
+	H2("SET SCHEMA \"%s\"", "CREATE SCHEMA IF NOT EXISTS \"%1$s\"",
+			"DROP SCHEMA IF EXISTS \"%1$s\" CASCADE"),
 
 	/**
 	 * Microsoft SQL Server — uses {@code USE [<schema>]}.
@@ -47,7 +49,8 @@ public enum DatabaseDialect {
 	 * create-schema SQL is a guarded batch that checks {@code sys.schemas} first.
 	 */
 	SQLSERVER("USE [%s]",
-			"IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '%1$s') EXEC('CREATE SCHEMA [%1$s]')"),
+			"IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '%1$s') EXEC('CREATE SCHEMA [%1$s]')",
+			"IF EXISTS (SELECT * FROM sys.schemas WHERE name = '%1$s') DROP SCHEMA [%1$s]"),
 
 	/**
 	 * Oracle — uses {@code ALTER SESSION SET CURRENT_SCHEMA = "<schema>"}.
@@ -58,7 +61,7 @@ public enum DatabaseDialect {
 	 * always returns {@link Optional#empty()}, so provisioning Oracle schemas/users
 	 * remains the application's/DBA's responsibility.
 	 */
-	ORACLE("ALTER SESSION SET CURRENT_SCHEMA = \"%s\"", null);
+	ORACLE("ALTER SESSION SET CURRENT_SCHEMA = \"%s\"", null, null);
 
 	/**
 	 * Allow-list of characters permitted in a schema name that is about to be interpolated
@@ -69,10 +72,12 @@ public enum DatabaseDialect {
 
 	private final String sqlTemplate;
 	private final String createSchemaTemplate;
+	private final String dropSchemaTemplate;
 
-	DatabaseDialect(String sqlTemplate, String createSchemaTemplate) {
+	DatabaseDialect(String sqlTemplate, String createSchemaTemplate, String dropSchemaTemplate) {
 		this.sqlTemplate = sqlTemplate;
 		this.createSchemaTemplate = createSchemaTemplate;
+		this.dropSchemaTemplate = dropSchemaTemplate;
 	}
 
 	/**
@@ -111,6 +116,23 @@ public enum DatabaseDialect {
 		return createSchemaTemplate == null
 				? Optional.empty()
 				: Optional.of(String.format(createSchemaTemplate, requireSafeSchemaName(schemaName)));
+	}
+
+	/**
+	 * Returns the SQL to drop the given schema if it exists (with {@code CASCADE} where the
+	 * dialect supports it), or {@link Optional#empty()} when the dialect has no drop-schema
+	 * equivalent ({@code ORACLE}, where a schema is a database user).
+	 *
+	 * <p>Used to clean up a schema created by a provisioning run that failed before completion,
+	 * so a retry does not inherit a half-built schema with a partial Flyway history.
+	 *
+	 * @param schemaName unquoted schema name; must not be null
+	 * @return the ready-to-execute drop-schema SQL, or empty if unsupported for this dialect
+	 */
+	public Optional<String> buildDropSchemaSql(String schemaName) {
+		return dropSchemaTemplate == null
+				? Optional.empty()
+				: Optional.of(String.format(dropSchemaTemplate, requireSafeSchemaName(schemaName)));
 	}
 
 	/**

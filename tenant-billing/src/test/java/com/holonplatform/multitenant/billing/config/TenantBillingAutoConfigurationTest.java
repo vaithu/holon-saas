@@ -20,6 +20,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -102,6 +103,11 @@ class TenantBillingAutoConfigurationTest {
             SubscriptionDatastoreHelper helper = mock(SubscriptionDatastoreHelper.class);
             java.util.Map<String, Subscription> store = new java.util.concurrent.ConcurrentHashMap<>();
 
+            when(helper.insert(any(Subscription.class))).thenAnswer(inv -> {
+                Subscription subscription = inv.getArgument(0);
+                store.put(subscription.tenantId(), subscription);
+                return subscription;
+            });
             when(helper.save(any(Subscription.class))).thenAnswer(inv -> {
                 Subscription subscription = inv.getArgument(0);
                 store.put(subscription.tenantId(), subscription);
@@ -116,7 +122,8 @@ class TenantBillingAutoConfigurationTest {
         InvoiceDatastoreHelper invoiceDatastoreHelper() {
             InvoiceDatastoreHelper helper = mock(InvoiceDatastoreHelper.class);
             when(helper.save(any(Invoice.class))).thenAnswer(inv -> inv.getArgument(0));
-            when(helper.findByTenant(anyString())).thenReturn(List.of());
+            when(helper.insert(any(Invoice.class))).thenAnswer(inv -> inv.getArgument(0));
+            when(helper.findByTenant(anyString(), anyInt(), anyInt())).thenReturn(List.of());
             when(helper.countByTenant(anyString())).thenReturn(0L);
             return helper;
         }

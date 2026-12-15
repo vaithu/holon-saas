@@ -95,7 +95,7 @@ class SaasDemoPlatformFeaturesTest {
     @Test
     void settingsAreNotSharedBetweenWorkspaces() {
         TenantDetails other = provisioner.signUpWorkspace(
-                "other-" + System.nanoTime() % 100000, "Other Ltd", "owner@other.test", "secret");
+                "other-" + System.nanoTime() % 100000, "Other Ltd", "owner@other.test", "owner-secret");
 
         TenantContextTemplate.run(tenant, () ->
                 settingsService.set(tenant.tenantId(), DemoSettings.SALES_CURRENCY, "GBP"));
@@ -158,7 +158,7 @@ class SaasDemoPlatformFeaturesTest {
     @Test
     void oneWorkspaceSpendingItsBudgetDoesNotAffectAnother() {
         TenantDetails other = provisioner.signUpWorkspace(
-                "rl-" + System.nanoTime() % 100000, "Other Ltd", "owner@rl.test", "secret");
+                "rl-" + System.nanoTime() % 100000, "Other Ltd", "owner@rl.test", "owner-secret");
 
         TenantContextTemplate.run(tenant, () -> {
             for (int i = 0; i < DemoLimits.SALES_RECORDS_PER_MINUTE; i++) {

@@ -8,7 +8,10 @@ import java.util.concurrent.Callable;
 
 /**
  * A {@link Callable} wrapper that propagates the caller's {@link TenantDetails}
- * to the worker thread for the duration of the call, then clears it.
+ * to the worker thread for the duration of the call, then restores whatever was bound on
+ * that thread beforehand (clearing only when nothing was bound there). This keeps the
+ * wrapper safe when the task happens to execute on the submitting thread itself
+ * ({@code CallerRunsPolicy}, synchronous executor) or when wrappers are nested.
  *
  * <p>Use this class when submitting tasks to an {@link java.util.concurrent.ExecutorService}
  * that doesn't have a {@link TenantAwareTaskDecorator} configured.
@@ -54,13 +57,20 @@ public final class TenantContextCallable<V> implements Callable<V> {
 
 	@Override
 	public V call() throws Exception {
+		TenantDetails previous = TenantContext.get().orElse(null);
+		if (capturedTenant != null) {
+			TenantContext.set(capturedTenant);
+		} else {
+			TenantContext.clear();
+		}
 		try {
-			if (capturedTenant != null) {
-				TenantContext.set(capturedTenant);
-			}
 			return delegate.call();
 		} finally {
-			TenantContext.clear();
+			if (previous != null) {
+				TenantContext.set(previous);
+			} else {
+				TenantContext.clear();
+			}
 		}
 	}
 }

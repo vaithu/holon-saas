@@ -3,6 +3,8 @@ package com.holonplatform.multitenant.onboarding.internal;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -46,6 +48,11 @@ public class FakeTenantRepository implements TenantRepository {
     public boolean exists(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         return store.containsKey(tenantId);
+    }
+
+    @Override
+    public List<TenantDetails> findAll() {
+        return new ArrayList<>(store.values());
     }
 
     /**

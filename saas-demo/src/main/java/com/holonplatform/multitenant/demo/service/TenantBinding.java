@@ -37,6 +37,12 @@ public final class TenantBinding {
     /**
      * Runs the action with <em>no</em> tenant bound, so queries reach the control plane.
      *
+     * <p>The action also runs inside {@link TenantContext#callInPlatformScope}: the tenant-aware
+     * DataSource fails closed when no tenant is bound, so control-plane work must say explicitly
+     * that the platform schema is what it means. The scope is entered <em>before</em> the action
+     * is invoked, which matters for {@code @Transactional} callees — a JPA transaction acquires
+     * its JDBC connection when it begins, i.e. before the callee's own method body runs.
+     *
      * @param action the work to perform; must not be null
      * @return whatever the action returns
      */
@@ -45,7 +51,7 @@ public final class TenantBinding {
         TenantDetails previous = TenantContext.get().orElse(null);
         TenantContext.clear();
         try {
-            return action.get();
+            return TenantContext.callInPlatformScope(action);
         } finally {
             restore(previous);
         }

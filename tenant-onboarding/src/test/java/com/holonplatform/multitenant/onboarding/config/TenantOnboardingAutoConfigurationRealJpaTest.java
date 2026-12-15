@@ -12,6 +12,7 @@ import javax.sql.DataSource;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 /**
  * Real-JPA regression test for {@link TenantOnboardingAutoConfiguration}, reproducing the
@@ -115,6 +116,20 @@ class TenantOnboardingAutoConfigurationRealJpaTest {
 					repository.save(tenant);
 
 					assertThat(repository.findById(tenant.tenantId())).isPresent();
+
+					// Atomic create-only insert must translate the duplicate-key constraint violation
+					// into TenantAlreadyExistsException (never overwrite/merge the existing row).
+					assertThatExceptionOfType(
+							com.holonplatform.multitenant.onboarding.exception.TenantAlreadyExistsException.class)
+							.isThrownBy(() -> repository.create(TenantDetails.builder(tenant.tenantId())
+									.name("Duplicate")
+									.plan(TenantPlan.FREE)
+									.status(TenantStatus.PROVISIONING)
+									.build()));
+					assertThat(repository.findById(tenant.tenantId()))
+							.get()
+							.extracting(TenantDetails::name)
+							.isEqualTo("Acme Inc.");
 				});
 	}
 

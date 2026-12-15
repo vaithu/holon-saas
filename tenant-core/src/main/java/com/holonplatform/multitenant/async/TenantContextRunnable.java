@@ -7,7 +7,10 @@ import java.util.Objects;
 
 /**
  * A {@link Runnable} wrapper that propagates the caller's {@link TenantDetails}
- * to the worker thread for the duration of the task, then clears it.
+ * to the worker thread for the duration of the task, then restores whatever was bound on
+ * that thread beforehand (clearing only when nothing was bound there). This keeps the
+ * wrapper safe when the task happens to execute on the submitting thread itself
+ * ({@code CallerRunsPolicy}, synchronous executor) or when wrappers are nested.
  *
  * <p>Use this class when you need to propagate tenant context to a background
  * thread and don't have access to a {@link TenantAwareTaskDecorator}.
@@ -53,13 +56,20 @@ public final class TenantContextRunnable implements Runnable {
 
 	@Override
 	public void run() {
+		TenantDetails previous = TenantContext.get().orElse(null);
+		if (capturedTenant != null) {
+			TenantContext.set(capturedTenant);
+		} else {
+			TenantContext.clear();
+		}
 		try {
-			if (capturedTenant != null) {
-				TenantContext.set(capturedTenant);
-			}
 			delegate.run();
 		} finally {
-			TenantContext.clear();
+			if (previous != null) {
+				TenantContext.set(previous);
+			} else {
+				TenantContext.clear();
+			}
 		}
 	}
 }

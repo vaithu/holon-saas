@@ -33,9 +33,21 @@ public record QuotaDefinition(QuotaKey key, Map<TenantPlan, Long> limits) {
     /**
      * Returns the limit for the given plan.
      * Returns {@code -1L} (unlimited) if no limit is defined for the plan.
+     *
+     * <p>Use {@link #hasLimit(TenantPlan)} to tell "this plan is deliberately unlimited
+     * ({@code -1})" apart from "nobody configured this plan", which {@link com.holonplatform.multitenant.quotas.internal.DefaultTenantQuotaService}
+     * now treats as a configuration error by default.
      */
     public long getLimit(TenantPlan plan) {
         return limits.getOrDefault(plan, -1L);
+    }
+
+    /**
+     * Returns {@code true} when a limit is configured for the plan — including an explicit
+     * {@code -1} (unlimited). Returns {@code false} when the plan is absent from this definition.
+     */
+    public boolean hasLimit(TenantPlan plan) {
+        return limits.containsKey(plan);
     }
 
     /** Returns {@code true} if the plan has unlimited quota ({@code -1}). */

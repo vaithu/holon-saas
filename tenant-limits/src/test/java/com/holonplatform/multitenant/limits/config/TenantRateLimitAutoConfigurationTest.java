@@ -82,6 +82,30 @@ class TenantRateLimitAutoConfigurationTest {
                 });
     }
 
+    // ── Unknown-key policy property ───────────────────────────────────────────
+
+    @Test
+    @DisplayName("auto-config denies unregistered keys by default")
+    void autoConfig_deniesUnknownKeysByDefault() {
+        contextRunner.run(ctx -> {
+            TokenBucketRateLimiter limiter = ctx.getBean(TokenBucketRateLimiter.class);
+            assertThat(limiter.isDenyUnknownKeys()).isTrue();
+            assertThat(limiter.tryAcquire("acme", "not.registered")).isFalse();
+        });
+    }
+
+    @Test
+    @DisplayName("holon.tenant.rate-limit.deny-unknown-keys=false allows unregistered keys")
+    void autoConfig_denyUnknownKeysProperty_relaxesPolicy() {
+        contextRunner
+                .withPropertyValues("holon.tenant.rate-limit.deny-unknown-keys=false")
+                .run(ctx -> {
+                    TokenBucketRateLimiter limiter = ctx.getBean(TokenBucketRateLimiter.class);
+                    assertThat(limiter.isDenyUnknownKeys()).isFalse();
+                    assertThat(limiter.tryAcquire("acme", "not.registered")).isTrue();
+                });
+    }
+
     // ── Back-off for TenantRateLimiter ────────────────────────────────────────
 
     @Test

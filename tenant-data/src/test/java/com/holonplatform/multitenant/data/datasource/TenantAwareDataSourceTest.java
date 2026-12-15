@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
 import com.holonplatform.multitenant.data.TenantSchemaStrategy;
+import com.holonplatform.multitenant.exception.TenantContextException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -93,7 +94,20 @@ class TenantAwareDataSourceTest {
 	}
 
 	@Test
-	void schemaTenantStrategy_fallsBackToBootstrapConnection_whenNoTenantInContext() throws SQLException {
+	void schemaTenantStrategy_failsClosed_whenNoTenantInContext() {
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+
+		TenantAwareDataSource ds = new TenantAwareDataSource(
+				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+
+		assertThatThrownBy(() -> ds.getConnection())
+				.isInstanceOf(TenantContextException.class);
+
+		verify(registry, never()).getDataSource(any());
+	}
+
+	@Test
+	void schemaTenantStrategy_routesToBootstrapConnection_inPlatformScope() throws SQLException {
 		DataSource bootstrap = mock(DataSource.class);
 		Connection conn      = mock(Connection.class);
 		when(bootstrap.getConnection()).thenReturn(conn);
@@ -104,10 +118,124 @@ class TenantAwareDataSourceTest {
 		TenantAwareDataSource ds = new TenantAwareDataSource(
 				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
 
-		// No tenant in context
+		TenantContext.runInPlatformScope(() -> {
+			try {
+				ds.getConnection();
+			} catch (SQLException e) {
+				throw new RuntimeException(e);
+			}
+		});
+
+		verify(registry).getDataSource(null);
+	}
+
+	@Test
+	void schemaTenantStrategy_platformScopeOverridesBoundTenant() throws SQLException {
+		TenantContext.set(TenantDetails.builder("acme").build());
+
+		DataSource bootstrap = mock(DataSource.class);
+		Connection conn      = mock(Connection.class);
+		when(bootstrap.getConnection()).thenReturn(conn);
+
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(bootstrap);
+
+		TenantAwareDataSource ds = new TenantAwareDataSource(
+				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+
+		TenantContext.callInPlatformScope(() -> {
+			try {
+				return ds.getConnection();
+			} catch (SQLException e) {
+				throw new RuntimeException(e);
+			}
+		});
+
+		verify(registry).getDataSource(null);
+		verify(registry, never()).getDataSource("acme");
+	}
+
+	@Test
+	void schemaTenantStrategy_fallsBackToBootstrapConnection_whenOptOutEnabled() throws SQLException {
+		DataSource bootstrap = mock(DataSource.class);
+		Connection conn      = mock(Connection.class);
+		when(bootstrap.getConnection()).thenReturn(conn);
+
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(bootstrap);
+
+		TenantAwareDataSource ds = new TenantAwareDataSource(
+				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+		ds.setFailOnMissingContext(false);
+
+		// No tenant in context — legacy fallback opt-in
 		ds.getConnection();
 
 		verify(registry).getDataSource(null);
+	}
+
+	// -------------------------------------------------------------------------
+	// Application startup window
+	// -------------------------------------------------------------------------
+
+	@Test
+	void schemaTenantStrategy_routesToBootstrapConnection_duringStartupPhase() throws SQLException {
+		DataSource bootstrap = mock(DataSource.class);
+		Connection conn      = mock(Connection.class);
+		when(bootstrap.getConnection()).thenReturn(conn);
+
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(bootstrap);
+
+		TenantAwareDataSource ds = new TenantAwareDataSource(
+				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+		ds.setStartupPhase(true);
+
+		ds.getConnection();
+
+		verify(registry).getDataSource(null);
+	}
+
+	@Test
+	void startupPhase_closesAfterSingletonsInstantiated_andFailsClosedAgain() throws SQLException {
+		DataSource bootstrap = mock(DataSource.class);
+		Connection conn      = mock(Connection.class);
+		when(bootstrap.getConnection()).thenReturn(conn);
+
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(bootstrap);
+
+		TenantAwareDataSource ds = new TenantAwareDataSource(
+				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+		ds.setStartupPhase(true);
+		assertThat(ds.isStartupPhase()).isTrue();
+
+		ds.afterSingletonsInstantiated();
+
+		assertThat(ds.isStartupPhase()).isFalse();
+		assertThatThrownBy(() -> ds.getConnection())
+				.isInstanceOf(TenantContextException.class);
+	}
+
+	@Test
+	void startupPhase_doesNotOverrideABoundTenant() throws SQLException {
+		TenantContext.set(TenantDetails.builder("acme").build());
+
+		DataSource tenantDs = mock(DataSource.class);
+		Connection conn     = mock(Connection.class);
+		when(tenantDs.getConnection()).thenReturn(conn);
+
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource("acme")).thenReturn(tenantDs);
+
+		TenantAwareDataSource ds = new TenantAwareDataSource(
+				TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+		ds.setStartupPhase(true);
+
+		ds.getConnection();
+
+		verify(registry).getDataSource("acme");
+		verify(registry, never()).getDataSource(null);
 	}
 
 	// -------------------------------------------------------------------------

@@ -68,6 +68,17 @@ public final class TenantCoreBeanPropertyFix {
 		BeanIntrospector.get().addBeanPropertyPostProcessor((builder, beanOrNestedClass) -> {
 			if (builder.getField().isEmpty() && builder.getWriteMethod().isEmpty()) {
 				builder.ignoreMode(IgnoreMode.IGNORE_PROPERTY);
+				return builder;
+			}
+			// A field marked @jakarta.persistence.Transient is, by the JPA contract, not persisted.
+			// Holon's own JPA post-processor only downgrades it to IGNORE_INCLUDE_NESTED, which is
+			// a no-op for a scalar property — so the Datastore would still try to read and write it
+			// (e.g. UserInvitation#rawToken, which must never reach the database). Exclude it
+			// outright instead; a property the persistence provider ignores has no business in the
+			// Datastore's property model either.
+			if (builder.getField().isPresent()
+					&& builder.getField().get().isAnnotationPresent(jakarta.persistence.Transient.class)) {
+				builder.ignoreMode(IgnoreMode.IGNORE_PROPERTY);
 			}
 			return builder;
 		});

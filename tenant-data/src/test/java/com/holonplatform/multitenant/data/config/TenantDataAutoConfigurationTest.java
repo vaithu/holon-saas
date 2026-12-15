@@ -153,6 +153,18 @@ class TenantDataAutoConfigurationTest {
 	}
 
 	@Test
+	void tenantAwareDataSource_failsClosedByDefault_andPropertyOptsOut() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.run(ctx -> assertThat(ctx.getBean(TenantAwareDataSource.class).isFailOnMissingContext()).isTrue());
+
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.fail-on-missing-context=false")
+				.run(ctx -> assertThat(ctx.getBean(TenantAwareDataSource.class).isFailOnMissingContext()).isFalse());
+	}
+
+	@Test
 	void tenantAwareDataSource_usesConfiguredStrategy() {
 		contextRunner
 				.withUserConfiguration(ProviderConfig.class)

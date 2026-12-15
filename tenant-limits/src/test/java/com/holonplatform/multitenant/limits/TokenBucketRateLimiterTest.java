@@ -160,6 +160,99 @@ class TokenBucketRateLimiterTest {
         assertThat(bounded.trackedBucketCount()).isLessThanOrEqualTo(5);
     }
 
+    // ── attempt() metadata ────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("attempt returns remaining tokens and a reset time for an allowed request")
+    void attempt_allowed_carriesRemainingAndReset() {
+        RateLimitResult result = limiter.attempt("acme", "test.api");
+        assertThat(result.allowed()).isTrue();
+        assertThat(result.remaining()).isEqualTo(2);
+        assertThat(result.resetAtEpochMs())
+                .isGreaterThanOrEqualTo(System.currentTimeMillis());
+    }
+
+    @Test
+    @DisplayName("attempt reports when the next token appears when the request is denied")
+    void attempt_denied_resetIsWhenNextTokenAppears() {
+        limiter.registerDefinition("test.slow", TenantRateLimiter.LimitDefinition.perHour(1));
+        assertThat(limiter.attempt("acme", "test.slow").allowed()).isTrue();
+
+        long beforeMs = System.currentTimeMillis();
+        RateLimitResult denied = limiter.attempt("acme", "test.slow");
+        assertThat(denied.allowed()).isFalse();
+        assertThat(denied.remaining()).isZero();
+        // A 1-per-hour bucket needs the best part of an hour to earn the next whole token.
+        assertThat(denied.resetAtEpochMs()).isGreaterThan(beforeMs + 59 * 60_000L);
+        assertThat(denied.retryAfterMs(beforeMs)).isPositive();
+    }
+
+    @Test
+    @DisplayName("acquireOrThrow exposes the RateLimitResult needed for 429 headers")
+    void acquireOrThrow_carriesResult() {
+        limiter.tryAcquire("acme", "test.fast");
+        assertThatExceptionOfType(RateLimitExceededException.class)
+                .isThrownBy(() -> limiter.acquireOrThrow("acme", "test.fast"))
+                .satisfies(ex -> {
+                    assertThat(ex.getResult().allowed()).isFalse();
+                    assertThat(ex.getRemaining()).isZero();
+                    assertThat(ex.getResetAtEpochMs())
+                            .isGreaterThan(System.currentTimeMillis() - 1_000L);
+                    assertThat(ex.getRetryAfterMs()).isBetween(0L, 2_000L);
+                });
+    }
+
+    // ── Unknown key policy ────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("an unregistered key is denied instead of throwing IllegalArgumentException")
+    void unknownKey_isDeniedByDefault() {
+        assertThat(limiter.isDenyUnknownKeys()).isTrue();
+
+        assertThat(limiter.tryAcquire("acme", "unknown.key")).isFalse();
+
+        RateLimitResult result = limiter.attempt("acme", "unknown.key");
+        assertThat(result.allowed()).isFalse();
+        assertThat(result.remaining()).isZero();
+        assertThat(limiter.remaining("acme", "unknown.key")).isZero();
+    }
+
+    @Test
+    @DisplayName("acquireOrThrow on an unregistered key throws RateLimitExceededException, not IAE")
+    void unknownKey_acquireOrThrow_isRateLimitFailure() {
+        assertThatExceptionOfType(RateLimitExceededException.class)
+                .isThrownBy(() -> limiter.acquireOrThrow("acme", "unknown.key"))
+                .satisfies(ex -> {
+                    assertThat(ex.getLimitKey()).isEqualTo("unknown.key");
+                    assertThat(ex.getResult().allowed()).isFalse();
+                });
+    }
+
+    @Test
+    @DisplayName("unregistered keys can be allowed explicitly with denyUnknownKeys=false")
+    void unknownKey_canBeAllowedByPolicy() {
+        TokenBucketRateLimiter permissive = new TokenBucketRateLimiter(
+                TokenBucketRateLimiter.DEFAULT_IDLE_EVICTION,
+                TokenBucketRateLimiter.DEFAULT_MAX_BUCKETS,
+                false);
+        permissive.registerDefinition("test.api", TenantRateLimiter.LimitDefinition.perMinute(3));
+
+        assertThat(permissive.isDenyUnknownKeys()).isFalse();
+        assertThat(permissive.tryAcquire("acme", "unknown.key")).isTrue();
+        assertThat(permissive.attempt("acme", "unknown.key").remaining())
+                .isEqualTo(Long.MAX_VALUE);
+        assertThat(permissive.remaining("acme", "unknown.key")).isEqualTo(Long.MAX_VALUE);
+        assertThatCode(() -> permissive.acquireOrThrow("acme", "unknown.key"))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("findDefinition is the non-throwing lookup; getDefinition stays strict")
+    void unknownKey_findDefinitionIsOptional() {
+        assertThat(limiter.findDefinition("unknown.key")).isEmpty();
+        assertThat(limiter.findDefinition("test.api")).isPresent();
+    }
+
     // ── Null guards ─────────────────────────────────────────────────────────────
 
     @Test

@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.invitations;
 import com.holonplatform.multitenant.invitations.exception.InvitationAlreadyAcceptedException;
 import com.holonplatform.multitenant.invitations.exception.InvitationException;
 import com.holonplatform.multitenant.invitations.exception.InvitationExpiredException;
+import com.holonplatform.multitenant.invitations.InvitationTokens;
 import com.holonplatform.multitenant.invitations.exception.InvitationNotFoundException;
 import com.holonplatform.multitenant.invitations.internal.DatabaseTenantInvitationService;
 import com.holonplatform.multitenant.invitations.internal.UserInvitationDatastoreHelper;
@@ -90,6 +91,10 @@ class DatabaseTenantInvitationServiceTest {
                     .filter(i -> i.status() == InvitationStatus.PENDING && i.expiresAt().isBefore(now))
                     .toList();
         });
+        when(datastoreHelper.deleteByToken(anyString())).thenAnswer(inv -> {
+            String tokenHash = inv.getArgument(0, String.class);
+            return store.remove(tokenHash) != null ? 1L : 0L;
+        });
         when(datastoreHelper.deleteByTenantId(anyString())).thenAnswer(inv -> {
             String tenantId = inv.getArgument(0, String.class);
             List<String> toRemove = store.values().stream()
@@ -101,6 +106,7 @@ class DatabaseTenantInvitationServiceTest {
         });
 
         tenantUserService = mock(TenantUserService.class);
+        when(tenantUserService.findByEmail(anyString(), anyString())).thenReturn(Optional.empty());
         when(tenantUserService.acceptInvitation(anyString(), anyString(), anyString(), any(TenantRole.class), any()))
                 .thenAnswer(inv -> TenantUser.builder(inv.getArgument(1), inv.getArgument(0), inv.getArgument(2))
                         .role(inv.getArgument(3)).build());
@@ -329,7 +335,7 @@ class DatabaseTenantInvitationServiceTest {
 
         List<UserInvitation> pending = service.findPendingByTenant("acme");
 
-        assertThat(pending).extracting(UserInvitation::token).containsExactly(second.token());
+        assertThat(pending).extracting(UserInvitation::tokenHash).containsExactly(second.tokenHash());
     }
 
     @Test
@@ -341,7 +347,7 @@ class DatabaseTenantInvitationServiceTest {
 
         List<UserInvitation> found = service.findByEmail("acme", "user@example.com");
 
-        assertThat(found).extracting(UserInvitation::token).containsExactly(invitation.token());
+        assertThat(found).extracting(UserInvitation::tokenHash).containsExactly(invitation.tokenHash());
     }
 
     @Test
@@ -386,9 +392,9 @@ class DatabaseTenantInvitationServiceTest {
 
     /** Directly rewrites the stored invitation's expiry to a moment in the past, deterministically. */
     private void expireNow(UserInvitation invitation) {
-        UserInvitation stored = store.get(invitation.token());
+        UserInvitation stored = store.get(invitation.tokenHash());
         stored.setExpiresAt(Instant.now().minusSeconds(60));
-        store.put(stored.token(), stored);
+        store.put(stored.tokenHash(), stored);
     }
 
     // ── deleteAll() ───────────────────────────────────────────────────────────
@@ -405,6 +411,7 @@ class DatabaseTenantInvitationServiceTest {
 
         assertThat(service.findByToken(acmeInv.token())).isEmpty();
         assertThat(service.findByToken(globexInv.token())).isPresent();
-        assertThat(service.findByToken(globexInv.token()).get().token()).isEqualTo(globexInv.token());
+        assertThat(service.findByToken(globexInv.token()).get().tokenHash())
+                .isEqualTo(InvitationTokens.hash(globexInv.token()));
     }
 }

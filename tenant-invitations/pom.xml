@@ -22,6 +22,10 @@
             <artifactId>holon-multi-tenant-users</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-permissions</artifactId>
+        </dependency>
+        <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
         </dependency>

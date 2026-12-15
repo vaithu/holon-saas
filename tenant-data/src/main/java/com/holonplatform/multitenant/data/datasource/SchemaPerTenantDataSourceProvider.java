@@ -9,9 +9,12 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.metrics.micrometer.MicrometerMetricsTrackerFactory;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 import java.util.Objects;
+import java.util.Properties;
 
 /**
  * A {@link TenantDataSourceProvider} for the {@code SCHEMA_PER_TENANT} strategy.
@@ -56,6 +59,8 @@ import java.util.Objects;
  */
 public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvider {
 
+	private static final Logger log = LoggerFactory.getLogger(SchemaPerTenantDataSourceProvider.class);
+
 	private final HikariConfig         baseConfig;
 	private final SchemaNameResolver   schemaNameResolver;
 	private final SchemaInitSqlProvider initSqlProvider;
@@ -92,12 +97,35 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 		this.schemaNameResolver = Objects.requireNonNull(schemaNameResolver, "schemaNameResolver must not be null");
 		this.initSqlProvider    = Objects.requireNonNull(initSqlProvider, "initSqlProvider must not be null");
 
-		// Derive base config from the master pool
+		// Derive base config from the master pool. Connection properties (TLS options,
+		// socket timeouts, application_name, ...), read-only mode and catalog/schema are
+		// part of the master's connection contract; dropping them on per-tenant pools used to
+		// connect tenants without TLS even though the master connection required it.
 		this.baseConfig = new HikariConfig();
 		baseConfig.setJdbcUrl(masterDataSource.getJdbcUrl());
 		baseConfig.setUsername(masterDataSource.getUsername());
 		baseConfig.setPassword(masterDataSource.getPassword());
 		baseConfig.setDriverClassName(masterDataSource.getDriverClassName());
+		copyMasterProperties(masterDataSource, baseConfig);
+	}
+
+	private static void copyMasterProperties(HikariDataSource master, HikariConfig target) {
+		Properties masterProps = master.getDataSourceProperties();
+		if (masterProps != null && !masterProps.isEmpty()) {
+			Properties copy = new Properties();
+			copy.putAll(masterProps);
+			target.setDataSourceProperties(copy);
+		}
+		target.setReadOnly(master.isReadOnly());
+		if (master.getCatalog() != null) {
+			target.setCatalog(master.getCatalog());
+		}
+		if (master.getSchema() != null) {
+			target.setSchema(master.getSchema());
+		}
+		if (master.getTransactionIsolation() != null) {
+			target.setTransactionIsolation(master.getTransactionIsolation());
+		}
 	}
 
 	/**
@@ -146,6 +174,18 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 		provider.setMaxPoolSize(properties.getPoolMaxSize());
 		provider.setIdleTimeoutMs(properties.getPoolIdleTimeoutMs());
 		provider.setMaxLifetimeMs(properties.getPoolMaxLifetimeMs());
+
+		// Startup connection-budget check: maxPools × poolMaxSize is the worst-case number
+		// of connections this registry can open against the database. Exceeding the database's
+		// max_connections turns a capacity mistake into an outage, so surface it immediately.
+		long maxTotal = properties.getMaxTotalConnections();
+		long worstCase = (long) properties.getMaxPools() * properties.getPoolMaxSize();
+		if (maxTotal > 0 && worstCase > maxTotal) {
+			log.warn("Tenant pool connection budget exceeded: maxPools ({}) × poolMaxSize ({}) = {} "
+					+ "connections, above holon.tenant.data.max-total-connections ({}). Lower max-pools "
+					+ "or pool-max-size, raise the budget, or front the database with a connection pooler.",
+					properties.getMaxPools(), properties.getPoolMaxSize(), worstCase, maxTotal);
+		}
 		return provider;
 	}
 
@@ -190,6 +230,24 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 			if (baseConfig.getDriverClassName() != null) {
 				config.setDriverClassName(baseConfig.getDriverClassName());
 			}
+			// Propagate the master connection contract (TLS/connection properties, read-only,
+			// catalog/schema, transaction isolation) to every per-tenant pool.
+			Properties baseProps = baseConfig.getDataSourceProperties();
+			if (baseProps != null && !baseProps.isEmpty()) {
+				Properties copy = new Properties();
+				copy.putAll(baseProps);
+				config.setDataSourceProperties(copy);
+			}
+			config.setReadOnly(baseConfig.isReadOnly());
+			if (baseConfig.getCatalog() != null) {
+				config.setCatalog(baseConfig.getCatalog());
+			}
+			if (baseConfig.getSchema() != null) {
+				config.setSchema(baseConfig.getSchema());
+			}
+			if (baseConfig.getTransactionIsolation() != null) {
+				config.setTransactionIsolation(baseConfig.getTransactionIsolation());
+			}
 
 			// tenantId == null means "platform/bootstrap connection" (see class javadoc) —
 			// no schema-switch SQL is applied, the connection lands on the default schema.
@@ -231,11 +289,19 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 				config.setMetricsTrackerFactory(new MicrometerMetricsTrackerFactory(meterRegistry));
 			}
 
-			return new HikariDataSource(config);
+			return createPool(config);
 		} catch (Exception e) {
 			throw new TenantDataSourceCreationException(tenantId,
 					"Failed to create DataSource for tenant '" + tenantId + "'", e);
 		}
+	}
+
+	/**
+	 * Instantiates the HikariCP pool for a tenant. Protected so tests can capture the built
+	 * {@link HikariConfig} without opening a real database connection.
+	 */
+	protected HikariDataSource createPool(HikariConfig config) {
+		return new HikariDataSource(config);
 	}
 }
 

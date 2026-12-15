@@ -160,7 +160,14 @@ public class TenantDataAutoConfiguration {
 	public TenantAwareDataSource tenantAwareDataSource(
 			TenantDataSourceRegistry registry,
 			TenantDataProperties properties) {
-		return new TenantAwareDataSource(properties.getSchemaStrategy(), registry);
+		TenantAwareDataSource dataSource = new TenantAwareDataSource(properties.getSchemaStrategy(), registry);
+		dataSource.setFailOnMissingContext(properties.isFailOnMissingContext());
+		// Infrastructure bootstrap (Hibernate dialect detection, platform Flyway migrations) needs
+		// the platform connection before any tenant or platform scope exists. The window closes in
+		// TenantAwareDataSource.afterSingletonsInstantiated(), i.e. before the context is refreshed,
+		// so every request and background thread of the running application still fails closed.
+		dataSource.setStartupPhase(true);
+		return dataSource;
 	}
 
 

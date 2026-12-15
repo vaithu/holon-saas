@@ -9,6 +9,7 @@ import org.springframework.stereotype.Service;
 
 import com.holonplatform.multitenant.TenantContextTemplate;
 import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.signup.SignupRequest;
 import com.holonplatform.multitenant.signup.SignupService;
@@ -78,7 +79,11 @@ public class DemoTenantProvisioner {
      * {@code job_role} attribute.
      */
     public void seedRolePermissions(TenantDetails tenant) {
-        TenantContextTemplate.run(tenant, () -> {
+        // Permission writes are guarded by @RequiresPermission, and this runs during provisioning
+        // before any user exists, so it needs the framework's explicit system scope. "No
+        // authentication present" would not be enough — an unauthenticated request must still be
+        // denied.
+        TenantContextTemplate.run(tenant, () -> SystemPermissionContext.runAsSystem(() -> {
             String tenantId = tenant.tenantId();
 
             // The owner (and any future admin) can do everything in their own workspace.
@@ -93,6 +98,6 @@ public class DemoTenantProvisioner {
             permissionService.setPermissions(tenantId, DemoRoles.ACCOUNTANT, ACCOUNTANT_PERMISSIONS);
 
             log.info("Seeded demo role permissions for tenant '{}'", tenantId);
-        });
+        }));
     }
 }

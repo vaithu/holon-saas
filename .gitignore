@@ -23,6 +23,9 @@ target/
 node_modules/
 *.log
 
+# JVM attach files written into module directories while tests run
+.attach_pid*
+
 # Vaadin build output, regenerated on every build
 **/src/main/frontend/generated/
 .vaadin/

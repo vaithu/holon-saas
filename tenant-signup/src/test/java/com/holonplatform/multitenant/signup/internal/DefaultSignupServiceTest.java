@@ -16,6 +16,7 @@ import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
 import com.holonplatform.multitenant.onboarding.internal.DefaultTenantOnboardingService;
 import com.holonplatform.multitenant.signup.AccountCredentialsStore;
+import com.holonplatform.multitenant.signup.SignupException;
 import com.holonplatform.multitenant.signup.SignupRequest;
 import com.holonplatform.multitenant.users.TenantUserService;
 import org.junit.jupiter.api.AfterEach;
@@ -65,7 +66,7 @@ class DefaultSignupServiceTest {
 
 		withRealSignupStack(harness -> {
 			SignupRequest request = SignupRequest
-					.builder(tenantId, "owner@" + tenantId + ".test", "s3cr3t!")
+					.builder(tenantId, "owner@" + tenantId + ".test", "s3cr3t!9")
 					.companyName("Acme Inc.")
 					.plan(TenantPlan.STARTER)
 					.build();
@@ -120,7 +121,7 @@ class DefaultSignupServiceTest {
 							.build())
 					.orThrow();
 
-			SignupRequest retryRequest = SignupRequest.builder(tenantId, email, "s3cr3t!")
+			SignupRequest retryRequest = SignupRequest.builder(tenantId, email, "s3cr3t!9")
 					.companyName("Acme Inc.")
 					.plan(TenantPlan.STARTER)
 					.build();
@@ -143,7 +144,7 @@ class DefaultSignupServiceTest {
 	}
 
 	@Test
-	void signup_resumingDoesNotDuplicateOwnerUser_whenOwnerAlreadyProvisioned() {
+	void signup_failsWithWorkspaceAlreadyExists_whenExistingTenantHasActiveOwner() {
 		String tenantId = "acme-" + UUID.randomUUID().toString().substring(0, 8);
 		String email = "owner@" + tenantId + ".test";
 
@@ -169,21 +170,24 @@ class DefaultSignupServiceTest {
 				TenantContext.clear();
 			}
 
-			SignupRequest retryRequest = SignupRequest.builder(tenantId, email, "s3cr3t!")
+			SignupRequest retryRequest = SignupRequest.builder(tenantId, email, "s3cr3t!9")
 					.companyName("Acme Inc.")
 					.plan(TenantPlan.STARTER)
 					.build();
 
-			assertThat(harness.signupService.signup(retryRequest).tenantId()).isEqualTo(tenantId);
+			// A workspace that already has an active owner must never be resumed by a fresh signup:
+			// allowing it would let anyone claim an existing workspace as a new OWNER.
+			assertThatThrownBy(() -> harness.signupService.signup(retryRequest))
+					.isInstanceOf(SignupException.class)
+					.hasMessageContaining("already exists");
 
 			TenantContext.set(tenant);
 			try {
-				// Exactly one owner user — resuming must not have created a second one.
 				assertThat(harness.tenantUserService.findByTenant(tenantId, 0, 10)).hasSize(1);
 			} finally {
 				TenantContext.clear();
 			}
-			assertThat(harness.credentialsStore.lastTenantId).isEqualTo(tenantId);
+			assertThat(harness.credentialsStore.lastTenantId).isNull();
 		});
 	}
 
@@ -199,7 +203,7 @@ class DefaultSignupServiceTest {
 					.status(com.holonplatform.multitenant.TenantStatus.PROVISIONING)
 					.build());
 
-			SignupRequest request = SignupRequest.builder(tenantId, email, "s3cr3t!")
+			SignupRequest request = SignupRequest.builder(tenantId, email, "s3cr3t!9")
 					.companyName("Acme Inc.")
 					.plan(TenantPlan.STARTER)
 					.build();
@@ -249,6 +253,11 @@ class DefaultSignupServiceTest {
 		try (TenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(provider, 10)) {
 			TenantAwareDataSource dataSource =
 					new TenantAwareDataSource(TenantSchemaStrategy.SCHEMA_PER_TENANT, registry);
+			// What TenantDataAutoConfiguration does for a real application: Hibernate may use the
+			// platform connection while the EntityManagerFactory is built. Spring closes the window
+			// (afterSingletonsInstantiated) before the test body runs, so the flow under test still
+			// routes strictly by TenantContext.
+			dataSource.setStartupPhase(true);
 
 			TenantSchemaInitializer schemaInitializer = new TenantSchemaInitializer(registry, schemaNameResolver);
 			schemaInitializer.setDialect(DatabaseDialect.H2);
@@ -278,7 +287,10 @@ class DefaultSignupServiceTest {
 							com.holonplatform.multitenant.config.TenantCoreAutoConfiguration.class,
 							com.holonplatform.multitenant.users.config.TenantUserAutoConfiguration.class))
 					.withUserConfiguration(EntityScanConfig.class)
-					.withBean(DataSource.class, () -> dataSource)
+					// Registered under its concrete type so Spring sees the SmartInitializingSingleton
+					// callback that closes the router's application-startup window before the test body
+					// runs — JPA bootstrap may use the platform connection, the flow under test may not.
+					.withBean(TenantAwareDataSource.class, () -> dataSource)
 					.withPropertyValues(
 							"spring.jpa.hibernate.ddl-auto=none",
 							"spring.jpa.open-in-view=false",

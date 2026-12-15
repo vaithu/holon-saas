@@ -69,6 +69,26 @@ public class TenantDataProperties {
 	/** Whether to create the tenant schema automatically on first access (requires CREATE SCHEMA privilege). Default: true. */
 	private boolean autoCreateSchema = true;
 
+	/**
+	 * Whether a connection request with no tenant bound and no platform-scope marker fails with
+	 * {@link com.holonplatform.multitenant.exception.TenantContextException} instead of falling
+	 * back to the platform/bootstrap pool. Default: {@code true} (fail closed).
+	 *
+	 * <p>Set to {@code false} only to restore the legacy fallback behaviour for an application
+	 * that deliberately relies on it — a lost tenant context then silently reads and writes the
+	 * platform schema.
+	 */
+	private boolean failOnMissingContext = true;
+
+	/**
+	 * Soft budget for the maximum number of database connections the per-tenant pool registry
+	 * may open ({@code maxPools × poolMaxSize}). At startup, a WARN is logged when the configured
+	 * values exceed this budget so the deployment does not exhaust the database's
+	 * {@code max_connections}. Default: {@code 1000}; use {@code 0} or a negative value to
+	 * disable the check.
+	 */
+	private long maxTotalConnections = 1000L;
+
 	// -------------------------------------------------------------------------
 	// Getters / setters
 	// -------------------------------------------------------------------------
@@ -105,5 +125,11 @@ public class TenantDataProperties {
 
 	public boolean isAutoCreateSchema() { return autoCreateSchema; }
 	public void setAutoCreateSchema(boolean autoCreateSchema) { this.autoCreateSchema = autoCreateSchema; }
+
+	public boolean isFailOnMissingContext() { return failOnMissingContext; }
+	public void setFailOnMissingContext(boolean failOnMissingContext) { this.failOnMissingContext = failOnMissingContext; }
+
+	public long getMaxTotalConnections() { return maxTotalConnections; }
+	public void setMaxTotalConnections(long maxTotalConnections) { this.maxTotalConnections = maxTotalConnections; }
 }
 

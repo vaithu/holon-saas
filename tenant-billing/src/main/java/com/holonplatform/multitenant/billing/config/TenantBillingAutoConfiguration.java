@@ -7,6 +7,7 @@ import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.SubscriptionDatastoreHelper;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 
@@ -44,8 +45,9 @@ public class TenantBillingAutoConfiguration {
     @ConditionalOnMissingBean(TenantBillingService.class)
     public TenantBillingService databaseTenantBillingService(
             SubscriptionDatastoreHelper subscriptionDatastoreHelper,
-            InvoiceDatastoreHelper invoiceDatastoreHelper) {
-        return new DatabaseTenantBillingService(subscriptionDatastoreHelper, invoiceDatastoreHelper);
+            InvoiceDatastoreHelper invoiceDatastoreHelper,
+            ApplicationEventPublisher eventPublisher) {
+        return new DatabaseTenantBillingService(subscriptionDatastoreHelper,
+                invoiceDatastoreHelper, eventPublisher);
     }
 }
-

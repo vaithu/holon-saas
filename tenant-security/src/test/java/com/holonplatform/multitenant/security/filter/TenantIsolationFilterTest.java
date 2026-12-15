@@ -78,14 +78,81 @@ class TenantIsolationFilterTest {
 	}
 
 	@Test
-	void filter_allowsRequest_whenNoTenantContext() throws Exception {
+	void filter_returns403_whenNoTenantContext() throws Exception {
 		authenticateAs(td("acme"));
-		// No TenantContext set
+		// No TenantContext set — fail closed
 
 		TenantIsolationFilter filter = new TenantIsolationFilter(TenantIdExtractor.fromTenantAwareUserDetails());
 		FilterChain chain = mock(FilterChain.class);
+		MockHttpServletResponse response = new MockHttpServletResponse();
 
-		filter.doFilter(new MockHttpServletRequest(), new MockHttpServletResponse(), chain);
+		filter.doFilter(new MockHttpServletRequest(), response, chain);
+
+		assertThat(response.getStatus()).isEqualTo(403);
+		verify(chain, never()).doFilter(any(), any());
+	}
+
+	@Test
+	void filter_returns403_whenExtractorCannotResolveTenant() throws Exception {
+		TenantContext.set(td("acme"));
+		// A principal that is not TenantAwareUserDetails (e.g. a JWT or custom UserDetails)
+		SecurityContextHolder.getContext().setAuthentication(
+				new UsernamePasswordAuthenticationToken("user@example.com", null, java.util.List.of()));
+
+		TenantIsolationFilter filter = new TenantIsolationFilter(TenantIdExtractor.fromTenantAwareUserDetails());
+		FilterChain chain = mock(FilterChain.class);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		filter.doFilter(new MockHttpServletRequest(), response, chain);
+
+		assertThat(response.getStatus()).isEqualTo(403);
+		verify(chain, never()).doFilter(any(), any());
+	}
+
+	@Test
+	void filter_allowsExemptPath_whenTenantCannotBeProven() throws Exception {
+		TenantContext.set(td("acme"));
+		SecurityContextHolder.getContext().setAuthentication(
+				new UsernamePasswordAuthenticationToken("user@example.com", null, java.util.List.of()));
+
+		TenantIsolationFilter filter = new TenantIsolationFilter(TenantIdExtractor.fromTenantAwareUserDetails());
+		filter.setExemptPaths(java.util.List.of("/public/**", "/actuator/health"));
+		FilterChain chain = mock(FilterChain.class);
+
+		filter.doFilter(new MockHttpServletRequest("GET", "/public/health"),
+				new MockHttpServletResponse(), chain);
+
+		verify(chain, times(1)).doFilter(any(), any());
+	}
+
+	@Test
+	void filter_allowsAnonymousAuthentication_untouched() throws Exception {
+		TenantContext.set(td("acme"));
+		SecurityContextHolder.getContext().setAuthentication(
+				new org.springframework.security.authentication.AnonymousAuthenticationToken(
+						"key", "anonymousUser",
+						org.springframework.security.core.authority.AuthorityUtils.createAuthorityList("ROLE_ANONYMOUS")));
+
+		TenantIsolationFilter filter = new TenantIsolationFilter(TenantIdExtractor.fromTenantAwareUserDetails());
+		FilterChain chain = mock(FilterChain.class);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		filter.doFilter(new MockHttpServletRequest(), response, chain);
+
+		assertThat(response.getStatus()).isEqualTo(200);
+		verify(chain, times(1)).doFilter(any(), any());
+	}
+
+	@Test
+	void filter_allowsMissingTenant_whenNotEnforced() throws Exception {
+		authenticateAs(td("acme"));
+
+		TenantIsolationFilter filter = new TenantIsolationFilter(TenantIdExtractor.fromTenantAwareUserDetails());
+		filter.setEnforced(false);
+		FilterChain chain = mock(FilterChain.class);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		filter.doFilter(new MockHttpServletRequest(), response, chain);
 
 		verify(chain, times(1)).doFilter(any(), any());
 	}

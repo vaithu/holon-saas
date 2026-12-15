@@ -5,13 +5,25 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
 import javax.sql.DataSource;
+import java.io.PrintWriter;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 /**
  * Unit tests for {@link BoundedTenantDataSourceRegistry}.
@@ -190,6 +202,228 @@ class BoundedTenantDataSourceRegistryTest {
 
 		// Provider must be called exactly once for the same tenant
 		assertThat(creationCount.get()).isEqualTo(1);
+	}
+
+	// -------------------------------------------------------------------------
+	// Safe eviction / lease tracking
+	// -------------------------------------------------------------------------
+
+	interface CloseableDataSource extends DataSource, AutoCloseable {
+		@Override
+		void close();
+	}
+
+	private static CloseableDataSource closeableMock() throws SQLException {
+		CloseableDataSource ds = mock(CloseableDataSource.class);
+		when(ds.getConnection()).thenReturn(mock(Connection.class));
+		return ds;
+	}
+
+	@Test
+	void lruEviction_defersCloseUntilInFlightConnectionIsReleased() throws Exception {
+		CloseableDataSource a = closeableMock();
+		CloseableDataSource b = closeableMock();
+		CloseableDataSource c = closeableMock();
+		Map<String, DataSource> pools = Map.of("a", a, "b", b, "c", c);
+		BoundedTenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(pools::get, 2);
+
+		DataSource viewA = registry.getDataSource("a");
+		Connection inFlight = viewA.getConnection();
+
+		registry.getDataSource("b");
+		registry.getDataSource("c"); // evicts "a" while its connection is in use
+
+		verify(a, never()).close();
+		assertThat(registry.activeTenantIds()).doesNotContain("a");
+
+		inFlight.close();
+		verify(a).close();
+	}
+
+	@Test
+	void explicitEvict_defersCloseUntilInFlightConnectionIsReleased() throws Exception {
+		CloseableDataSource a = closeableMock();
+		BoundedTenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(id -> a, 10);
+
+		DataSource viewA = registry.getDataSource("a");
+		Connection inFlight = viewA.getConnection();
+
+		registry.evict("a");
+		verify(a, never()).close();
+
+		inFlight.close();
+		verify(a).close();
+	}
+
+	@Test
+	void evict_takesCreateLock_soItCannotLoseRaceWithPoolCreation() throws Exception {
+		CloseableDataSource created = closeableMock();
+		CountDownLatch providerStarted = new CountDownLatch(1);
+		CountDownLatch allowCreate = new CountDownLatch(1);
+		TenantDataSourceProvider provider = id -> {
+			try {
+				providerStarted.countDown();
+				allowCreate.await(5, TimeUnit.SECONDS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			return created;
+		};
+		BoundedTenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(provider, 10);
+
+		Thread creator = new Thread(() -> registry.getDataSource("a"));
+		creator.start();
+		assertThat(providerStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+		Thread evictor = new Thread(() -> registry.evict("a"));
+		evictor.start();
+		// Evict must wait for the in-progress creation to finish instead of no-op'ing
+		// against an empty cache and leaving the newly created pool behind.
+		evictor.join(150);
+		assertThat(evictor.isAlive()).isTrue();
+
+		allowCreate.countDown();
+		creator.join(5000);
+		evictor.join(5000);
+
+		assertThat(registry.size()).isZero();
+		verify(created).close();
+	}
+
+	@Test
+	void close_closesPoolsOutsideCreateLock_soCreationIsNotStalled() throws Exception {
+		CountDownLatch closeStarted = new CountDownLatch(1);
+		CountDownLatch releaseClose = new CountDownLatch(1);
+		CloseableDataSource slow = closeableMock();
+		doAnswer(invocation -> {
+			closeStarted.countDown();
+			releaseClose.await(5, TimeUnit.SECONDS);
+			return null;
+		}).when(slow).close();
+
+		CloseableDataSource other = closeableMock();
+		TenantDataSourceProvider provider = id -> "a".equals(id) ? slow : other;
+		BoundedTenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(provider, 10);
+		registry.getDataSource("a");
+
+		Thread closer = new Thread(registry::close);
+		closer.start();
+		assertThat(closeStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+		ExecutorService exec = Executors.newSingleThreadExecutor();
+		try {
+			Future<DataSource> creation = exec.submit(() -> registry.getDataSource("b"));
+			// Must complete while close() is still blocked inside slow.close().
+			assertThat(creation.get(2, TimeUnit.SECONDS)).isNotNull();
+		} finally {
+			releaseClose.countDown();
+			closer.join(5000);
+			exec.shutdownNow();
+		}
+		registry.close();
+	}
+
+	@Test
+	void concurrentEvictionAndCheckout_neverHandsOutAClosedPool() throws Exception {
+		AtomicInteger seq = new AtomicInteger();
+		TenantDataSourceProvider provider = id -> new TrackingCloseableDataSource();
+
+		BoundedTenantDataSourceRegistry registry = new BoundedTenantDataSourceRegistry(provider, 3);
+		ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
+		int workers = 6;
+		CountDownLatch start = new CountDownLatch(1);
+		CountDownLatch done = new CountDownLatch(workers + 1);
+		ExecutorService exec = Executors.newFixedThreadPool(workers + 1);
+
+		for (int w = 0; w < workers; w++) {
+			final int worker = w;
+			exec.submit(() -> {
+				try {
+					start.await();
+					List<String> tenants = List.of("a", "b", "c", "d", "e");
+					for (int i = 0; i < 300; i++) {
+						String tenant = tenants.get((worker + i) % tenants.size());
+						DataSource ds = registry.getDataSource(tenant);
+						try (Connection c = ds.getConnection()) {
+							// lease acquired — pool must stay open until this returns
+						}
+					}
+				} catch (Throwable t) {
+					failures.add(t);
+				} finally {
+					done.countDown();
+				}
+			});
+		}
+		// Churn one-shot tenants so the bounded cache constantly evicts pools.
+		exec.submit(() -> {
+			try {
+				start.await();
+				for (int i = 0; i < 500; i++) {
+					registry.getDataSource("cold-" + seq.incrementAndGet());
+				}
+			} catch (Throwable t) {
+				failures.add(t);
+			} finally {
+				done.countDown();
+			}
+		});
+
+		start.countDown();
+		assertThat(done.await(20, TimeUnit.SECONDS)).isTrue();
+		exec.shutdownNow();
+
+		assertThat(failures).isEmpty();
+		registry.close();
+	}
+
+	/** Minimal DataSource whose getConnection fails once close() has run. */
+	static final class TrackingCloseableDataSource implements CloseableDataSource {
+		private final AtomicBoolean closed = new AtomicBoolean();
+		private final Connection connection = mock(Connection.class);
+
+		@Override
+		public Connection getConnection() throws SQLException {
+			if (closed.get()) {
+				throw new SQLException("pool closed");
+			}
+			return connection;
+		}
+
+		@Override
+		public Connection getConnection(String username, String password) throws SQLException {
+			return getConnection();
+		}
+
+		@Override
+		public void close() {
+			closed.set(true);
+		}
+
+		@Override
+		public PrintWriter getLogWriter() { return null; }
+
+		@Override
+		public void setLogWriter(PrintWriter out) { }
+
+		@Override
+		public void setLoginTimeout(int seconds) { }
+
+		@Override
+		public int getLoginTimeout() { return 0; }
+
+		@Override
+		public java.util.logging.Logger getParentLogger() throws SQLFeatureNotSupportedException {
+			throw new SQLFeatureNotSupportedException();
+		}
+
+		@Override
+		public <T> T unwrap(Class<T> iface) throws SQLException {
+			throw new SQLException("not a wrapper");
+		}
+
+		@Override
+		public boolean isWrapperFor(Class<?> iface) { return false; }
 	}
 
 	// -------------------------------------------------------------------------

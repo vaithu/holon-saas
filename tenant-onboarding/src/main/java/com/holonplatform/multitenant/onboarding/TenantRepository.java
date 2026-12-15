@@ -2,6 +2,8 @@ package com.holonplatform.multitenant.onboarding;
 
 import com.holonplatform.multitenant.TenantDetails;
 
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -32,6 +34,42 @@ public interface TenantRepository {
      * @return the saved tenant (may be the same instance or an enriched copy)
      */
     TenantDetails save(TenantDetails tenant);
+
+    /**
+     * Atomically creates a new tenant record, failing with
+     * {@link com.holonplatform.multitenant.onboarding.exception.TenantAlreadyExistsException}
+     * when a record with the same ID already exists.
+     *
+     * <p>Onboarding must not rely on an {@code exists()}-then-{@code save()} sequence: two
+     * concurrent onboardings can both observe "not exists" and the loser's later rollback can
+     * then delete the winner's row. Implementations backed by a unique key should perform a
+     * real insert and translate the constraint violation into
+     * {@code TenantAlreadyExistsException}. The default implementation keeps backward
+     * compatibility for existing SPIs by delegating to {@link #exists(String)} +
+     * {@link #save(TenantDetails)} (best effort, not atomic).
+     *
+     * @param tenant the tenant to create; must not be null
+     * @return the created tenant
+     * @throws com.holonplatform.multitenant.onboarding.exception.TenantAlreadyExistsException
+     *         if a tenant with the same ID already exists
+     */
+    default TenantDetails create(TenantDetails tenant) {
+        Objects.requireNonNull(tenant, "tenant must not be null");
+        if (exists(tenant.tenantId())) {
+            throw new com.holonplatform.multitenant.onboarding.exception.TenantAlreadyExistsException(
+                    tenant.tenantId());
+        }
+        return save(tenant);
+    }
+
+    /**
+     * Returns all tenant records. Used by stale-provisioning cleanup to find tenants stuck in
+     * {@code PROVISIONING}. The default returns an empty list so pre-existing SPI
+     * implementations keep compiling; {@code DatabaseTenantRepository} overrides it.
+     */
+    default List<TenantDetails> findAll() {
+        return List.of();
+    }
 
     /**
      * Loads a tenant by its unique identifier.

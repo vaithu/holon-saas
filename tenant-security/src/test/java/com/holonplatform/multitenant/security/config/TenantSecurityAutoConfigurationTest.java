@@ -77,6 +77,18 @@ class TenantSecurityAutoConfigurationTest {
 	}
 
 	@Test
+	void autoConfig_isolationFilter_usesConfiguredExemptPaths() {
+		contextRunner
+				.withPropertyValues("holon.tenant.security.isolation-exempt-paths[0]=/public/**")
+				.run(ctx -> {
+					FilterRegistrationBean<?> reg = ctx.getBean("tenantIsolationFilterRegistration",
+							FilterRegistrationBean.class);
+					TenantIsolationFilter filter = (TenantIsolationFilter) reg.getFilter();
+					assertThat(filter.getExemptPaths()).containsExactly("/public/**");
+				});
+	}
+
+	@Test
 	void autoConfig_isolationFilter_usesConfiguredOrder() {
 		contextRunner
 				.withPropertyValues("holon.tenant.security.isolation-filter-order=-200")

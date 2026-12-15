@@ -7,6 +7,7 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantResolver;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.exception.TenantNotFoundException;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -15,6 +16,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -194,6 +196,77 @@ class TenantContextFilterTest {
 	void constructor_throwsOnNullLoader() {
 		assertThatThrownBy(() -> new TenantContextFilter(req -> Optional.empty(), null))
 				.isInstanceOf(NullPointerException.class);
+	}
+
+	@Test
+	void doFilter_loadsTenantDetailsInPlatformScope() throws Exception {
+		AtomicBoolean platformScopeDuringLoad = new AtomicBoolean(false);
+		TenantDetails tenant = activeTenant("acme");
+		TenantContextFilter filter = new TenantContextFilter(
+				req -> Optional.of("acme"),
+				id -> {
+					platformScopeDuringLoad.set(TenantContext.isPlatformScope());
+					return tenant;
+				});
+		FilterChain chain = (req, res) ->
+				assertThat(TenantContext.require().tenantId()).isEqualTo("acme");
+
+		filter.doFilter(new MockHttpServletRequest("GET", "/t/acme"), new MockHttpServletResponse(), chain);
+
+		assertThat(platformScopeDuringLoad.get()).isTrue();
+		// platform scope marker must not leak into the request
+		assertThat(TenantContext.isPlatformScope()).isFalse();
+	}
+
+	// -------------------------------------------------------------------------
+	// Servlet async dispatch
+	// -------------------------------------------------------------------------
+
+	@Test
+	void doFilter_asyncDispatch_rebindsTenantFromRequestAttribute() throws Exception {
+		TenantContextFilter filter = new TenantContextFilter(
+				req -> { throw new AssertionError("resolver must not be re-run on ASYNC dispatch"); },
+				id -> { throw new AssertionError("loader must not be re-run on ASYNC dispatch"); });
+
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/t/acme/async");
+		request.setDispatcherType(DispatcherType.ASYNC);
+		request.setAsyncStarted(false);
+		request.setAttribute(TenantContextFilter.TENANT_ATTRIBUTE, activeTenant("acme"));
+
+		FilterChain chain = (req, res) ->
+				assertThat(TenantContext.require().tenantId()).isEqualTo("acme");
+
+		filter.doFilter(request, new MockHttpServletResponse(), chain);
+
+		assertThat(TenantContext.isSet()).isFalse();
+	}
+
+	@Test
+	void doFilter_asyncStartedDispatch_keepsTenantBound_andAsyncDispatchClearsAfter() throws Exception {
+		TenantDetails tenant = activeTenant("acme");
+		TenantContextFilter filter = new TenantContextFilter(req -> Optional.of("acme"), id -> tenant);
+
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/t/acme/async");
+		request.setAsyncStarted(true);
+
+		FilterChain initialChain = (req, res) ->
+				assertThat(TenantContext.require().tenantId()).isEqualTo("acme");
+
+		filter.doFilter(request, new MockHttpServletResponse(), initialChain);
+
+		// The initial dispatch started async processing — must not wipe the bound tenant.
+		assertThat(TenantContext.isSet()).isTrue();
+		assertThat(TenantContext.require().tenantId()).isEqualTo("acme");
+
+		// Second (ASYNC) dispatch after async completion must re-bind and clear afterwards.
+		request.setDispatcherType(DispatcherType.ASYNC);
+		request.setAsyncStarted(false);
+		FilterChain asyncChain = (req, res) ->
+				assertThat(TenantContext.require().tenantId()).isEqualTo("acme");
+
+		filter.doFilter(request, new MockHttpServletResponse(), asyncChain);
+
+		assertThat(TenantContext.isSet()).isFalse();
 	}
 }
 

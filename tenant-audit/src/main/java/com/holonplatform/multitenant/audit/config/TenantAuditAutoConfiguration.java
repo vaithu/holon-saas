@@ -2,9 +2,11 @@ package com.holonplatform.multitenant.audit.config;
 
 import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.audit.ActorResolver;
+import com.holonplatform.multitenant.audit.IpAddressResolver;
 import com.holonplatform.multitenant.audit.SecurityContextActorResolver;
 import com.holonplatform.multitenant.audit.TenantAuditService;
 import com.holonplatform.multitenant.audit.internal.*;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -28,6 +30,9 @@ import org.springframework.context.annotation.Import;
  *       {@code AuditorAware}. {@link SystemActorResolver} (always {@code "system"}, no Spring
  *       Security lookup at all) remains available for explicit use if preferred.</li>
  *   <li>{@link AuditAspect} — conditionally, only when AspectJ is on the classpath</li>
+ *   <li>{@link com.holonplatform.multitenant.audit.IpAddressResolver} —
+ *       {@link HttpRequestIpAddressResolver}, which records the current servlet request's
+ *       remote address when Spring Web is on the classpath and nothing otherwise</li>
  * </ul>
  */
 @AutoConfiguration
@@ -62,11 +67,23 @@ public class TenantAuditAutoConfiguration {
         return new SecurityContextActorResolver();
     }
 
+    /**
+     * Registers the default client-IP resolver. No classpath conditional is needed: the
+     * implementation looks Spring Web up reflectively and degrades to "no IP address" when it
+     * is absent, so applications without a web layer still start.
+     */
+    @Bean
+    @ConditionalOnMissingBean(IpAddressResolver.class)
+    public IpAddressResolver ipAddressResolver() {
+        return new HttpRequestIpAddressResolver();
+    }
+
     @Bean
     @ConditionalOnMissingBean(AuditAspect.class)
     @ConditionalOnClass(name = "org.aspectj.lang.annotation.Aspect")
-    public AuditAspect auditAspect(TenantAuditService auditService, ActorResolver actorResolver) {
-        return new AuditAspect(auditService, actorResolver);
+    public AuditAspect auditAspect(TenantAuditService auditService, ActorResolver actorResolver,
+                                   ObjectProvider<IpAddressResolver> ipAddressResolver) {
+        return new AuditAspect(auditService, actorResolver, ipAddressResolver.getIfAvailable());
     }
 }
 

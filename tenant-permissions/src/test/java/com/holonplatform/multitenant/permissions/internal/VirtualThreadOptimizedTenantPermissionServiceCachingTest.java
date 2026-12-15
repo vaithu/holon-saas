@@ -153,6 +153,7 @@ class VirtualThreadOptimizedTenantPermissionServiceCachingTest {
         authenticateAs("umbrella", "bob@umbrella.com");
         service.currentUserHasPermission("X");
 
+        TenantContext.clear();
         service.clearPermissions("acme");
 
         authenticateAs("acme", "alice@acme.com");

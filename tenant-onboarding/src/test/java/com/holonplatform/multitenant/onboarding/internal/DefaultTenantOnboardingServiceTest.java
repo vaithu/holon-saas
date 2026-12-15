@@ -7,11 +7,13 @@ import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
+import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.event.TenantOnboardingCompletedEvent;
 import com.holonplatform.multitenant.onboarding.event.TenantOnboardingFailedEvent;
 import com.holonplatform.multitenant.onboarding.exception.TenantAlreadyExistsException;
 import com.holonplatform.multitenant.onboarding.exception.TenantOnboardingException;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -255,6 +257,169 @@ class DefaultTenantOnboardingServiceTest {
         reset(schemaInitializer);
         assertThat(svc.onboard(TenantOnboardingRequest.builder("retryable").plan(TenantPlan.FREE).build())
                 .tenant().status()).isEqualTo(TenantStatus.ACTIVE);
+    }
+
+    // ── Atomic creation / takeover-safe rollback ───────────────────────────
+
+    @Test
+    @DisplayName("creation race loser throws TenantAlreadyExistsException and never deletes winner's row")
+    void onboard_creationRace_doesNotDeleteWinnerRow() {
+        // Simulate: exists() observed false (stale read), then create() loses the insert race.
+        class RacingRepository extends DeletingFakeTenantRepository {
+            @Override
+            public boolean exists(String tenantId) {
+                return false;
+            }
+
+            @Override
+            public TenantDetails create(TenantDetails tenant) {
+                store.put(tenant.tenantId(), TenantDetails.builder(tenant.tenantId())
+                        .status(TenantStatus.PROVISIONING).build());
+                throw new TenantAlreadyExistsException(tenant.tenantId());
+            }
+        }
+        RacingRepository racing = new RacingRepository();
+        DefaultTenantOnboardingService svc =
+                new DefaultTenantOnboardingService(racing, schemaInitializer, eventPublisher);
+
+        assertThatExceptionOfType(TenantAlreadyExistsException.class)
+                .isThrownBy(() -> svc.onboard(
+                        TenantOnboardingRequest.builder("contended").plan(TenantPlan.FREE).build()));
+
+        assertThat(racing.findById("contended"))
+                .describedAs("loser must not roll back the winner's PROVISIONING row")
+                .isPresent()
+                .get().extracting(TenantDetails::status).isEqualTo(TenantStatus.PROVISIONING);
+        verifyNoInteractions(schemaInitializer);
+        verify(eventPublisher, never()).publishEvent(any());
+    }
+
+    @Test
+    @DisplayName("onboard rollback drops schema and removes row created by this invocation")
+    void onboard_migrationFailure_dropsSchemaAndRow() {
+        DeletingFakeTenantRepository deleting = new DeletingFakeTenantRepository();
+        DefaultTenantOnboardingService svc =
+                new DefaultTenantOnboardingService(deleting, schemaInitializer, eventPublisher);
+        doThrow(new RuntimeException("migration exploded")).when(schemaInitializer).migrate("dropschema");
+
+        assertThatExceptionOfType(TenantOnboardingException.class)
+                .isThrownBy(() -> svc.onboard(
+                        TenantOnboardingRequest.builder("dropschema").plan(TenantPlan.FREE).build()));
+
+        verify(schemaInitializer).dropSchema("dropschema");
+        assertThat(deleting.exists("dropschema")).isFalse();
+    }
+
+    // ── Recovery: resume / stale cleanup ──────────────────────────────────
+
+    @Test
+    @DisplayName("resumeProvisioning completes a tenant left in PROVISIONING")
+    void resumeProvisioning_activatesStuckTenant() {
+        repository.save(TenantDetails.builder("stuck").plan(TenantPlan.FREE)
+                .status(TenantStatus.PROVISIONING)
+                .attribute(TenantOnboardingService.PROVISIONING_STARTED_AT_ATTRIBUTE,
+                        Long.toString(System.currentTimeMillis()))
+                .build());
+
+        TenantOnboardingResult result = service.resumeProvisioning("stuck");
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.tenant().status()).isEqualTo(TenantStatus.ACTIVE);
+        verify(schemaInitializer).migrate("stuck");
+        assertThat(repository.findById("stuck")).get()
+                .extracting(TenantDetails::status).isEqualTo(TenantStatus.ACTIVE);
+    }
+
+    @Test
+    @DisplayName("resumeProvisioning returns an already ACTIVE tenant without re-migrating")
+    void resumeProvisioning_active_isIdempotent() {
+        service.onboard(TenantOnboardingRequest.builder("already").plan(TenantPlan.FREE).build());
+        reset(schemaInitializer);
+
+        TenantOnboardingResult result = service.resumeProvisioning("already");
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.tenant().status()).isEqualTo(TenantStatus.ACTIVE);
+        verifyNoInteractions(schemaInitializer);
+    }
+
+    @Test
+    @DisplayName("resumeProvisioning fails for unknown tenant")
+    void resumeProvisioning_unknown_throws() {
+        assertThatExceptionOfType(TenantOnboardingException.class)
+                .isThrownBy(() -> service.resumeProvisioning("missing"));
+    }
+
+    @Test
+    @DisplayName("cleanupStaleProvisioning removes only PROVISIONING tenants older than threshold")
+    void cleanupStaleProvisioning_removesOnlyStaleProvisioning() {
+        DeletingFakeTenantRepository deleting = new DeletingFakeTenantRepository();
+        DefaultTenantOnboardingService svc =
+                new DefaultTenantOnboardingService(deleting, schemaInitializer, eventPublisher);
+
+        long tenMinutesAgo = System.currentTimeMillis() - Duration.ofMinutes(10).toMillis();
+        deleting.save(TenantDetails.builder("stale").plan(TenantPlan.FREE)
+                .status(TenantStatus.PROVISIONING)
+                .attribute(TenantOnboardingService.PROVISIONING_STARTED_AT_ATTRIBUTE,
+                        Long.toString(tenMinutesAgo))
+                .build());
+        deleting.save(TenantDetails.builder("fresh").plan(TenantPlan.FREE)
+                .status(TenantStatus.PROVISIONING)
+                .attribute(TenantOnboardingService.PROVISIONING_STARTED_AT_ATTRIBUTE,
+                        Long.toString(System.currentTimeMillis()))
+                .build());
+        deleting.save(TenantDetails.builder("active-old").plan(TenantPlan.FREE)
+                .status(TenantStatus.ACTIVE)
+                .attribute(TenantOnboardingService.PROVISIONING_STARTED_AT_ATTRIBUTE,
+                        Long.toString(tenMinutesAgo))
+                .build());
+        // Legacy row without a provisioning timestamp is treated as stale so it can't strand forever.
+        deleting.save(TenantDetails.builder("legacy").plan(TenantPlan.FREE)
+                .status(TenantStatus.PROVISIONING)
+                .build());
+
+        int removed = svc.cleanupStaleProvisioning(Duration.ofMinutes(1));
+
+        assertThat(removed).isEqualTo(2);
+        assertThat(deleting.exists("stale")).isFalse();
+        assertThat(deleting.exists("legacy")).isFalse();
+        assertThat(deleting.exists("fresh")).isTrue();
+        assertThat(deleting.exists("active-old")).isTrue();
+        verify(schemaInitializer).dropSchema("stale");
+        verify(schemaInitializer).dropSchema("legacy");
+    }
+
+    @Test
+    @DisplayName("listener failure is logged and surfaced on the successful result")
+    void onboard_listenerFailure_surfacedOnResult() {
+        doThrow(new RuntimeException("listener boom")).when(eventPublisher).publishEvent(any());
+
+        TenantOnboardingResult result = service.onboard(
+                TenantOnboardingRequest.builder("listener-fail").plan(TenantPlan.FREE).build());
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.hasListenerFailures()).isTrue();
+        assertThat(result.listenerFailures()).hasSize(1);
+        assertThat(result.listenerFailures().getFirst())
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("listener boom");
+    }
+
+    @Test
+    @DisplayName("onboard publishes events outside platform scope so tenant-scoped listeners route correctly")
+    void onboard_publishesEventsOutsidePlatformScope() {
+        java.util.concurrent.atomic.AtomicBoolean platformScopeDuringPublish =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        doAnswer(invocation -> {
+            platformScopeDuringPublish.set(TenantContext.isPlatformScope());
+            return null;
+        }).when(eventPublisher).publishEvent(any());
+
+        TenantOnboardingResult result = service.onboard(
+                TenantOnboardingRequest.builder("listener-scope").plan(TenantPlan.FREE).build());
+
+        assertThat(result.success()).isTrue();
+        assertThat(platformScopeDuringPublish.get()).isFalse();
     }
 
     @Test
