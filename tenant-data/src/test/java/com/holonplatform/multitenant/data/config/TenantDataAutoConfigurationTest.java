@@ -6,8 +6,11 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.data.SchemaInitSqlProvider;
 import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
+import com.holonplatform.multitenant.data.TenantPoolRegistryStatus;
 import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import com.holonplatform.multitenant.data.datasource.BoundedTenantDataSourceRegistry;
+import com.holonplatform.multitenant.data.internal.TenantMigrationHealthIndicator;
+import com.holonplatform.multitenant.data.internal.TenantPoolRegistryHealthIndicator;
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
@@ -38,7 +41,8 @@ import static org.assertj.core.api.Assertions.*;
 class TenantDataAutoConfigurationTest {
 
 	private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
-			.withConfiguration(AutoConfigurations.of(TenantDataAutoConfiguration.class));
+			.withConfiguration(AutoConfigurations.of(TenantDataAutoConfiguration.class,
+					TenantDataHealthAutoConfiguration.class));
 
 	// -------------------------------------------------------------------------
 	// SchemaNameResolver
@@ -118,6 +122,45 @@ class TenantDataAutoConfigurationTest {
 					// Registry is created with the configured max size
 					assertThat(ctx).hasSingleBean(TenantDataSourceRegistry.class);
 				});
+	}
+
+	@Test
+	void autoConfig_enforcesTheConnectionBudgetFromProperties() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.max-pools=10",
+						"holon.tenant.data.pool-max-size=5",
+						"holon.tenant.data.max-total-connections=20")
+				.run(ctx -> {
+					TenantPoolRegistryStatus status = ctx.getBean(TenantDataSourceRegistry.class).status();
+					assertThat(status.maxPools()).isEqualTo(10);
+					assertThat(status.maxConnectionsPerPool()).isEqualTo(5);
+					assertThat(status.maxTotalConnections()).isEqualTo(20L);
+					assertThat(status.budgetEnforced()).isTrue();
+					assertThat(status.budgetPools()).isEqualTo(4L);
+				});
+	}
+
+	// -------------------------------------------------------------------------
+	// Health indicators (optional, only when Spring Boot's health API is present)
+	// -------------------------------------------------------------------------
+
+	@Test
+	void autoConfig_registersHealthIndicators_whenRegistryPresent() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.run(ctx -> {
+					assertThat(ctx).hasSingleBean(TenantPoolRegistryHealthIndicator.class);
+					assertThat(ctx).hasSingleBean(TenantMigrationHealthIndicator.class);
+				});
+	}
+
+	@Test
+	void autoConfig_registersNoHealthIndicators_withoutRegistry() {
+		contextRunner.run(ctx -> {
+			assertThat(ctx).doesNotHaveBean(TenantPoolRegistryHealthIndicator.class);
+			assertThat(ctx).doesNotHaveBean(TenantMigrationHealthIndicator.class);
+		});
 	}
 
 	// -------------------------------------------------------------------------

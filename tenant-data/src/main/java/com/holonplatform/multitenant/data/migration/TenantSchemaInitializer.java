@@ -12,6 +12,7 @@ import org.springframework.context.ApplicationEventPublisher;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.time.Instant;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -20,6 +21,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -137,6 +139,13 @@ public class TenantSchemaInitializer {
 	private final AtomicBoolean sharedWarningLogged = new AtomicBoolean();
 
 	/**
+	 * What this initializer has done since it was created, for health checks and diagnostics.
+	 * Updated atomically per outcome; the counters are per instance and reset on restart.
+	 */
+	private final AtomicReference<TenantMigrationStatus> status =
+			new AtomicReference<>(TenantMigrationStatus.empty());
+
+	/**
 	 * Creates a new initializer.
 	 *
 	 * @param registry          tenant DataSource registry; must not be null
@@ -206,6 +215,21 @@ public class TenantSchemaInitializer {
 	}
 
 	/**
+	 * What this initializer has done since it was created: how many tenant migrations
+	 * succeeded, failed or were skipped because the strategy is {@code SHARED}, plus the most
+	 * recent success and failure.
+	 *
+	 * <p>This is observability, not a ledger: the counters describe this JVM and reset on
+	 * restart. It exists because a failed tenant migration is otherwise invisible — the pool is
+	 * evicted, the tenant simply stops working, and nothing outside the logs says why.
+	 *
+	 * @return the migration state; never {@code null}
+	 */
+	public TenantMigrationStatus migrationStatus() {
+		return status.get();
+	}
+
+	/**
 	 * Whether {@link #dropSchema(String)} actually erases a tenant's data.
 	 *
 	 * <p>{@code true} only for {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}, the one strategy
@@ -271,6 +295,7 @@ public class TenantSchemaInitializer {
 			} else {
 				log.debug("Strategy is SHARED — skipping tenant migration for '{}'", tenantId);
 			}
+			recordSkippedShared();
 			return;
 		}
 
@@ -315,8 +340,10 @@ public class TenantSchemaInitializer {
 
 			// Publish event
 			publishEvent(tenantId, schema, migrations);
+			recordSuccess(tenantId);
 
 		} catch (Exception e) {
+			recordFailure(tenantId, e);
 			cleanupFailedMigration(tenantId, schema, createdSchema, e);
 			throw new TenantMigrationException(tenantId, schema, e);
 		}
@@ -470,6 +497,28 @@ public class TenantSchemaInitializer {
 					+ "Flyway will use the connection's default schema", tenantId, e);
 		}
 		return schemaNameResolver.resolveSchema(tenantId);
+	}
+
+	private void recordSuccess(String tenantId) {
+		status.updateAndGet(current -> current.withSuccess(tenantId, Instant.now()));
+	}
+
+	private void recordFailure(String tenantId, Exception failure) {
+		status.updateAndGet(current -> current.withFailure(tenantId, describe(failure), Instant.now()));
+	}
+
+	private void recordSkippedShared() {
+		status.updateAndGet(TenantMigrationStatus::withSkippedShared);
+	}
+
+	/**
+	 * A failure description short enough for a health endpoint, keeping the exception type so the
+	 * cause is still recognisable when the message alone is not.
+	 */
+	private static String describe(Exception failure) {
+		String message = failure.getMessage();
+		String text = failure.getClass().getSimpleName() + (message == null ? "" : ": " + message);
+		return text.length() <= 500 ? text : text.substring(0, 500) + "…";
 	}
 
 	private void evictPoolQuietly(String tenantId, String context) {

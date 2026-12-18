@@ -1,7 +1,9 @@
 package com.holonplatform.multitenant.data.datasource;
 
 import com.holonplatform.jdbc.TenantDataSourceProvider;
+import com.holonplatform.multitenant.data.TenantConnectionBudgetExceededException;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
+import com.holonplatform.multitenant.data.TenantPoolRegistryStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,9 +20,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -129,6 +133,35 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	private final int                      maxSize;
 
 	/**
+	 * Declared maximum connections a single pool may open
+	 * ({@code holon.tenant.data.pool-max-size}); {@code -1} when unknown. Only used to translate
+	 * the connection budget into a number of pools.
+	 */
+	private final int maxConnectionsPerPool;
+
+	/** Global connection budget ({@code holon.tenant.data.max-total-connections}); {@code <= 0} disables it. */
+	private final long maxTotalConnections;
+
+	/**
+	 * How many pools the budget allows, or {@code -1} when no budget is enforced. {@code 0} means
+	 * one pool may not exceed the whole budget, so no pool can ever be opened.
+	 */
+	private final long budgetPools;
+
+	/**
+	 * Pools created and not yet physically closed — including pools evicted while a connection
+	 * was still checked out, which are only closed when that lease is released. This, not the
+	 * cache size, is what the database experiences, so it is what the budget is enforced against.
+	 */
+	private final AtomicInteger openPools = new AtomicInteger();
+
+	/** Pools evicted to make room for another tenant. */
+	private final AtomicLong evictions = new AtomicLong();
+
+	/** Pool creations refused because the connection budget was exhausted. */
+	private final AtomicLong budgetRejections = new AtomicLong();
+
+	/**
 	 * HOT TIER — lock-free read path optimized for Virtual Threads.
 	 * Contains every pool that has been created and not yet evicted.
 	 */
@@ -215,9 +248,46 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	}
 
 	public BoundedTenantDataSourceRegistry(TenantDataSourceProvider provider, int maxSize) {
+		this(provider, maxSize, -1, 0L);
+	}
+
+	/**
+	 * Creates a registry that also enforces a global connection budget.
+	 *
+	 * <p>The cache bound ({@code maxSize}) limits how many pools are <em>held</em>; the budget
+	 * limits how many pools may be <em>open</em>, counting pools that were evicted while a
+	 * connection was still checked out and are only closed when that lease is released. Without a
+	 * budget, a burst of evictions under load can leave far more pools open than the cache holds,
+	 * which is exactly how a per-tenant pool registry exhausts a database's
+	 * {@code max_connections} and takes every tenant down with it.
+	 *
+	 * <p>When a new pool would exceed the budget, least-recently-used pools are evicted until it
+	 * fits. If no pool can be closed — every remaining pool has a connection checked out — the
+	 * new pool is refused with a {@link com.holonplatform.multitenant.data.TenantConnectionBudgetExceededException}
+	 * instead of being opened: one tenant failing loudly is better than every tenant failing
+	 * because the database ran out of connections.
+	 *
+	 * <p>The budget is exact for pools this registry can close (HikariCP and any other
+	 * {@link AutoCloseable} DataSource). A provider that returns a DataSource the registry cannot
+	 * close is counted as released when it is evicted, because its connections are the provider's
+	 * to manage.
+	 *
+	 * @param provider              source of per-tenant DataSources; must not be null
+	 * @param maxSize               maximum number of cached pools; must be at least 1
+	 * @param maxConnectionsPerPool declared maximum connections per pool; {@code <= 0} disables
+	 *                              the budget
+	 * @param maxTotalConnections   global connection budget; {@code <= 0} disables the budget
+	 */
+	public BoundedTenantDataSourceRegistry(TenantDataSourceProvider provider, int maxSize,
+			int maxConnectionsPerPool, long maxTotalConnections) {
 		this.provider = Objects.requireNonNull(provider, "provider must not be null");
 		if (maxSize < 1) throw new IllegalArgumentException("maxSize must be at least 1");
 		this.maxSize  = maxSize;
+		this.maxConnectionsPerPool = maxConnectionsPerPool;
+		this.maxTotalConnections   = maxTotalConnections;
+		this.budgetPools = (maxTotalConnections > 0 && maxConnectionsPerPool > 0)
+				? maxTotalConnections / maxConnectionsPerPool
+				: -1L;
 	}
 
 	// -------------------------------------------------------------------------
@@ -258,7 +328,10 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 		}
 
 		// ── COLD PATH: pool creation — one thread at a time ──────────────────
-		Pooled victim = null;
+		// Pools whose close this call has already claimed, and pools that were retired but may
+		// still be leased: both are closed after the lock is released.
+		List<Pooled> claimed = new ArrayList<>(2);
+		List<Pooled> retired = new ArrayList<>(2);
 		createLock.lock();
 		try {
 			// Double-check: another thread may have created it while we waited
@@ -270,11 +343,29 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 
 			// Evict the least recently used entry if at capacity
 			if (hotCache.size() >= maxSize) {
-				victim = detachLeastRecentlyUsedLocked();
+				detachForReuseLocked(claimed, retired);
+			}
+
+			// Connection budget: a pool may only be opened while the pools that are still open —
+			// including evicted ones a connection is still checked out of — stay within the
+			// budget. Evicting more is the normal way to make room; refusing is what happens when
+			// every remaining pool is in use and none can be closed.
+			if (budgetPools >= 0) {
+				while (!fitsBudget() && !hotCache.isEmpty()) {
+					if (detachForReuseLocked(claimed, retired) == null) {
+						break;
+					}
+				}
+				if (!fitsBudget()) {
+					budgetRejections.incrementAndGet();
+					throw new TenantConnectionBudgetExceededException(tenantId,
+							budgetExceededMessage(tenantId));
+				}
 			}
 
 			log.debug("Creating new DataSource pool for tenant '{}'", tenantId);
 			DataSource created = provider.getDataSource(tenantId);
+			openPools.incrementAndGet();
 			Pooled pooled = new Pooled(key, created, accessClock.incrementAndGet());
 			hotCache.put(key, pooled);
 			return pooled;
@@ -283,8 +374,11 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 			// Closing must not happen while holding createLock: a slow close would stall all
 			// pool creation. The pool is already retired, so leases still in flight defer its
 			// close until they are released.
-			if (victim != null) {
-				closeRetiredIfUnused(victim);
+			for (Pooled pooled : claimed) {
+				closePhysical(pooled);
+			}
+			for (Pooled pooled : retired) {
+				closeRetiredIfUnused(pooled);
 			}
 		}
 	}
@@ -308,6 +402,7 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 		}
 		Pooled evicted = hotCache.remove(victimKey);
 		if (evicted != null) {
+			evictions.incrementAndGet();
 			evicted.retire();
 			log.info("Evicting least recently used DataSource pool for tenant '{}' (cache full at {})",
 					victimKey, maxSize);
@@ -362,6 +457,28 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 	}
 
 	@Override
+	public TenantPoolRegistryStatus status() {
+		return new TenantPoolRegistryStatus(hotCache.size(), openPools.get(), maxSize,
+				maxConnectionsPerPool, maxTotalConnections, evictions.get(), budgetRejections.get());
+	}
+
+	/**
+	 * {@inheritDoc}
+	 *
+	 * <p>Answers from the cache only: no provider call, no pool creation. The lease-aware view is
+	 * returned when one exists, so a caller that checks out a connection through it keeps the pool
+	 * open for the duration of that connection even if the pool is evicted meanwhile.
+	 */
+	@Override
+	public Optional<DataSource> peekDataSource(String tenantId) {
+		String key = normalize(tenantId);
+		if (!hotCache.containsKey(key)) {
+			return Optional.empty();
+		}
+		return Optional.ofNullable(leaseViews.get(key));
+	}
+
+	@Override
 	public void close() {
 		List<Pooled> pools;
 		createLock.lock();
@@ -388,8 +505,65 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 
 	private void closeRetiredIfUnused(Pooled pooled) {
 		if (pooled.shouldCloseNow()) {
-			closeQuietly(pooled.key, pooled.dataSource);
+			openPools.decrementAndGet();
+			closePhysical(pooled);
 		}
+	}
+
+	/**
+	 * Physically closes a pool whose close has already been claimed and whose budget slot has
+	 * already been released. A pool that refuses to close still holds connections against the
+	 * database, so the slot is taken back instead of being counted as freed.
+	 */
+	private void closePhysical(Pooled pooled) {
+		if (!closeQuietly(pooled.key, pooled.dataSource)) {
+			openPools.incrementAndGet();
+		}
+	}
+
+	/**
+	 * Detaches the least recently used pool and, when nothing is checked out of it, claims its
+	 * close so that its budget slot is released immediately — the physical close still runs after
+	 * {@link #createLock} is released, and the slot is taken back if that close fails. A pool with
+	 * a connection in flight cannot be closed yet, so it is only retired and keeps costing a slot
+	 * until its last lease is released.
+	 *
+	 * @return the detached pool, or {@code null} when there was nothing to detach
+	 */
+	private Pooled detachForReuseLocked(List<Pooled> claimed, List<Pooled> retired) {
+		Pooled detached = detachLeastRecentlyUsedLocked();
+		if (detached != null) {
+			if (detached.shouldCloseNow()) {
+				claimed.add(detached);
+				openPools.decrementAndGet();
+			} else {
+				retired.add(detached);
+			}
+		}
+		return detached;
+	}
+
+	/** Whether one more open pool still fits within the connection budget. */
+	private boolean fitsBudget() {
+		return openPools.get() + 1 <= budgetPools;
+	}
+
+	private String budgetExceededMessage(String tenantId) {
+		if (budgetPools == 0) {
+			return "Refusing to open a connection pool for tenant '" + tenantId + "': the global "
+					+ "connection budget allows no pool at all, because pool-max-size ("
+					+ maxConnectionsPerPool + ") exceeds max-total-connections ("
+					+ maxTotalConnections + "). Raise holon.tenant.data.max-total-connections or "
+					+ "lower holon.tenant.data.pool-max-size.";
+		}
+		long open = openPools.get();
+		return "Refusing to open a connection pool for tenant '" + tenantId + "': the global "
+				+ "connection budget is exhausted (" + open + " pools still open x "
+				+ maxConnectionsPerPool + " connections = " + (open * (long) maxConnectionsPerPool)
+				+ ", budget " + maxTotalConnections + " = " + budgetPools + " pools). Every cached "
+				+ "pool currently has a connection checked out, so none can be evicted to make room. "
+				+ "Raise holon.tenant.data.max-total-connections, lower pool-max-size, or front the "
+				+ "database with a connection pooler.";
 	}
 
 	private void releaseLease(Pooled pooled) {
@@ -397,14 +571,26 @@ public class BoundedTenantDataSourceRegistry implements TenantDataSourceRegistry
 		closeRetiredIfUnused(pooled);
 	}
 
-	private void closeQuietly(String tenantId, DataSource ds) {
+	/**
+	 * Closes the pool, never throwing.
+	 *
+	 * @return {@code true} when the pool was closed, or is not closeable by this registry (its
+	 *         connections then belong to the provider); {@code false} when closing failed and the
+	 *         pool may still hold connections
+	 */
+	private boolean closeQuietly(String tenantId, DataSource ds) {
 		if (ds instanceof AutoCloseable ac) {
 			try {
 				ac.close();
+				return true;
 			} catch (Exception e) {
 				log.warn("Error closing DataSource pool for tenant '{}': {}", tenantId, e.getMessage());
+				return false;
 			}
 		}
+		log.debug("DataSource for tenant '{}' is not closeable — the registry released it without "
+				+ "closing it; its connections are owned by the provider", tenantId);
+		return true;
 	}
 
 	/** Maps {@code null} (bootstrap) to the internal sentinel key; passes through any other value. */

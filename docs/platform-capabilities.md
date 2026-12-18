@@ -213,9 +213,27 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
 
 ## 4. Operations
 
-- **Health & metrics** — Actuator health indicators for the quota store and the distributed lock,
-  plus Micrometer metrics for quota usage, rate-limit rejections and audit entries. Per-tenant
-  Hikari pool metrics already existed.
+- **Health & metrics** — Actuator health indicators for the quota store, the distributed lock, the
+  tenant pool registry and tenant schema migration, plus Micrometer metrics for quota usage,
+  rate-limit rejections, audit entries and open tenant pools. Per-tenant Hikari pool metrics
+  already existed.
+- **Tenant pool registry health** — `TenantPoolRegistryHealthIndicator` reports cached and open
+  pools, the cache bound, evictions and budget rejections, and validates the platform pool **only
+  if one already exists**: being polled never opens a pool as a side effect. It is `DOWN` when the
+  platform pool cannot hand out a valid connection, or when the registry cannot report its state.
+  `TenantMigrationHealthIndicator` reports migrated / failed / `SHARED`-skipped counts with the most
+  recent success and failure; a failed tenant migration is reported as a **detail, not a `DOWN`** —
+  it belongs to one tenant, and restarting the instance does not fix that tenant's schema.
+- **Global connection budget (`tenant-data`)** — `holon.tenant.data.max-total-connections` is a hard
+  cap, not a startup warning. The registry counts pools that are still *open* — including pools
+  evicted while a connection was checked out — and evicts least-recently-used pools to stay within
+  it; when every remaining pool is in use, the new pool is refused with
+  `TenantConnectionBudgetExceededException` (a `TenantDataSourceCreationException`) instead of
+  exhausting the database's `max_connections` and taking every tenant down with it. `0` or a
+  negative value disables the budget. The cap is exact for pools the registry can close (HikariCP);
+  with an application-supplied `TenantDataSourceProvider` it trusts `pool-max-size` as that
+  provider's per-tenant maximum and logs a warning saying so. Gauges:
+  `holon.tenant.datasource.pools.open`, `holon.tenant.datasource.budget.rejections`.
 - **Audit hardening (`tenant-audit`)** — hash-chained entries with an integrity-verification API
   (tamper evidence), JSONL/CSV export, a working bulk erasure path, retention
   (`holon.tenant.audit.retention.enabled|interval-ms|period`, off by default) and a
@@ -261,13 +279,10 @@ PostgreSQL profile is unverified here.
 
 ## 6. Known gaps
 
-- Global connection budget for per-tenant pools is still a startup warning, not a hard cap.
 - `DATABASE_PER_TENANT` is supported only on top of an application-supplied
   `TenantDataSourceProvider` (startup fails closed without one). The framework does not provision
   or drop tenant databases, and a schema cleanup reports `canDropSchema() == false` under that
   strategy, so deletion and offboarding need an application purger to erase tenant data.
-- No health indicator for the tenant pool registry / migration state (needs a `tenant-data` read
-  API that does not exist yet).
 - `PlanCatalogue` is registered but **no framework enforcement path consults it**: quotas resolve
   from registered `QuotaDefinition`s, rate limits from `LimitDefinition`s and features from
   `TenantDetails`/`TenantPlan.defaultFeatures()`. Wiring it in needs product decisions (key naming

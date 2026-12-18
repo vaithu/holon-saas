@@ -88,6 +88,13 @@
             <artifactId>spring-boot-jdbc</artifactId>
             <optional>true</optional>
         </dependency>
+        <!-- Optional: backs the tenant pool registry and tenant migration Actuator health
+             indicators. Absent (no actuator), the indicators are simply not registered. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-health</artifactId>
+            <optional>true</optional>
+        </dependency>
         <!-- Test -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

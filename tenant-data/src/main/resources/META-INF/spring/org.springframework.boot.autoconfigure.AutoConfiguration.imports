@@ -1,2 +1,2 @@
 com.holonplatform.multitenant.data.config.TenantDataAutoConfiguration
-
+com.holonplatform.multitenant.data.config.TenantDataHealthAutoConfiguration

@@ -16,6 +16,8 @@ import com.holonplatform.multitenant.lifecycle.TenantTableRegistry;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.flywaydb.core.Flyway;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
@@ -91,6 +93,8 @@ import java.util.List;
 })
 @EnableConfigurationProperties(TenantDataProperties.class)
 public class TenantDataAutoConfiguration {
+
+	private static final Logger log = LoggerFactory.getLogger(TenantDataAutoConfiguration.class);
 
 	// -------------------------------------------------------------------------
 	// SchemaNameResolver
@@ -225,7 +229,17 @@ public class TenantDataAutoConfiguration {
 	@ConditionalOnMissingBean(TenantDataSourceRegistry.class)
 	public TenantDataSourceRegistry tenantDataSourceRegistry(TenantDataSourceProvider provider,
 			TenantDataProperties properties) {
-		return new BoundedTenantDataSourceRegistry(provider, properties.getMaxPools());
+		if (properties.getMaxTotalConnections() > 0
+				&& !(provider instanceof SchemaPerTenantDataSourceProvider)) {
+			log.warn("The global connection budget is enforced using holon.tenant.data.pool-max-size ({}) "
+					+ "as the maximum connections per tenant, but the TenantDataSourceProvider in use ({}) is "
+					+ "not this framework's own and does not size its pools from that property. Set "
+					+ "pool-max-size to what that provider actually opens per tenant, or set "
+					+ "max-total-connections=0 to disable the budget.",
+					properties.getPoolMaxSize(), provider.getClass().getName());
+		}
+		return new BoundedTenantDataSourceRegistry(provider, properties.getMaxPools(),
+				properties.getPoolMaxSize(), properties.getMaxTotalConnections());
 	}
 
 	// -------------------------------------------------------------------------
@@ -347,6 +361,14 @@ public class TenantDataAutoConfiguration {
 			registry.ifAvailable(r -> {
 				meterRegistry.gauge("holon.tenant.datasource.pools.active", r, TenantDataSourceRegistry::size);
 				meterRegistry.gauge("holon.tenant.datasource.pools.max", properties.getMaxPools());
+				if (r instanceof BoundedTenantDataSourceRegistry bounded) {
+					// Open pools include evicted pools that are still closing; the cache size alone
+					// understates what the database sees, which is exactly what the budget caps.
+					meterRegistry.gauge("holon.tenant.datasource.pools.open", bounded,
+							reg -> reg.status().openPools());
+					meterRegistry.gauge("holon.tenant.datasource.budget.rejections", bounded,
+							reg -> reg.status().budgetRejections());
+				}
 			});
 			return new TenantDataSourceMetricsBinder();
 		}
