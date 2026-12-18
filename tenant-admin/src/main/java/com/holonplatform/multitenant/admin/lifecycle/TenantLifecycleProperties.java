@@ -18,6 +18,18 @@ import java.util.Objects;
  *       no exporter for the requested format can produce data. Set
  *       {@code holon.tenant.lifecycle.export-required=false} to opt out and allow data to be
  *       purged without an export — documented as unsafe, because the data is lost irreversibly.</li>
+ *   <li>{@link #isAnonymiseRequired()} defaults to {@code true}: the
+ *       {@link DataDisposition#ANONYMISE} disposition refuses to advance if no
+ *       {@code TenantDataAnonymizer} bean is registered, so a tenant is never recorded as
+ *       anonymised while nothing was anonymised. Set
+ *       {@code holon.tenant.lifecycle.anonymise-required=false} to opt out — documented as
+ *       unsafe, because tenant data is then recorded as anonymised without being touched.</li>
+ *   <li>{@link #isPurgeRequired()} defaults to {@code true}: the {@link DataDisposition#DELETE}
+ *       disposition refuses to advance if no erasure participant exists — that is, neither a
+ *       {@code TenantDataPurger} bean nor a {@code TenantSchemaCleanup} bean (dropping the
+ *       tenant schema erases the tenant's data). Set
+ *       {@code holon.tenant.lifecycle.purge-required=false} to opt out — documented as unsafe,
+ *       because tenant data is then recorded as purged without being erased.</li>
  *   <li>{@link #getDefaultDisposition()} defaults to {@link DataDisposition#DELETE} (erasure).
  *       Choose {@link DataDisposition#ANONYMISE} to keep tenant schema structure while scrubbing
  *       identifying data.</li>
@@ -50,6 +62,22 @@ public class TenantLifecycleProperties {
 	 * termination with no matching exporter will proceed without an export.
 	 */
 	private boolean exportRequired = true;
+
+	/**
+	 * Whether the ANONYMISE disposition requires at least one {@code TenantDataAnonymizer}
+	 * participant. Default: {@code true}. Setting this to {@code false} is an explicit,
+	 * <strong>unsafe</strong> opt-out: the tenant is recorded as anonymised even though no data
+	 * was anonymised.
+	 */
+	private boolean anonymiseRequired = true;
+
+	/**
+	 * Whether the DELETE disposition requires at least one erasure participant — a
+	 * {@code TenantDataPurger} or a {@code TenantSchemaCleanup} bean. Default: {@code true}.
+	 * Setting this to {@code false} is an explicit, <strong>unsafe</strong> opt-out: the tenant
+	 * is recorded as purged even though no data was erased.
+	 */
+	private boolean purgeRequired = true;
 
 	/** Scheduled reconciler settings ({@code holon.tenant.lifecycle.reaper.*}). */
 	private Reaper reaper = new Reaper();
@@ -96,6 +124,22 @@ public class TenantLifecycleProperties {
 
 	public void setExportRequired(boolean exportRequired) {
 		this.exportRequired = exportRequired;
+	}
+
+	public boolean isAnonymiseRequired() {
+		return anonymiseRequired;
+	}
+
+	public void setAnonymiseRequired(boolean anonymiseRequired) {
+		this.anonymiseRequired = anonymiseRequired;
+	}
+
+	public boolean isPurgeRequired() {
+		return purgeRequired;
+	}
+
+	public void setPurgeRequired(boolean purgeRequired) {
+		this.purgeRequired = purgeRequired;
 	}
 
 	public Reaper getReaper() {

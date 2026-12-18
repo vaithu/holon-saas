@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
+import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import org.springframework.beans.factory.BeanFactory;
@@ -41,6 +42,15 @@ import java.util.Optional;
  * <code>holon.tenant.admin.required-role</code> (default {@code PLATFORM_ADMIN}). The check fails
  * closed when no authenticated principal or no matching authority is present. Declare a custom
  * {@link TenantAdminAuthorizer} bean to replace it.</p>
+ *
+ * <h2>Deletion</h2>
+ * <p>{@link TenantAdminService#delete(String)} runs every registered
+ * {@link TenantDataPurger} and — when present — the {@link TenantSchemaCleanup} bean before the
+ * tenant registry row is removed, and aborts (keeping the row) if a participant fails. When
+ * neither participant is available the delete fails closed with a message pointing at
+ * {@code TenantOffboardingService.terminate(...)}; the unsafe opt-out
+ * <code>holon.tenant.admin.delete-requires-erasure-participant=false</code> restores the old
+ * row-only delete and leaves tenant data behind.</p>
  *
  * <p>To use a custom persistence-backed implementation, declare a
  * {@code @Bean} of type {@link TenantAdminService} in your application
@@ -120,14 +130,19 @@ public class TenantAdminAutoConfiguration {
             ApplicationEventPublisher eventPublisher,
             ObjectProvider<TenantDataPurger> purgers,
             ObjectProvider<PlatformTransactionManager> transactionManager,
-            ObjectProvider<TenantCacheInvalidationPublisher> invalidationPublisher) {
+            ObjectProvider<TenantCacheInvalidationPublisher> invalidationPublisher,
+            ObjectProvider<TenantSchemaCleanup> schemaCleanup,
+            @Value("${holon.tenant.admin.delete-requires-erasure-participant:true}")
+            boolean deleteRequiresErasureParticipant) {
         // The transaction manager is handed to the service so it can start each write's
         // transaction inside platform scope; without it the writes run unwrapped. The
         // invalidation publisher is optional here (a local Spring event publisher is registered
         // by the lifecycle auto-configuration, and the service falls back to local-only eviction
-        // when none is present).
+        // when none is present). Deleting fails closed unless a purge participant (a purger or a
+        // schema cleanup) is registered — the property is the documented unsafe opt-out.
         return new DatabaseTenantAdminService(datastoreHelper, tenantDetailsLoader, authorizer,
                 eventPublisher, purgers.orderedStream().toList(), transactionManager.getIfAvailable(),
-                invalidationPublisher.getIfAvailable());
+                invalidationPublisher.getIfAvailable(), schemaCleanup.getIfAvailable(),
+                deleteRequiresErasureParticipant);
     }
 }

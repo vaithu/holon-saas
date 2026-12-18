@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper;
 import com.holonplatform.multitenant.admin.internal.TenantLifecycleStore;
 import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleAutoConfiguration;
+import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingReaper;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingReconciler;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
@@ -69,6 +70,23 @@ class TenantLifecycleAutoConfigurationTest {
 			assertThat(context).hasNotFailed();
 			assertThat(context).doesNotHaveBean(TenantOffboardingReaper.class);
 			assertThat(context).hasSingleBean(TenantOffboardingService.class);
+		});
+	}
+
+	@Test
+	@DisplayName("disposition participant properties default to fail closed and bind when overridden")
+	void dispositionPropertiesBind() {
+		contextRunner.run(context -> {
+			TenantLifecycleProperties props = context.getBean(TenantLifecycleProperties.class);
+			assertThat(props.isAnonymiseRequired()).isTrue();
+			assertThat(props.isPurgeRequired()).isTrue();
+		});
+		contextRunner.withPropertyValues(
+				"holon.tenant.lifecycle.anonymise-required=false",
+				"holon.tenant.lifecycle.purge-required=false").run(context -> {
+			TenantLifecycleProperties props = context.getBean(TenantLifecycleProperties.class);
+			assertThat(props.isAnonymiseRequired()).isFalse();
+			assertThat(props.isPurgeRequired()).isFalse();
 		});
 	}
 

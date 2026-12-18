@@ -295,7 +295,9 @@ public class InternalsView extends VerticalLayout {
         VerticalLayout section = section("F22 — where this workspace's rows actually live",
                 "The strategy is fixed when the DataSource bean is built, so it is reported here "
                         + "rather than switched. SHARED and DATABASE_PER_TENANT are covered by tests, "
-                        + "where the registry can be substituted.");
+                        + "where the registry can be substituted. DATABASE_PER_TENANT needs an "
+                        + "application-supplied TenantDataSourceProvider and fails startup without one; "
+                        + "SHARED adds no tenant_id enforcement of its own.");
 
         Pre output = new Pre("""
                 strategy                  : %s

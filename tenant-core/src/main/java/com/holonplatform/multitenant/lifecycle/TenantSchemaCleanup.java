@@ -6,10 +6,12 @@ package com.holonplatform.multitenant.lifecycle;
  *
  * <p>The implementation is supplied by {@code tenant-onboarding} when the data module is present
  * (it delegates to {@code TenantSchemaInitializer#dropSchema} and
- * {@code TenantDataSourceRegistry#evict}). When no implementation is registered, offboarding
- * logs a warning: shared-schema deployments have no schema to drop, but a schema-per-tenant
- * deployment missing this bean would leave the terminated tenant's schema behind and must
- * surface that in logs instead of pretending the purge succeeded.
+ * {@code TenantDataSourceRegistry#evict}). An implementation that reports
+ * {@link #canDropSchema()} is also what makes a schema-per-tenant
+ * {@link com.holonplatform.multitenant.lifecycle.DataDisposition#DELETE} possible without a
+ * {@code TenantDataPurger}: dropping the schema erases the tenant's data. A bean that cannot drop
+ * anything does not count — where nothing can erase data at all, deletion and offboarding fail
+ * closed unless the operator explicitly sets the relevant unsafe opt-out property.
  */
 public interface TenantSchemaCleanup {
 
@@ -26,5 +28,21 @@ public interface TenantSchemaCleanup {
 	 * cached and idempotent.
 	 */
 	default void evictTenantPool(String tenantId) {
+	}
+
+	/**
+	 * Whether this implementation can actually drop a tenant schema.
+	 *
+	 * <p>Deletion and offboarding treat a schema drop as an erasure participant, so they need to
+	 * know whether a registered bean can do it. An implementation that is wired without its
+	 * delegate (the shared-schema case, where no schema exists to drop) must return
+	 * {@code false}: otherwise a tenant would be recorded as purged while nothing was erased.
+	 *
+	 * <p>Defaults to {@code true} so existing implementations keep their current behaviour.
+	 *
+	 * @return {@code true} when {@link #dropSchema(String)} can erase a tenant's data
+	 */
+	default boolean canDropSchema() {
+		return true;
 	}
 }

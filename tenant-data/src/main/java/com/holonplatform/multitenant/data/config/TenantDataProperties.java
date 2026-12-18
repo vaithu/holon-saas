@@ -33,7 +33,11 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties(prefix = "holon.tenant.data")
 public class TenantDataProperties {
 
-	/** Data isolation strategy. Default: {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}. */
+	/**
+	 * Data isolation strategy. Default: {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}.
+	 * {@link TenantSchemaStrategy#DATABASE_PER_TENANT} requires an application-supplied
+	 * {@link com.holonplatform.jdbc.TenantDataSourceProvider} bean — startup fails without one.
+	 */
 	private TenantSchemaStrategy schemaStrategy = TenantSchemaStrategy.SCHEMA_PER_TENANT;
 
 	/** SQL dialect for the schema-switching connection init SQL. Default: POSTGRESQL. */
@@ -58,7 +62,8 @@ public class TenantDataProperties {
 	private long poolMaxLifetimeMs = 1_800_000L;
 
 	/**
-	 * Flyway migration SQL locations for tenant schemas.
+	 * Flyway migration SQL locations for tenant schemas (or, under
+	 * {@code DATABASE_PER_TENANT}, each tenant database's default schema).
 	 * Default: {@code classpath:db/tenant-migration}.
 	 */
 	private String[] migrationLocations = {"classpath:db/tenant-migration"};
@@ -66,7 +71,13 @@ public class TenantDataProperties {
 	/** Whether to auto-register the tenant DataSource as the primary {@code DataSource} bean. Default: true. */
 	private boolean primaryDataSource = true;
 
-	/** Whether to create the tenant schema automatically on first access (requires CREATE SCHEMA privilege). Default: true. */
+	/**
+	 * Whether to create the tenant schema automatically before migration (requires CREATE SCHEMA
+	 * privilege on the platform database). Default: true. Applies to
+	 * {@link TenantSchemaStrategy#SCHEMA_PER_TENANT} only: under
+	 * {@link TenantSchemaStrategy#DATABASE_PER_TENANT} the tenant database (and its default
+	 * schema) is provisioned by the application and this flag is ignored.
+	 */
 	private boolean autoCreateSchema = true;
 
 	/**

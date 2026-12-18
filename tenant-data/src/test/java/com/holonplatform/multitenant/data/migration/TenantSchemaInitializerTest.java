@@ -3,8 +3,12 @@ package com.holonplatform.multitenant.data.migration;
 import com.holonplatform.multitenant.data.DatabaseDialect;
 import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
+import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEvent;
+import org.springframework.context.ApplicationEventPublisher;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -93,6 +97,86 @@ class TenantSchemaInitializerTest {
 
 		verify(registry).evict("old");
 		assertThat(schemaExists(h2, "tenant_old")).isTrue();
+	}
+
+	// -------------------------------------------------------------------------
+	// DATABASE_PER_TENANT
+	// -------------------------------------------------------------------------
+
+	@Test
+	void migrate_databasePerTenant_runsFlywayInTenantDefaultSchema_withoutPlatformDdl() throws Exception {
+		DataSource tenantDb = h2InMemoryDataSource();
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource("acme")).thenReturn(tenantDb);
+
+		ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+		ArgumentCaptor<ApplicationEvent> event = ArgumentCaptor.forClass(ApplicationEvent.class);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setStrategy(TenantSchemaStrategy.DATABASE_PER_TENANT);
+		initializer.setDialect(DatabaseDialect.H2);
+		// auto-create-schema is deliberately left at its default (true): under
+		// DATABASE_PER_TENANT it must not cause DDL on the platform/bootstrap connection.
+		initializer.setAutoCreateSchema(true);
+		initializer.setMigrationLocations("classpath:db/dbpt-migration");
+		initializer.setEventPublisher(publisher);
+
+		initializer.migrate("acme");
+
+		verify(registry, never()).getDataSource(null);
+		verify(publisher).publishEvent(event.capture());
+		TenantMigrationCompletedEvent completed = (TenantMigrationCompletedEvent) event.getValue();
+		assertThat(completed.getSchemaName()).isEqualToIgnoringCase("PUBLIC");
+		assertThat(completed.getMigrationsApplied()).isEqualTo(1);
+		// Migrated into the tenant database's own default schema, not a schema derived from
+		// SchemaNameResolver (which belongs to the schema-per-tenant model).
+		assertThat(tableExists(tenantDb, "DBPT_PROBE")).isTrue();
+		assertThat(schemaExists(tenantDb, "tenant_acme")).isFalse();
+	}
+
+	@Test
+	void migrate_databasePerTenant_failure_evictsPoolWithoutPlatformDdl() throws Exception {
+		DataSource tenantDb = h2InMemoryDataSource();
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource("acme")).thenReturn(tenantDb);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setStrategy(TenantSchemaStrategy.DATABASE_PER_TENANT);
+		initializer.setDialect(DatabaseDialect.H2);
+		initializer.setAutoCreateSchema(true);
+		initializer.setMigrationLocations("classpath:db/broken-migration");
+
+		assertThatThrownBy(() -> initializer.migrate("acme"))
+				.isInstanceOf(TenantMigrationException.class);
+
+		verify(registry).evict("acme");
+		verify(registry, never()).getDataSource(null);
+		assertThat(schemaExists(tenantDb, "tenant_acme")).isFalse();
+	}
+
+	@Test
+	void dropSchema_databasePerTenant_evictsOnly_andNeverRunsPlatformDdl() throws Exception {
+		DataSource platformDb = h2InMemoryDataSource();
+		try (Connection connection = platformDb.getConnection();
+				Statement statement = connection.createStatement()) {
+			statement.execute("CREATE SCHEMA \"tenant_acme\"");
+		}
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(platformDb);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setStrategy(TenantSchemaStrategy.DATABASE_PER_TENANT);
+		initializer.setDialect(DatabaseDialect.H2);
+
+		initializer.dropSchema("acme");
+
+		verify(registry).evict("acme");
+		verify(registry, never()).getDataSource(any());
+		// A schema with the same name in the platform database must be left untouched.
+		assertThat(schemaExists(platformDb, "tenant_acme")).isTrue();
 	}
 
 	@Test
@@ -211,6 +295,13 @@ class TenantSchemaInitializerTest {
 		ds.setUser("sa");
 		ds.setPassword("");
 		return ds;
+	}
+
+	private static boolean tableExists(DataSource dataSource, String tableName) throws SQLException {
+		try (Connection connection = dataSource.getConnection();
+				ResultSet rs = connection.getMetaData().getTables(null, null, tableName, null)) {
+			return rs.next();
+		}
 	}
 
 	private static boolean schemaExists(DataSource dataSource, String schemaName) throws SQLException {

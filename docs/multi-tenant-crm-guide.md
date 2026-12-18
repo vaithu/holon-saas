@@ -157,16 +157,22 @@ Pick a schema strategy:
 
 ```yaml
 # application.yml
-holon:
-  tenant:
-    data:
-      strategy: SCHEMA_PER_TENANT   # recommended for CRM
-      # or: SHARED (cheaper, add tenant_id columns)
-      # or: DATABASE_PER_TENANT (maximum isolation for enterprise)
+spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/crm_platform
     username: crm_app
     password: secret
+
+holon:
+  tenant:
+    data:
+      schema-strategy: SCHEMA_PER_TENANT   # recommended for CRM
+      # or: SHARED (cheaper — you add the tenant_id columns AND every predicate yourself;
+      #      the framework adds no discriminator enforcement)
+      # or: DATABASE_PER_TENANT (one database per tenant — you must declare a
+      #      com.holonplatform.jdbc.TenantDataSourceProvider bean with per-tenant connection
+      #      details, otherwise startup fails closed; the framework never falls back to
+      #      schema-per-tenant, and it does not create or drop tenant databases)
 ```
 
 What happens at runtime (`SCHEMA_PER_TENANT`):
@@ -221,7 +227,10 @@ public class PipelineService {
     // annotation targets — check them programmatically via TenantDetails.hasFeature(String)
     public void sendSequence(String contactId) {
         if (!TenantContext.require().hasFeature(CrmFeatures.EMAIL_SEQUENCES)) {
-            throw new UpgradeRequiredException(CrmFeatures.EMAIL_SEQUENCES);
+            // The framework ships no exception for application-defined string flags:
+            // TenantFeatureNotEnabledException takes a TenantFeature enum constant.
+            // Throw your own (e.g. CrmUpgradeRequiredException) and map it to your upgrade page.
+            throw new CrmUpgradeRequiredException(CrmFeatures.EMAIL_SEQUENCES);
         }
         ...
     }
@@ -235,7 +244,8 @@ Gate your own UI layer's routes/views using the same checks (Vaadin example — 
 @Route("reports")
 public class ReportsView extends Div {
     // In a BeforeEnterListener (or equivalent guard in your chosen UI framework):
-    //   if (!tenant.hasPlanAtLeast(TenantPlan.PROFESSIONAL)) event.rerouteTo("/upgrade");
+    //   TenantPlan has no ordering helper — gate on a feature instead:
+    //   if (!tenant.hasFeature(TenantFeature.ADVANCED_REPORTS)) event.rerouteTo("/upgrade");
 }
 
 // CustomFieldsView.java
@@ -313,13 +323,13 @@ public class CrmOnboardingListener {
         // inside an already-bound context).
         TenantContextTemplate.run(event.getTenant(), () -> {
             // Provision default pipeline stages, send a "workspace is ready" notification, etc.
-            pipelineService.createDefaultStages(event.tenantId());
+            pipelineService.createDefaultStages(event.getTenantId());
         });
     }
 
     @EventListener
     public void onFailed(TenantOnboardingFailedEvent event) {
-        log.error("Onboarding failed for {}: {}", event.tenantId(), event.reason());
+        log.error("Onboarding failed for {}: {}", event.getTenantId(), event.getCause());
         // Alert ops team
     }
 }
@@ -763,7 +773,7 @@ crm-saas/
 | Multi-tenancy concern | How Holon SaaS handles it |
 |---|---|
 | Who is making this request? | `TenantResolver` + `TenantContextFilter` — resolved automatically per request |
-| Data never leaks between tenants | `TenantAwareDataSource` routes all JDBC to tenant schema; `TenantIsolationFilter` blocks HTTP cross-tenant access |
+| Data isolation between tenants | With `SCHEMA_PER_TENANT`, `TenantAwareDataSource` routes all JDBC to the tenant's own schema and fails closed when no tenant is bound; `TenantIsolationFilter` blocks HTTP cross-tenant access. With `SHARED`, isolation is your `tenant_id` predicate — the framework adds none |
 | New customer signs up | `SignupService` (`tenant-signup`) validates, provisions the tenant via `TenantOnboardingService`, creates the owner user, and stores credentials — one call |
 | Different customers get different features | `TenantPlan` enum + `TenantFeature` flags + `@RequiresPlan` / `@CheckTenantFeature` AOP |
 | Audit log for compliance | `@Audited` aspect — annotate a method, get a full audit trail |
@@ -772,7 +782,7 @@ crm-saas/
 | Job-specific permissions | `TenantPermissionService` + `@RequiresPermission` — per-tenant, per-role permission sets beyond `TenantRole` |
 | Request throttling per tenant | `TenantRateLimiter` + `@RateLimit` AOP — token-bucket sliding window |
 | Resource caps per plan | `TenantQuotaService` + `@EnforceQuota` AOP — e.g. max contacts/users/storage per `TenantPlan` |
-| Billing & invoices | `TenantBillingService` + Stripe webhook integration point |
+| Billing & invoices | `TenantBillingService` + the `PaymentGateway` / `PaymentWebhookService` SPIs (HMAC-verified webhooks; no provider adapter ships — a Stripe integration is yours to write) |
 | Admin sees all customers | `TenantAdminService` (from `tenant-admin`) exposes tenant listing/plan-change/suspend backend calls for your own admin UI |
 | WhatsApp messaging (optional) | `TenantWhatsAppService` (`tenant-whatsapp`) — conversation-window cost optimisation + plan-based marketing quotas |
 

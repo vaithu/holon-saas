@@ -1,6 +1,8 @@
 package com.holonplatform.multitenant.data.config;
 
 import com.holonplatform.jdbc.TenantDataSourceProvider;
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.data.SchemaInitSqlProvider;
 import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
@@ -20,6 +22,9 @@ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
 import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 
 import javax.sql.DataSource;
+import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.*;
 
@@ -216,6 +221,86 @@ class TenantDataAutoConfigurationTest {
 				});
 	}
 
+	// -------------------------------------------------------------------------
+	// Strategy selection: default provider vs. DATABASE_PER_TENANT fail-closed
+	// -------------------------------------------------------------------------
+
+	@Test
+	void autoConfig_defaultStrategy_registersSchemaPerTenantProvider() {
+		contextRunner
+				.withUserConfiguration(DataSourcePropertiesConfig.class)
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					assertThat(ctx).hasSingleBean(TenantDataSourceProvider.class);
+					assertThat(ctx.getBean(TenantDataSourceProvider.class))
+							.isInstanceOf(SchemaPerTenantDataSourceProvider.class);
+					assertThat(ctx.getBean(TenantAwareDataSource.class).getStrategy())
+							.isEqualTo(TenantSchemaStrategy.SCHEMA_PER_TENANT);
+				});
+	}
+
+	@Test
+	void autoConfig_databasePerTenantWithoutProvider_failsStartup_namingStrategy() {
+		// No DataSourceProperties either: the guard must still fail closed rather than let
+		// startup pass without any routing DataSource.
+		contextRunner
+				.withPropertyValues("holon.tenant.data.schema-strategy=DATABASE_PER_TENANT")
+				.run(ctx -> {
+					assertThat(ctx).hasFailed();
+					assertThat(rootCause(ctx.getStartupFailure()))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessageContaining("DATABASE_PER_TENANT")
+							.hasMessageContaining("TenantDataSourceProvider")
+							.hasMessageContaining("SCHEMA_PER_TENANT");
+				});
+	}
+
+	@Test
+	void autoConfig_databasePerTenantWithoutProviderWithDataSourceProperties_failsStartup_namingStrategy() {
+		// Realistic Spring Boot shape: spring.datasource.* is bound (DataSourceProperties
+		// present), so the default schema-per-tenant provider would otherwise be built.
+		contextRunner
+				.withUserConfiguration(DataSourcePropertiesConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=DATABASE_PER_TENANT")
+				.run(ctx -> {
+					assertThat(ctx).hasFailed();
+					assertThat(rootCause(ctx.getStartupFailure()))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessageContaining("DATABASE_PER_TENANT")
+							.hasMessageContaining("TenantDataSourceProvider")
+							.hasMessageContaining("SCHEMA_PER_TENANT");
+				});
+	}
+
+	@Test
+	void autoConfig_databasePerTenantWithApplicationProvider_startsAndRoutesByTenant() {
+		contextRunner
+				.withUserConfiguration(DatabasePerTenantProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=DATABASE_PER_TENANT")
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					assertThat(ctx).hasSingleBean(TenantDataSourceProvider.class);
+					assertThat(ctx.getBean(TenantDataSourceProvider.class))
+							.isInstanceOf(RecordingDatabasePerTenantProvider.class);
+
+					TenantAwareDataSource router = ctx.getBean(TenantAwareDataSource.class);
+					assertThat(router.getStrategy()).isEqualTo(TenantSchemaStrategy.DATABASE_PER_TENANT);
+					assertThat(ctx.getBean(TenantSchemaInitializer.class).getStrategy())
+							.isEqualTo(TenantSchemaStrategy.DATABASE_PER_TENANT);
+
+					TenantContext.set(TenantDetails.builder("acme").build());
+					try {
+						openAndCloseConnection(router);
+					} finally {
+						TenantContext.clear();
+					}
+
+					assertThat(((RecordingDatabasePerTenantProvider)
+							ctx.getBean(TenantDataSourceProvider.class)).requestedTenantIds)
+							.containsExactly("acme");
+				});
+	}
+
 	@Test
 	void autoConfig_wiresMeterRegistryIntoSchemaPerTenantProvider() {
 		// Uses the REAL default provider (built from DataSourceProperties), not the
@@ -272,6 +357,47 @@ class TenantDataAutoConfigurationTest {
 		SchemaNameResolver schemaNameResolver() {
 			return tenantId -> "fixed_schema";
 		}
+	}
+
+	@Configuration
+	static class DatabasePerTenantProviderConfig {
+		@Bean
+		TenantDataSourceProvider tenantDataSourceProvider() {
+			return new RecordingDatabasePerTenantProvider();
+		}
+	}
+
+	static class RecordingDatabasePerTenantProvider implements TenantDataSourceProvider {
+		final List<String> requestedTenantIds = new ArrayList<>();
+
+		@Override
+		public DataSource getDataSource(String tenantId) {
+			requestedTenantIds.add(tenantId);
+			return new EmbeddedDatabaseBuilder()
+					.setType(EmbeddedDatabaseType.H2)
+					.setName("dbpt_" + tenantId + "_" + System.nanoTime())
+					.build();
+		}
+	}
+
+	/**
+	 * Context runner consumers cannot propagate checked exceptions; opening the routed
+	 * connection is wrapped so the test still fails loudly if the tenant connection breaks.
+	 */
+	private static void openAndCloseConnection(DataSource dataSource) {
+		try (Connection connection = dataSource.getConnection()) {
+			assertThat(connection).isNotNull();
+		} catch (Exception e) {
+			throw new IllegalStateException("Could not open a connection through the tenant router", e);
+		}
+	}
+
+	private static Throwable rootCause(Throwable throwable) {
+		Throwable current = throwable;
+		while (current.getCause() != null && current.getCause() != current) {
+			current = current.getCause();
+		}
+		return current;
 	}
 
 	@Configuration

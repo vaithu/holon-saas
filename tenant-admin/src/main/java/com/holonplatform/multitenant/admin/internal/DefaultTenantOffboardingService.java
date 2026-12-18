@@ -76,6 +76,16 @@ import java.util.function.Supplier;
  * (and <em>outside</em> platform scope) so tenant-aware data access reaches the tenant's own
  * schema. Purgers keep the existing {@link TenantDataPurger} convention of running in platform
  * scope, matching {@code DatabaseTenantAdminService#delete}.
+ *
+ * <h2>Fail-closed disposition</h2>
+ * <p>A disposition step never records success without a participant. ANONYMISE requires at
+ * least one {@link TenantDataAnonymizer} bean. DELETE requires at least one erasure participant:
+ * a {@link TenantDataPurger} bean or a {@link TenantSchemaCleanup} bean — dropping the tenant
+ * schema and evicting its pool erases a schema-per-tenant deployment's data. When the required
+ * participant is missing the step throws {@link TenantOffboardingException} naming the unsafe
+ * opt-out property ({@code holon.tenant.lifecycle.anonymise-required=false} or
+ * {@code holon.tenant.lifecycle.purge-required=false}); the failure is recorded on the lifecycle
+ * snapshot and the stage is left for the next reconciliation retry.
  */
 public class DefaultTenantOffboardingService implements TenantOffboardingService, TenantOffboardingReconciler {
 
@@ -419,14 +429,20 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 					throw new TenantOffboardingException(tenantId,
 							"Job lock lease lost before schema drop — deferring");
 				}
-				dropSchemaAndEvictPool(tenantId);
+				boolean schemaDropped = dropSchemaAndEvictPool(tenantId);
+				// The checkpoint advances either way so the workflow terminates; the lifecycle event
+				// is published only when a schema was really dropped, so an audit trail never claims
+				// an erasure that did not happen (a cleanup bean that cannot drop, or none at all).
 				TenantLifecycleSnapshot dropped = current.toBuilder()
 						.stage(OffboardingStage.SCHEMA_DROPPED)
 						.failure(null)
 						.build();
-				current = saveSnapshotInTransaction(dropped, saved -> publishLifecycleEvent(saved,
-						TenantStatus.DELETED, TenantStatus.DELETED, TenantLifecycleEvent.Phase.SCHEMA_DROPPED,
-						Map.of()));
+				current = saveSnapshotInTransaction(dropped, saved -> {
+					if (schemaDropped) {
+						publishLifecycleEvent(saved, TenantStatus.DELETED, TenantStatus.DELETED,
+								TenantLifecycleEvent.Phase.SCHEMA_DROPPED, Map.of());
+					}
+				});
 			}
 
 			// Clearing cached pools is required for both dispositions; deletion's schema drop
@@ -511,11 +527,28 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 	}
 
 	private void runPurgers(String tenantId) {
-		List<Throwable> failures = new ArrayList<>();
-		for (TenantDataPurger purger : purgers) {
-			if (purger == null) {
-				continue;
+		List<TenantDataPurger> participants = purgers.stream().filter(Objects::nonNull).toList();
+		if (participants.isEmpty() && !canDropSchema()) {
+			// A TenantSchemaCleanup that can actually drop a schema counts as a participant: the
+			// later SCHEMA_DROPPED stage drops the schema and evicts the pool, which erases a
+			// schema-per-tenant deployment's data. A bean that reports canDropSchema() == false
+			// (wired without its delegate, e.g. a shared-schema deployment) does not: with no
+			// participant at all nothing can be erased.
+			if (properties.isPurgeRequired()) {
+				throw new TenantOffboardingException(tenantId,
+						"No TenantDataPurger bean and no TenantSchemaCleanup bean that can drop a schema "
+								+ "for the DELETE disposition, and holon.tenant.lifecycle.purge-required is true "
+								+ "(fail closed). Register a purger (or a schema cleanup for a schema-per-tenant "
+								+ "deployment) or explicitly opt out by setting "
+								+ "holon.tenant.lifecycle.purge-required=false (unsafe: tenant data is "
+								+ "recorded as purged without being erased).");
 			}
+			log.warn("No TenantDataPurger or TenantSchemaCleanup registered for the DELETE disposition "
+					+ "and purge-required=false — marking tenant '{}' as purged without erasing its data",
+					tenantId);
+		}
+		List<Throwable> failures = new ArrayList<>();
+		for (TenantDataPurger purger : participants) {
 			try {
 				TenantContext.runInPlatformScope(() -> purger.purge(tenantId));
 			} catch (RuntimeException e) {
@@ -535,11 +568,24 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 	}
 
 	private void runAnonymisers(String tenantId, TenantDetails tenant) {
-		List<Throwable> failures = new ArrayList<>();
-		for (TenantDataAnonymizer anonymizer : anonymizers) {
-			if (anonymizer == null) {
-				continue;
+		List<TenantDataAnonymizer> participants = anonymizers.stream().filter(Objects::nonNull).toList();
+		if (participants.isEmpty()) {
+			// The schema is kept for ANONYMISE (see DataDisposition), so TenantSchemaCleanup is not
+			// a participant here: only an anonymiser can scrub identifying data.
+			if (properties.isAnonymiseRequired()) {
+				throw new TenantOffboardingException(tenantId,
+						"No TenantDataAnonymizer registered for the ANONYMISE disposition and "
+								+ "holon.tenant.lifecycle.anonymise-required is true (fail closed). "
+								+ "Register an anonymiser or explicitly opt out by setting "
+								+ "holon.tenant.lifecycle.anonymise-required=false (unsafe: tenant data "
+								+ "is recorded as anonymised without being anonymised).");
 			}
+			log.warn("No TenantDataAnonymizer registered for the ANONYMISE disposition and "
+					+ "anonymise-required=false — marking tenant '{}' as anonymised without anonymising "
+					+ "its data", tenantId);
+		}
+		List<Throwable> failures = new ArrayList<>();
+		for (TenantDataAnonymizer anonymizer : participants) {
 			try {
 				TenantContextTemplate.run(tenant, () -> anonymizer.anonymise(tenantId));
 			} catch (RuntimeException e) {
@@ -558,15 +604,35 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 		}
 	}
 
-	private void dropSchemaAndEvictPool(String tenantId) {
+	/**
+	 * Whether a registered schema cleanup can actually erase a tenant's schema. A bean wired
+	 * without its delegate reports {@code false} and must not count as an erasure participant.
+	 */
+	private boolean canDropSchema() {
+		return schemaCleanup != null && schemaCleanup.canDropSchema();
+	}
+
+	/**
+	 * Drops the tenant schema when a cleanup bean can do it.
+	 *
+	 * @return {@code true} when a schema was actually dropped, {@code false} when no cleanup bean
+	 *         exists or it reports that it cannot drop one
+	 */
+	private boolean dropSchemaAndEvictPool(String tenantId) {
 		if (schemaCleanup == null) {
 			log.warn("No TenantSchemaCleanup bean available — schema for tenant '{}' was NOT dropped "
 					+ "during offboarding (shared-schema deployment, or tenant-data/onboarding not on classpath)",
 					tenantId);
-			return;
+			return false;
+		}
+		if (!schemaCleanup.canDropSchema()) {
+			log.warn("TenantSchemaCleanup '{}' reports that it cannot drop a schema — schema for tenant "
+					+ "'{}' was NOT dropped during offboarding", schemaCleanup.getClass().getName(), tenantId);
+			return false;
 		}
 		try {
 			TenantContext.runInPlatformScope(() -> schemaCleanup.dropSchema(tenantId));
+			return true;
 		} catch (RuntimeException e) {
 			throw new TenantOffboardingException(tenantId,
 					"Failed to drop tenant schema for '" + tenantId + "'", e);

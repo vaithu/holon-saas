@@ -49,7 +49,7 @@ Status values:
 | F19 | Cross-tenant access attempts blocked and reported as events | `tenant-security` (`TenantIsolationFilter`) | Done |
 | F20 | Tenant context propagation across threads and async tasks | `tenant-core` (`TenantAwareTaskDecorator`) | Done |
 | F21 | Tenant-scoped application events | `tenant-core` (`TenantScopedEvent`) | Done |
-| F22 | Database-per-tenant and discriminator-column strategies alongside schema-per-tenant | `tenant-data` (`TenantSchemaStrategy`) | Planned — only `SCHEMA_PER_TENANT` is implemented; `DATABASE_PER_TENANT` silently behaves as schema-per-tenant and `SHARED` adds no discriminator enforcement |
+| F22 | Database-per-tenant and discriminator-column strategies alongside schema-per-tenant | `tenant-data` (`TenantSchemaStrategy`) | Partial — `SCHEMA_PER_TENANT` is implemented and fully auto-configured. `DATABASE_PER_TENANT` routes, pools and migrates per tenant, but only on top of an application-supplied `TenantDataSourceProvider` (startup fails closed without one, instead of silently degrading to schema-per-tenant), and the application owns creating and dropping tenant databases. `SHARED` routes every tenant to one pool and adds no discriminator enforcement — isolation is the application's |
 
 ## Batch 5 — scale-out and integrations (done)
 

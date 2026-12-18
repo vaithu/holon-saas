@@ -3,7 +3,9 @@ package com.holonplatform.multitenant.data.migration;
 import com.holonplatform.multitenant.data.DatabaseDialect;
 import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
+import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -40,6 +42,16 @@ import java.util.function.Supplier;
  * would then baseline the half-built schema and fail on "already exists" on replay. The run
  * therefore records whether <em>it</em> created the schema; on failure it evicts the tenant
  * pool and, only if this run created it, drops the schema before re-throwing.
+ *
+ * <h2>Strategies</h2>
+ * <p>The steps above describe {@link TenantSchemaStrategy#SCHEMA_PER_TENANT} (the default,
+ * also used by every caller that constructs this class directly without setting a strategy).
+ * Under {@link TenantSchemaStrategy#DATABASE_PER_TENANT} each tenant owns a database supplied
+ * through the application's {@code TenantDataSourceProvider}: the framework creates no schema
+ * on the platform/bootstrap connection, ignores {@code auto-create-schema}, and runs Flyway
+ * against the tenant DataSource's default schema. {@link #dropSchema(String)} then only evicts
+ * the cached tenant DataSource — the application owns the database lifecycle. {@code SHARED}
+ * has no per-tenant schema, so there is nothing for this initializer to provision per tenant.
  *
  * <h2>Migration SQL location</h2>
  * <p>Default: {@code classpath:db/tenant-migration}. Override via
@@ -85,9 +97,19 @@ public class TenantSchemaInitializer {
 	/**
 	 * Whether to create the tenant's schema automatically (via a bootstrap/platform
 	 * connection) before running Flyway. Default: {@code true}. Has no effect unless
-	 * {@link #dialect} is also set.
+	 * {@link #dialect} is also set, and applies to
+	 * {@link TenantSchemaStrategy#SCHEMA_PER_TENANT} only: under
+	 * {@link TenantSchemaStrategy#DATABASE_PER_TENANT} the tenant database already owns its
+	 * schema and no platform-side DDL is run.
 	 */
 	private boolean autoCreateSchema = true;
+
+	/**
+	 * Data isolation strategy this initializer runs under. Default:
+	 * {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}, keeping hand-constructed instances on
+	 * the behaviour they had before the strategy was known here.
+	 */
+	private TenantSchemaStrategy strategy = TenantSchemaStrategy.SCHEMA_PER_TENANT;
 
 	/**
 	 * Optional source of tenant ids for {@link #migrateAll()}. Because the pool registry is
@@ -143,10 +165,45 @@ public class TenantSchemaInitializer {
 	/**
 	 * Controls whether the tenant's schema is created automatically before migration.
 	 * Default: {@code true}. Has no effect unless {@link #setDialect(DatabaseDialect)} is
-	 * also set.
+	 * also set, and applies to {@link TenantSchemaStrategy#SCHEMA_PER_TENANT} only — see
+	 * {@link #setStrategy(TenantSchemaStrategy)}.
 	 */
 	public void setAutoCreateSchema(boolean autoCreateSchema) {
 		this.autoCreateSchema = autoCreateSchema;
+	}
+
+	/**
+	 * Sets the data isolation strategy this initializer runs under. Default:
+	 * {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}.
+	 *
+	 * <p>Under {@link TenantSchemaStrategy#DATABASE_PER_TENANT} the tenant database is
+	 * provisioned by the application: auto-create-schema is not applied, Flyway migrates the
+	 * tenant connection's default schema, and {@link #dropSchema(String)} only evicts the
+	 * tenant's cached DataSource.
+	 */
+	public void setStrategy(TenantSchemaStrategy strategy) {
+		this.strategy = Objects.requireNonNull(strategy, "strategy must not be null");
+	}
+
+	/** Returns the data isolation strategy this initializer runs under. */
+	public TenantSchemaStrategy getStrategy() {
+		return strategy;
+	}
+
+	/**
+	 * Whether {@link #dropSchema(String)} actually erases a tenant's data.
+	 *
+	 * <p>{@code false} under {@link TenantSchemaStrategy#DATABASE_PER_TENANT}: there the
+	 * tenant's database belongs to the application, so this initializer only evicts the cached
+	 * DataSource and runs no DDL. Callers that treat a schema drop as an erasure participant —
+	 * tenant deletion and offboarding — must ask this instead of assuming that a registered
+	 * initializer can erase data, otherwise a tenant would be recorded as purged while its
+	 * database is untouched.
+	 *
+	 * @return {@code true} when {@code dropSchema} drops a schema that holds tenant data
+	 */
+	public boolean canDropSchema() {
+		return strategy != TenantSchemaStrategy.DATABASE_PER_TENANT;
 	}
 
 	/**
@@ -168,33 +225,56 @@ public class TenantSchemaInitializer {
 	// -------------------------------------------------------------------------
 
 	/**
-	 * Provisions and migrates the schema for the given tenant.
+	 * Provisions (when applicable) and migrates the tenant's data store.
+	 *
+	 * <p>For {@code SCHEMA_PER_TENANT} the tenant schema is created first when
+	 * {@link #setAutoCreateSchema(boolean)} and {@link #setDialect(DatabaseDialect)} allow it,
+	 * then Flyway runs against that schema. For {@code DATABASE_PER_TENANT} the tenant database
+	 * is selected by the application's provider and already owns its schema: no platform-side
+	 * DDL runs and Flyway migrates the tenant DataSource's default schema.
 	 *
 	 * @param tenantId the tenant to migrate; must not be null
-	 * @throws TenantMigrationException if migration fails (after evicting the pool and
-	 *         dropping the schema if this run created it)
+	 * @throws TenantMigrationException if migration fails (after evicting the pool and,
+	 *         for a schema this run created under {@code SCHEMA_PER_TENANT}, dropping it)
 	 */
 	public void migrate(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
-		String schema = schemaNameResolver.resolveSchema(tenantId);
 
-		log.info("Starting schema migration for tenant '{}' (schema: '{}')", tenantId, schema);
+		boolean databasePerTenant = strategy == TenantSchemaStrategy.DATABASE_PER_TENANT;
+		// Migration target for SCHEMA_PER_TENANT, and the log/event/exception label for both
+		// strategies. Under DATABASE_PER_TENANT it is overwritten below with the tenant
+		// database's own default schema once the tenant DataSource is known.
+		String schema = schemaNameResolver.resolveSchema(tenantId);
 
 		boolean createdSchema = false;
 		try {
-			createdSchema = ensureSchemaExists(schema);
+			DataSource tenantDs;
+			if (databasePerTenant) {
+				// Database-per-tenant: the provider's DataSource already points at this tenant's
+				// own database, so SchemaNameResolver (a schema-per-tenant concept) and
+				// autoCreateSchema (which runs DDL on the platform/bootstrap connection) must not
+				// be applied — that would create a schema in a database the tenant does not own
+				// or target a schema its application connections never use.
+				tenantDs = registry.getDataSource(tenantId);
+				schema = resolveDatabasePerTenantSchema(tenantId, tenantDs);
+			} else {
+				createdSchema = ensureSchemaExists(schema);
+				// Get the tenant-specific DataSource
+				tenantDs = registry.getDataSource(tenantId);
+			}
 
-			// Get the tenant-specific DataSource
-			DataSource tenantDs = registry.getDataSource(tenantId);
+			log.info("Starting schema migration for tenant '{}' (schema: '{}')", tenantId, schema);
 
 			// Run Flyway
-			Flyway flyway = Flyway.configure()
+			FluentConfiguration flywayConfiguration = Flyway.configure()
 					.dataSource(tenantDs)
-					.schemas(schema)
 					.locations(migrationLocations)
 					.baselineOnMigrate(baselineOnMigrate)
-					.baselineVersion("0")
-					.load();
+					.baselineVersion("0");
+			if (!databasePerTenant) {
+				flywayConfiguration.schemas(schema);
+			}
+			Flyway flyway = flywayConfiguration.load();
 
 			int migrations = flyway.migrate().migrationsExecuted;
 			log.info("Tenant '{}' migration complete — {} scripts applied", tenantId, migrations);
@@ -247,21 +327,31 @@ public class TenantSchemaInitializer {
 	/**
 	 * Drops the schema for the given tenant and evicts its cached pool. Intended for cleanup
 	 * when a provisioning run created a tenant row and schema but then failed before the tenant
-	 * became usable. Idempotent ({@code DROP SCHEMA IF EXISTS}).
+	 * became usable. Idempotent ({@code DROP SCHEMA IF EXISTS}) for {@code SCHEMA_PER_TENANT}.
+	 *
+	 * <p>Under {@code DATABASE_PER_TENANT} the framework only evicts the tenant's cached
+	 * DataSource and logs a warning: the tenant's database belongs to the application, and
+	 * dropping through the platform/bootstrap connection would target a different database.
+	 * Dropping that database is the application's responsibility.
 	 *
 	 * @param tenantId the tenant whose schema should be removed; must not be null
 	 * @throws TenantMigrationException if the drop fails
 	 */
 	public void dropSchema(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
+
+		if (strategy == TenantSchemaStrategy.DATABASE_PER_TENANT) {
+			evictPoolQuietly(tenantId, "while dropping schema");
+			log.warn("Strategy is DATABASE_PER_TENANT — evicted the tenant DataSource for '{}' but "
+					+ "executed no DDL: tenant databases are provisioned and dropped by the application",
+					tenantId);
+			return;
+		}
+
 		String schema = schemaNameResolver.resolveSchema(tenantId);
 		log.info("Dropping schema '{}' for tenant '{}'", schema, tenantId);
 
-		try {
-			registry.evict(tenantId);
-		} catch (Exception e) {
-			log.error("Failed to evict pool for tenant '{}' while dropping schema", tenantId, e);
-		}
+		evictPoolQuietly(tenantId, "while dropping schema");
 
 		Optional<String> dropSql = dropSchemaSql(schema);
 		if (dropSql.isEmpty()) {
@@ -281,7 +371,9 @@ public class TenantSchemaInitializer {
 
 	/**
 	 * Creates the given schema if it doesn't already exist, using the platform/bootstrap
-	 * connection ({@code registry.getDataSource(null)} — plain, no schema-switch SQL).
+	 * connection ({@code registry.getDataSource(null)} — plain, no schema-switch SQL). Only
+	 * reached for {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}: with one database per tenant
+	 * the platform connection belongs to a different database than the tenant's.
 	 *
 	 * <p>No-op when {@link #autoCreateSchema} is {@code false}, when {@link #dialect} is
 	 * unset, or when the configured dialect has no create-schema DDL equivalent (see
@@ -310,6 +402,35 @@ public class TenantSchemaInitializer {
 			}
 			log.debug("Ensured schema '{}' exists (dialect: {})", schema, dialect);
 			return false;
+		}
+	}
+
+	/**
+	 * Returns the schema migrations should target for a {@code DATABASE_PER_TENANT} tenant: the
+	 * tenant DataSource's own default schema. The tenant database is already the isolation
+	 * boundary and the application's provider selected it; {@link SchemaNameResolver} names
+	 * schemas inside a shared database and is not used to pick a schema here. Falls back to the
+	 * resolved name only as a non-null label when the driver cannot report its default schema —
+	 * Flyway still uses the connection's own default schema either way.
+	 */
+	private String resolveDatabasePerTenantSchema(String tenantId, DataSource tenantDs) {
+		try (Connection connection = tenantDs.getConnection()) {
+			String defaultSchema = connection.getSchema();
+			if (defaultSchema != null && !defaultSchema.isBlank()) {
+				return defaultSchema;
+			}
+		} catch (SQLException e) {
+			log.debug("Could not determine the default schema of the database for tenant '{}' — "
+					+ "Flyway will use the connection's default schema", tenantId, e);
+		}
+		return schemaNameResolver.resolveSchema(tenantId);
+	}
+
+	private void evictPoolQuietly(String tenantId, String context) {
+		try {
+			registry.evict(tenantId);
+		} catch (Exception e) {
+			log.error("Failed to evict pool for tenant '{}' {}", tenantId, context, e);
 		}
 	}
 

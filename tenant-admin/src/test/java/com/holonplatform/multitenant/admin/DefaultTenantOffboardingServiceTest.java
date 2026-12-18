@@ -107,6 +107,9 @@ class DefaultTenantOffboardingServiceTest {
 		properties.setExportDirectory(tempDir.toString());
 		properties.setDefaultRetention(Duration.ofDays(1));
 		schemaCleanup = mock(TenantSchemaCleanup.class);
+		// Mockito answers false for unstubbed default methods, so state the capability explicitly:
+		// the shared mock represents a cleanup that really can drop a schema.
+		when(schemaCleanup.canDropSchema()).thenReturn(true);
 		authorized = new AtomicBoolean(true);
 		authorizer = operation -> {
 			if (!authorized.get()) {
@@ -127,11 +130,19 @@ class DefaultTenantOffboardingServiceTest {
 			List<TenantDataPurger> purgers,
 			List<TenantDataAnonymizer> anonymizers,
 			TenantLifecycleProperties props) {
+		return service(exporters, purgers, anonymizers, props, schemaCleanup);
+	}
+
+	private DefaultTenantOffboardingService service(List<TenantDataExporter> exporters,
+			List<TenantDataPurger> purgers,
+			List<TenantDataAnonymizer> anonymizers,
+			TenantLifecycleProperties props,
+			TenantSchemaCleanup cleanup) {
 		ApplicationEventPublisher publisher = event -> events.add(event);
 		TenantCacheInvalidationPublisher invalidationPublisher =
 				(tenantId, reason) -> invalidations.add(tenantId + ":" + reason);
 		return new DefaultTenantOffboardingService(lifecycleStore, authorizer, publisher, exporters, purgers,
-				anonymizers, invalidationPublisher, schemaCleanup, Optional.of(cache), null, props, clock);
+				anonymizers, invalidationPublisher, cleanup, Optional.of(cache), null, props, clock);
 	}
 
 	private DefaultTenantOffboardingService service(List<TenantDataExporter> exporters,
@@ -493,6 +504,177 @@ class DefaultTenantOffboardingServiceTest {
 		assertThat(purged).containsExactly("acme");
 		assertThat(lifecycleStore.findSnapshot("acme").orElseThrow().stage())
 				.isEqualTo(OffboardingStage.COMPLETED);
+	}
+
+	@Test
+	@DisplayName("ANONYMISE with no anonymiser fails closed, records the failure and can be retried")
+	void anonymiseWithoutAnonymiserFailsClosed() {
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.ANONYMISE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isZero();
+		TenantLifecycleSnapshot failed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(failed.stage()).isEqualTo(OffboardingStage.TERMINATED);
+		assertThat(failed.failure())
+				.contains("No TenantDataAnonymizer registered")
+				.contains("holon.tenant.lifecycle.anonymise-required");
+		// Nothing was anonymised or scrubbed, and the disposition is not recorded as applied.
+		assertThat(tenantStore.get("acme").name()).isEqualTo("Acme Corporation");
+		verify(schemaCleanup, never()).dropSchema(anyString());
+
+		List<String> anonymised = new ArrayList<>();
+		DefaultTenantOffboardingService working = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(),
+				List.of(anonymised::add));
+		assertThat(working.reconcile()).isEqualTo(1);
+		assertThat(anonymised).containsExactly("acme");
+		assertThat(lifecycleStore.findSnapshot("acme").orElseThrow().stage())
+				.isEqualTo(OffboardingStage.COMPLETED);
+	}
+
+	@Test
+	@DisplayName("DELETE with no purger and no schema cleanup fails closed and records the failure")
+	void deleteWithoutErasureParticipantFailsClosed() {
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(),
+				properties, null);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isZero();
+		TenantLifecycleSnapshot failed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(failed.stage()).isEqualTo(OffboardingStage.TERMINATED);
+		assertThat(failed.failure())
+				.contains("No TenantDataPurger")
+				.contains("holon.tenant.lifecycle.purge-required");
+		assertThat(tenantStore.get("acme").name()).isEqualTo("Acme Corporation");
+	}
+
+	@Test
+	@DisplayName("a registered TenantSchemaCleanup counts as a DELETE erasure participant")
+	void schemaCleanupCountsAsPurgeParticipant() {
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isEqualTo(1);
+		verify(schemaCleanup).dropSchema("acme");
+		verify(schemaCleanup).evictTenantPool("acme");
+		assertThat(lifecycleStore.findSnapshot("acme").orElseThrow().stage())
+				.isEqualTo(OffboardingStage.COMPLETED);
+	}
+
+	@Test
+	@DisplayName("a TenantSchemaCleanup that cannot drop a schema does not count as an erasure participant")
+	void schemaCleanupThatCannotDropIsNotAParticipant() {
+		TenantSchemaCleanup incapable = mock(TenantSchemaCleanup.class);
+		when(incapable.canDropSchema()).thenReturn(false);
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), properties, incapable);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isZero();
+		TenantLifecycleSnapshot failed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(failed.stage()).isEqualTo(OffboardingStage.TERMINATED);
+		assertThat(failed.failure()).contains("holon.tenant.lifecycle.purge-required");
+		verify(incapable, never()).dropSchema(anyString());
+		assertThat(tenantStore.get("acme").name()).isEqualTo("Acme Corporation");
+	}
+
+	@Test
+	@DisplayName("a purger alone completes DELETE when the schema cleanup cannot drop; no SCHEMA_DROPPED event is claimed")
+	void purgerAloneCompletesWhenSchemaCannotBeDropped() {
+		TenantSchemaCleanup incapable = mock(TenantSchemaCleanup.class);
+		when(incapable.canDropSchema()).thenReturn(false);
+		List<String> purged = new ArrayList<>();
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(purged::add), List.of(),
+				properties, incapable);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isEqualTo(1);
+		assertThat(purged).containsExactly("acme");
+		verify(incapable, never()).dropSchema(anyString());
+		assertThat(lifecycleStore.findSnapshot("acme").orElseThrow().stage())
+				.isEqualTo(OffboardingStage.COMPLETED);
+		assertThat(eventsOf(events, TenantLifecycleEvent.class))
+				.extracting(TenantLifecycleEvent::getPhase)
+				.doesNotContain(TenantLifecycleEvent.Phase.SCHEMA_DROPPED);
+	}
+
+	@Test
+	@DisplayName("purge-required=false is an unsafe opt-out that records DELETE without erasing")
+	void purgeOptOutRestoresPreviousBehaviour() {
+		TenantLifecycleProperties props = new TenantLifecycleProperties();
+		props.setExportDirectory(tempDir.toString());
+		props.setPurgeRequired(false);
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), props, null);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isEqualTo(1);
+		TenantLifecycleSnapshot completed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(completed.stage()).isEqualTo(OffboardingStage.COMPLETED);
+		assertThat(completed.failure()).isNull();
+	}
+
+	@Test
+	@DisplayName("anonymise-required=false is an unsafe opt-out that records ANONYMISE without anonymising")
+	void anonymiseOptOutRestoresPreviousBehaviour() {
+		TenantLifecycleProperties props = new TenantLifecycleProperties();
+		props.setExportDirectory(tempDir.toString());
+		props.setAnonymiseRequired(false);
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), props);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.ANONYMISE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isEqualTo(1);
+		TenantLifecycleSnapshot completed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(completed.stage()).isEqualTo(OffboardingStage.COMPLETED);
+		assertThat(completed.failure()).isNull();
+	}
+
+	@Test
+	@DisplayName("disposition participant requirements default to fail closed")
+	void dispositionDefaultsAreFailClosed() {
+		TenantLifecycleProperties defaults = new TenantLifecycleProperties();
+		assertThat(defaults.isAnonymiseRequired()).isTrue();
+		assertThat(defaults.isPurgeRequired()).isTrue();
 	}
 
 	@Test

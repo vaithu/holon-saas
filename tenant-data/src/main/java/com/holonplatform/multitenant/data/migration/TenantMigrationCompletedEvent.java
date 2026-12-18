@@ -46,7 +46,10 @@ public class TenantMigrationCompletedEvent extends ApplicationEvent {
 		return tenantId;
 	}
 
-	/** The database schema that was created/migrated. */
+	/**
+	 * The database schema that was created/migrated; under {@code DATABASE_PER_TENANT}, the
+	 * default schema of the tenant's own database.
+	 */
 	public String getSchemaName() {
 		return schemaName;
 	}

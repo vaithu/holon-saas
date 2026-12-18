@@ -3,6 +3,8 @@ package com.holonplatform.multitenant.permissions.view.internal;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
+import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
+import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
 import com.holonplatform.multitenant.permissions.internal.TenantCustomRoleEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionOverrideEntity;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
@@ -38,6 +40,8 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     private final TenantUserRoleResolver tenantUserRoleResolver;
     /** Null in unit tests / legacy wiring: access-change events are simply not published then. */
     private final ApplicationEventPublisher eventPublisher;
+    /** Null when no cluster channel is configured: evictions stay local to this instance. */
+    private final CacheInvalidationBroadcaster invalidationBroadcaster;
 
     /** Name of {@link #permissionEvaluationCache}, for logging/metrics correlation. */
     public static final String CACHE_NAME = "tenantPermissionEvaluation";
@@ -89,6 +93,25 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     }
 
     /**
+     * Creates a new service with the default cache that also publishes cache invalidations
+     * through the supplied {@link CacheInvalidationBroadcaster} so sibling instances evict the
+     * same entries.
+     *
+     * @param invalidationBroadcaster the cluster invalidation channel, or {@code null} to keep
+     *                                evictions local to this instance
+     */
+    public DefaultTenantRoleManagementService(
+            TenantRoleManagementDatastoreHelper datastoreHelper,
+            ViewRegistry viewRegistry,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ApplicationEventPublisher eventPublisher,
+            CacheInvalidationBroadcaster invalidationBroadcaster) {
+        this(datastoreHelper, viewRegistry, defaultPermissionRegistry, tenantUserRoleResolver,
+                defaultPermissionEvaluationCache(), eventPublisher, invalidationBroadcaster);
+    }
+
+    /**
      * Creates a new service with an explicit cache and event publisher.
      */
     public DefaultTenantRoleManagementService(
@@ -98,12 +121,45 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
             TenantUserRoleResolver tenantUserRoleResolver,
             Cache permissionEvaluationCache,
             ApplicationEventPublisher eventPublisher) {
+        this(datastoreHelper, viewRegistry, defaultPermissionRegistry, tenantUserRoleResolver,
+                permissionEvaluationCache, eventPublisher, null);
+    }
+
+    /**
+     * Creates a new service with an explicit cache, event publisher and optional cluster
+     * cache-invalidation broadcaster.
+     *
+     * <p>When a broadcaster is supplied, every local eviction is published as a
+     * {@link CacheInvalidationEvent} and a listener is registered so evictions performed by
+     * sibling instances are applied to this cache too. When it is {@code null} evictions stay
+     * local-only, which is the correct behaviour for unit tests and single-JVM wiring without a
+     * shared channel bean.
+     */
+    public DefaultTenantRoleManagementService(
+            TenantRoleManagementDatastoreHelper datastoreHelper,
+            ViewRegistry viewRegistry,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            Cache permissionEvaluationCache,
+            ApplicationEventPublisher eventPublisher,
+            CacheInvalidationBroadcaster invalidationBroadcaster) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.viewRegistry = Objects.requireNonNull(viewRegistry, "viewRegistry must not be null");
         this.defaultPermissionRegistry = Objects.requireNonNull(defaultPermissionRegistry, "defaultPermissionRegistry must not be null");
         this.tenantUserRoleResolver = Objects.requireNonNull(tenantUserRoleResolver, "tenantUserRoleResolver must not be null");
         this.permissionEvaluationCache = Objects.requireNonNull(permissionEvaluationCache, "permissionEvaluationCache must not be null");
         this.eventPublisher = eventPublisher;
+        this.invalidationBroadcaster = invalidationBroadcaster;
+        if (invalidationBroadcaster != null) {
+            try {
+                invalidationBroadcaster.addListener(this::onRemoteInvalidation);
+            } catch (RuntimeException e) {
+                // Best-effort: a cache-coherence failure must not prevent the service from
+                // starting; the cache TTL remains the bound on sibling staleness.
+                log.warn("Could not register cache-invalidation listener for '{}': {}",
+                        permissionEvaluationCache.getName(), e.getMessage());
+            }
+        }
     }
 
     private static Cache defaultPermissionEvaluationCache() {
@@ -412,6 +468,49 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
             nativeCache.asMap().keySet().removeIf(key -> key instanceof String s && s.startsWith(prefix));
         } else {
             permissionEvaluationCache.clear();
+        }
+        // A role-wide eviction removes every cached evaluation of that role across views and
+        // actions — an unknown set on sibling instances — while CacheInvalidationEvent carries
+        // one key or a whole-cache clear. Clear the cache remotely so no stale decision survives.
+        publishInvalidation(CacheInvalidationEvent.clear(permissionEvaluationCache.getName()));
+    }
+
+    private void publishInvalidation(CacheInvalidationEvent event) {
+        if (invalidationBroadcaster == null) {
+            return;
+        }
+        try {
+            invalidationBroadcaster.publish(event);
+        } catch (RuntimeException e) {
+            // Best-effort by contract: the local entry is already evicted and a broken transport
+            // must never fail the role/permission write that triggered the eviction.
+            log.warn("Failed to publish cache invalidation for '{}' key '{}': {}",
+                    event.cacheName(), event.key(), e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Applies an invalidation from another instance to this instance's cache.
+     *
+     * <p>Deliberately never publishes: re-publishing would echo the event back into the
+     * cluster and back to this listener indefinitely. Runs on the transport callback thread,
+     * where no tenant is bound, so it does not call {@code TenantContext.requireMatchingTenant}.
+     */
+    private void onRemoteInvalidation(CacheInvalidationEvent event) {
+        if (!permissionEvaluationCache.getName().equals(event.cacheName())) {
+            return;
+        }
+        try {
+            if (event.isClearAll()) {
+                permissionEvaluationCache.clear();
+            } else {
+                // Cache keys are "tenantId:ROLE:viewId:ACTION"; a remote entry event carries the
+                // same format, so an exact evict is precise for any Cache implementation.
+                permissionEvaluationCache.evict(event.key());
+            }
+        } catch (RuntimeException e) {
+            log.warn("Failed to apply remote cache invalidation for '{}' key '{}': {}",
+                    event.cacheName(), event.key(), e.getMessage(), e);
         }
     }
 

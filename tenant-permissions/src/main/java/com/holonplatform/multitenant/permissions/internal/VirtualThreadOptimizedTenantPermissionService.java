@@ -7,6 +7,8 @@ import com.holonplatform.multitenant.PermissionBearingPrincipal;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.TenantUserRoleResolver.ResolvedTenantUserRole;
+import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
+import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
 import com.holonplatform.multitenant.permissions.RolePermissions;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
@@ -84,6 +86,8 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     private final SystemDefaultPermissionRegistry defaultPermissionRegistry;
     /** Null in unit tests / legacy wiring: access-change events are simply not published then. */
     private final ApplicationEventPublisher eventPublisher;
+    /** Null when no cluster channel is configured: evictions stay local to this instance. */
+    private final CacheInvalidationBroadcaster invalidationBroadcaster;
 
     // ── Virtual Thread-optimized user cache ────────────────────────────────────
 
@@ -168,6 +172,26 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     }
 
     /**
+     * Creates a new service with the default cache that also publishes cache invalidations
+     * through the supplied {@link CacheInvalidationBroadcaster} so sibling instances evict the
+     * same entries.
+     *
+     * @param invalidationBroadcaster the cluster invalidation channel, or {@code null} to keep
+     *                                evictions local to this instance
+     */
+    public VirtualThreadOptimizedTenantPermissionService(
+            TenantPermissionDatastoreHelper datastoreHelper,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            ApplicationEventPublisher eventPublisher,
+            CacheInvalidationBroadcaster invalidationBroadcaster) {
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                defaultUserResolutionCache(), defaultPermissionRegistry, eventPublisher,
+                invalidationBroadcaster);
+    }
+
+    /**
      * Creates a new service with an explicit cache, system-default registry and event publisher.
      */
     public VirtualThreadOptimizedTenantPermissionService(
@@ -177,6 +201,28 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             Cache userResolutionCache,
             SystemDefaultPermissionRegistry defaultPermissionRegistry,
             ApplicationEventPublisher eventPublisher) {
+        this(datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
+                userResolutionCache, defaultPermissionRegistry, eventPublisher, null);
+    }
+
+    /**
+     * Creates a new service with an explicit cache, system-default registry, event publisher and
+     * optional cluster cache-invalidation broadcaster.
+     *
+     * <p>When a broadcaster is supplied, every local eviction is published as a
+     * {@link CacheInvalidationEvent} and a listener is registered so evictions performed by
+     * sibling instances are applied to this cache too. When it is {@code null} evictions stay
+     * local-only, which is the correct behaviour for unit tests and single-JVM wiring without a
+     * shared channel bean.
+     */
+    public VirtualThreadOptimizedTenantPermissionService(
+            TenantPermissionDatastoreHelper datastoreHelper,
+            TenantUserRoleResolver tenantUserRoleResolver,
+            ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
+            Cache userResolutionCache,
+            SystemDefaultPermissionRegistry defaultPermissionRegistry,
+            ApplicationEventPublisher eventPublisher,
+            CacheInvalidationBroadcaster invalidationBroadcaster) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.tenantUserRoleResolver = Objects.requireNonNull(tenantUserRoleResolver, "tenantUserRoleResolver must not be null");
         this.roleManagementServiceProvider = Objects.requireNonNull(
@@ -185,6 +231,17 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         this.defaultPermissionRegistry = Objects.requireNonNull(defaultPermissionRegistry,
                 "defaultPermissionRegistry must not be null");
         this.eventPublisher = eventPublisher;
+        this.invalidationBroadcaster = invalidationBroadcaster;
+        if (invalidationBroadcaster != null) {
+            try {
+                invalidationBroadcaster.addListener(this::onRemoteInvalidation);
+            } catch (RuntimeException e) {
+                // Best-effort: a cache-coherence failure must not prevent the permission service
+                // from starting; the cache TTL remains the bound on sibling staleness.
+                log.warn("Could not register cache-invalidation listener for '{}': {}",
+                        userResolutionCache.getName(), e.getMessage());
+            }
+        }
         log.info("Initialized VirtualThreadOptimizedTenantPermissionService with cache '{}'",
                 userResolutionCache.getName());
     }
@@ -355,7 +412,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
                 .flatMap(auth -> auth.getAuthentication())
                 .map(a -> a.getName())  // Typically email in this system
                 .flatMap(email -> {
-                    String cacheKey = tenantId + "|" + email;
+                    String cacheKey = userCacheKey(tenantId, email);
 
                     // Spring's Cache abstraction handles all caching + cleanup automatically
                     ResolvedTenantUserRole role = userResolutionCache.get(cacheKey,
@@ -386,8 +443,47 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(email, "email must not be null");
         TenantContext.requireMatchingTenant(tenantId);
+        boolean evictedPrecisely = evictUserEntries(tenantId, email);
+        if (!evictedPrecisely) {
+            userResolutionCache.clear();
+        }
+        // A precisely-evicted entry is published with the cache's own key format
+        // ("tenantId|email"). A non-Caffeine cache cannot be scanned, so it was cleared above
+        // and the event mirrors that with a full clear.
+        publishInvalidation(evictedPrecisely
+                ? CacheInvalidationEvent.entry(userResolutionCache.getName(), userCacheKey(tenantId, email))
+                : CacheInvalidationEvent.clear(userResolutionCache.getName()));
+    }
+
+    @Override
+    public void invalidateTenantCache(String tenantId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        boolean evictedPrecisely = evictTenantEntries(tenantId);
+        if (!evictedPrecisely) {
+            userResolutionCache.clear();
+        }
+        // A tenant-wide eviction covers every user cached for that tenant, including users
+        // resolved only on sibling instances. CacheInvalidationEvent carries one key or a
+        // whole-cache clear, so no single key can express this: clear the cache remotely.
+        publishInvalidation(CacheInvalidationEvent.clear(userResolutionCache.getName()));
+    }
+
+    /** Cache key format shared by the read path and both invalidation paths. */
+    private static String userCacheKey(String tenantId, String email) {
+        return tenantId + "|" + email;
+    }
+
+    /**
+     * Evicts every cached entry for the given tenant/user, matching the email
+     * case-insensitively because the cached key uses the authentication name as supplied.
+     *
+     * @return {@code true} when the cache is Caffeine-backed and the eviction was precise;
+     *         {@code false} when the caller must fall back to a full clear
+     */
+    private boolean evictUserEntries(String tenantId, String email) {
         String prefix = tenantId + "|";
-        boolean evictedPrecisely = nativeCaffeineCache()
+        return nativeCaffeineCache()
                 .map(nativeCache -> {
                     nativeCache.asMap().keySet().stream()
                             .filter(key -> key instanceof String s
@@ -398,17 +494,11 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
                     return true;
                 })
                 .orElse(false);
-        if (!evictedPrecisely) {
-            userResolutionCache.clear();
-        }
     }
 
-    @Override
-    public void invalidateTenantCache(String tenantId) {
-        Objects.requireNonNull(tenantId, "tenantId must not be null");
-        TenantContext.requireMatchingTenant(tenantId);
+    private boolean evictTenantEntries(String tenantId) {
         String prefix = tenantId + "|";
-        boolean evictedPrecisely = nativeCaffeineCache()
+        return nativeCaffeineCache()
                 .map(nativeCache -> {
                     nativeCache.asMap().keySet().stream()
                             .filter(key -> key instanceof String s && s.startsWith(prefix))
@@ -417,8 +507,53 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
                     return true;
                 })
                 .orElse(false);
-        if (!evictedPrecisely) {
-            userResolutionCache.clear();
+    }
+
+    private void publishInvalidation(CacheInvalidationEvent event) {
+        if (invalidationBroadcaster == null) {
+            return;
+        }
+        try {
+            invalidationBroadcaster.publish(event);
+        } catch (RuntimeException e) {
+            // Best-effort by contract: the local entry is already evicted and a broken transport
+            // must never fail the permission write that triggered the eviction.
+            log.warn("Failed to publish cache invalidation for '{}' key '{}': {}",
+                    event.cacheName(), event.key(), e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Applies an invalidation from another instance to this instance's cache.
+     *
+     * <p>Deliberately never publishes: re-publishing would echo the event back into the
+     * cluster and back to this listener indefinitely. Runs on the transport callback thread,
+     * where no tenant is bound, so it does not call {@code TenantContext.requireMatchingTenant}.
+     */
+    private void onRemoteInvalidation(CacheInvalidationEvent event) {
+        if (!userResolutionCache.getName().equals(event.cacheName())) {
+            return;
+        }
+        try {
+            if (event.isClearAll()) {
+                userResolutionCache.clear();
+                return;
+            }
+            String key = event.key();
+            int separator = key.lastIndexOf('|');
+            if (separator <= 0 || separator == key.length() - 1) {
+                // Not a key shape this cache writes; a full clear is the only stale-free fallback.
+                userResolutionCache.clear();
+                return;
+            }
+            String tenantId = key.substring(0, separator);
+            String email = key.substring(separator + 1);
+            if (!evictUserEntries(tenantId, email)) {
+                userResolutionCache.clear();
+            }
+        } catch (RuntimeException e) {
+            log.warn("Failed to apply remote cache invalidation for '{}' key '{}': {}",
+                    event.cacheName(), event.key(), e.getMessage(), e);
         }
     }
 
@@ -452,6 +587,7 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
      */
     public void clearCache() {
         userResolutionCache.clear();
+        publishInvalidation(CacheInvalidationEvent.clear(userResolutionCache.getName()));
         log.debug("User resolution cache cleared");
     }
 

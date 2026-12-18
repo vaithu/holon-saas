@@ -12,6 +12,7 @@ import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.event.TenantStatusChangedEvent;
 import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
+import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -62,10 +63,20 @@ import java.util.function.Supplier;
  *       the transaction commits — evict cached tenant details and publish a
  *       {@link TenantStatusChangedEvent}. Nothing observers depend on is visible before commit.</li>
  *   <li>{@link #delete(String)} requires the tenant to already be in
- *       {@link TenantStatus#DELETED} state. It removes only the tenant registry row; data owned by
- *       other modules must be purged by {@link TenantDataPurger} beans (the status event is also
- *       published after commit). Without a purger, a tenant created again with the same id would
- *       inherit the previous tenant's rows.</li>
+ *       {@link TenantStatus#DELETED} state. Erasure participants run <strong>before</strong> the
+ *       tenant registry row is deleted, inside the same platform-scope transaction: every
+ *       {@link TenantDataPurger} bean, then a {@link TenantSchemaCleanup} bean if present (which
+ *       drops a schema-per-tenant schema and evicts its connection pool). A participant failure
+ *       propagates and rolls the transaction back, so the row survives and the delete can be
+ *       retried. Cache invalidation and the status event are still published only after commit.</li>
+ *   <li>Deleting is refused (fail closed) when neither a {@link TenantDataPurger} nor a
+ *       {@link TenantSchemaCleanup} is registered, because the tenant's data could not be erased
+ *       and a tenant re-created with the same id would inherit it. The operator can either
+ *       register a participant, use
+ *       {@link com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService#terminate}
+ *       for a tracked offboarding, or set
+ *       {@code holon.tenant.admin.delete-requires-erasure-participant=false} (unsafe: leaves
+ *       tenant data behind with no signal).</li>
  * </ul>
  */
 @Service
@@ -78,6 +89,10 @@ public class DatabaseTenantAdminService implements TenantAdminService {
     private final TenantAdminAuthorizer authorizer;
     private final ApplicationEventPublisher eventPublisher;
     private final List<TenantDataPurger> purgers;
+    /** {@code null} when no schema-per-tenant cleanup bean is available. */
+    private final TenantSchemaCleanup schemaCleanup;
+    /** Whether delete refuses to run when no participant could erase tenant data. */
+    private final boolean deleteRequiresErasureParticipant;
     private final TenantCacheInvalidationPublisher invalidationPublisher;
     /** {@code null} when no transaction manager was supplied (unit tests): writes then run unwrapped. */
     private final TransactionTemplate transactionTemplate;
@@ -97,7 +112,9 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                 event -> { },
                 List.of(),
                 null,
-                null);
+                null,
+                null,
+                true);
     }
 
     public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
@@ -105,7 +122,7 @@ public class DatabaseTenantAdminService implements TenantAdminService {
             TenantAdminAuthorizer authorizer,
             ApplicationEventPublisher eventPublisher,
             List<TenantDataPurger> purgers) {
-        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers, null, null);
+        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers, null, null, null);
     }
 
     /**
@@ -119,7 +136,7 @@ public class DatabaseTenantAdminService implements TenantAdminService {
             List<TenantDataPurger> purgers,
             PlatformTransactionManager transactionManager) {
         this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers,
-                transactionManager, null);
+                transactionManager, null, null);
     }
 
     /**
@@ -138,11 +155,56 @@ public class DatabaseTenantAdminService implements TenantAdminService {
             List<TenantDataPurger> purgers,
             PlatformTransactionManager transactionManager,
             TenantCacheInvalidationPublisher invalidationPublisher) {
+        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers,
+                transactionManager, invalidationPublisher, null);
+    }
+
+    /**
+     * Constructor that also accepts a schema-per-tenant cleanup participant. Delete stays
+     * fail-closed (requires a purge participant unless the opt-out property is set).
+     *
+     * @param schemaCleanup optional schema drop/pool eviction participant; {@code null} means no
+     *                      schema-per-tenant cleanup is available
+     */
+    public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
+            Optional<TenantDetailsLoader> tenantDetailsLoader,
+            TenantAdminAuthorizer authorizer,
+            ApplicationEventPublisher eventPublisher,
+            List<TenantDataPurger> purgers,
+            PlatformTransactionManager transactionManager,
+            TenantCacheInvalidationPublisher invalidationPublisher,
+            TenantSchemaCleanup schemaCleanup) {
+        this(datastoreHelper, tenantDetailsLoader, authorizer, eventPublisher, purgers,
+                transactionManager, invalidationPublisher, schemaCleanup, true);
+    }
+
+    /**
+     * Full constructor.
+     *
+     * @param schemaCleanup                   optional schema drop/pool eviction participant;
+     *                                        {@code null} means no schema-per-tenant cleanup is
+     *                                        available
+     * @param deleteRequiresErasureParticipant when {@code true} (fail-closed default), delete
+     *                                        refuses to remove a tenant when neither a
+     *                                        {@link TenantDataPurger} nor a
+     *                                        {@link TenantSchemaCleanup} is available
+     */
+    public DatabaseTenantAdminService(TenantDetailsDatastoreHelper datastoreHelper,
+            Optional<TenantDetailsLoader> tenantDetailsLoader,
+            TenantAdminAuthorizer authorizer,
+            ApplicationEventPublisher eventPublisher,
+            List<TenantDataPurger> purgers,
+            PlatformTransactionManager transactionManager,
+            TenantCacheInvalidationPublisher invalidationPublisher,
+            TenantSchemaCleanup schemaCleanup,
+            boolean deleteRequiresErasureParticipant) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.tenantDetailsLoader = Objects.requireNonNull(tenantDetailsLoader, "tenantDetailsLoader must not be null");
         this.authorizer = Objects.requireNonNull(authorizer, "authorizer must not be null");
         this.eventPublisher = Objects.requireNonNull(eventPublisher, "eventPublisher must not be null");
         this.purgers = purgers != null ? List.copyOf(purgers) : List.of();
+        this.schemaCleanup = schemaCleanup;
+        this.deleteRequiresErasureParticipant = deleteRequiresErasureParticipant;
         this.invalidationPublisher = invalidationPublisher != null
                 ? invalidationPublisher
                 : (tenantId, reason) -> { };
@@ -213,12 +275,26 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                 throw new IllegalStateException("Tenant '" + tenantId
                         + "' is tombstoned by a completed termination and its record must be retained");
             }
+            if (deleteRequiresErasureParticipant && purgers.isEmpty() && !canDropSchema()) {
+                throw new IllegalStateException("Tenant '" + tenantId + "' cannot be deleted: no "
+                        + "TenantDataPurger bean is registered and no TenantSchemaCleanup bean that can "
+                        + "drop a schema is available to erase its "
+                        + "data, and holon.tenant.admin.delete-requires-erasure-participant is true "
+                        + "(fail closed). Register a purge participant, use "
+                        + "TenantOffboardingService.terminate(...) for a tracked offboarding with "
+                        + "retention, or explicitly opt out by setting "
+                        + "holon.tenant.admin.delete-requires-erasure-participant=false (unsafe: the "
+                        + "tenant's data would be left behind with no signal).");
+            }
+            // Erase tenant-owned data before the registry row is removed, inside this transaction:
+            // a participant failure propagates and rolls the delete back so the row survives and
+            // the operator can retry, instead of leaving data behind with no signal.
+            eraseTenantData(tenantId);
             datastoreHelper.delete(tenantId);
             afterCommit(() -> {
                 invalidateCache(tenantId);
                 publishInvalidation(tenantId, "deleted");
                 publishStatusChanged(tenantId, TenantStatus.DELETED, TenantStatus.DELETED);
-                purgeData(tenantId);
             });
         });
     }
@@ -345,15 +421,38 @@ public class DatabaseTenantAdminService implements TenantAdminService {
         }
     }
 
-    private void purgeData(String tenantId) {
-        for (TenantDataPurger purger : purgers) {
-            try {
+    /**
+     * Whether a registered schema cleanup can actually erase a tenant's schema. A bean that is
+     * wired without its delegate reports {@code false}, and must not be mistaken for an erasure
+     * participant — otherwise the fail-closed check would pass while nothing can be erased.
+     */
+    private boolean canDropSchema() {
+        return schemaCleanup != null && schemaCleanup.canDropSchema();
+    }
+
+    /**
+     * Invokes every erasure participant before the tenant row is removed. Runs inside
+     * {@link #delete(String)}'s platform-scope transaction; failures propagate so the transaction
+     * rolls back and the registry row survives for a retry.
+     */
+    private void eraseTenantData(String tenantId) {
+        // Re-enter platform scope so purgers and schema cleanup share the same explicit guarantee
+        // even if this helper is ever called from another path.
+        TenantContext.runInPlatformScope(() -> {
+            for (TenantDataPurger purger : purgers) {
                 purger.purge(tenantId);
-            } catch (RuntimeException e) {
-                log.error("TenantDataPurger '{}' failed to purge data for tenant '{}'",
-                        purger.getClass().getName(), tenantId, e);
             }
-        }
+            if (schemaCleanup != null) {
+                if (canDropSchema()) {
+                    schemaCleanup.dropSchema(tenantId);
+                } else {
+                    log.warn("TenantSchemaCleanup '{}' reports that it cannot drop a schema — "
+                            + "schema for tenant '{}' was NOT dropped during deletion",
+                            schemaCleanup.getClass().getName(), tenantId);
+                }
+                schemaCleanup.evictTenantPool(tenantId);
+            }
+        });
     }
 
     /**

@@ -4,6 +4,7 @@ import com.holonplatform.jdbc.TenantDataSourceProvider;
 import com.holonplatform.multitenant.data.SchemaInitSqlProvider;
 import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
+import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import com.holonplatform.multitenant.data.datasource.BoundedTenantDataSourceRegistry;
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
@@ -32,7 +33,8 @@ import org.springframework.context.annotation.Primary;
  * <ul>
  *   <li><strong>{@link SchemaNameResolver}</strong> — default prefix/suffix-based resolver</li>
  *   <li><strong>{@link SchemaInitSqlProvider}</strong> — dialect-specific SQL provider</li>
- *   <li><strong>{@link TenantDataSourceProvider}</strong> — built from {@code spring.datasource.*}
+ *   <li><strong>{@link TenantDataSourceProvider}</strong> — the default
+ *       {@link SchemaPerTenantDataSourceProvider}, built from {@code spring.datasource.*}
  *       properties (via {@code DataSourceProperties}), when {@code spring-boot-jdbc} is on the
  *       classpath. Skipped when the application declares its own bean of this type instead.</li>
  *   <li><strong>{@link TenantDataSourceRegistry}</strong> — bounded LRU pool registry
@@ -43,12 +45,29 @@ import org.springframework.context.annotation.Primary;
  *       Flyway is on the classpath and {@link TenantDataSourceRegistry} exists)</li>
  * </ul>
  *
+ * <h2>What each strategy actually gets</h2>
+ * <ul>
+ *   <li><strong>{@link TenantSchemaStrategy#SCHEMA_PER_TENANT}</strong> (default) — fully
+ *       auto-configured: the default provider creates one HikariCP pool per tenant against the
+ *       {@code spring.datasource.*} database and switches schema via {@code connectionInitSql}.</li>
+ *   <li><strong>{@link TenantSchemaStrategy#SHARED}</strong> — the router always requests the
+ *       platform/shared connection ({@code getDataSource(null)}), so one shared DataSource is
+ *       used. The framework adds <strong>no</strong> {@code tenant_id} discriminator, query
+ *       predicate, filter or interceptor: isolation is entirely the application's job.</li>
+ *   <li><strong>{@link TenantSchemaStrategy#DATABASE_PER_TENANT}</strong> — <strong>not</strong>
+ *       covered by the default provider, which describes a single database and cannot express
+ *       per-tenant database connections. The application must declare its own
+ *       {@link TenantDataSourceProvider} bean returning per-tenant connection details; without
+ *       one, startup fails closed with an error naming the strategy and the two ways out. With
+ *       such a provider, routing, pool registry and Flyway orchestration work as usual on top
+ *       of it.</li>
+ * </ul>
+ *
  * <h2>Application responsibilities</h2>
- * <p>None, for the common case: the default {@link TenantDataSourceProvider} above covers
- * SCHEMA_PER_TENANT / DATABASE_PER_TENANT strategies using the application's own
- * {@code spring.datasource.*} connection details. Register a custom
- * {@link TenantDataSourceProvider} bean instead only if per-tenant connections need something
- * the default can't express (e.g. per-tenant credentials from a secrets manager).
+ * <p>For {@code SCHEMA_PER_TENANT}: nothing beyond regular {@code spring.datasource.*}
+ * properties. For {@code SHARED}: enforcing tenant isolation in every query yourself. For
+ * {@code DATABASE_PER_TENANT}: declaring a {@link TenantDataSourceProvider} bean and
+ * provisioning/owning the tenant databases.
  */
 @AutoConfiguration
 // The metrics section below conditions on a MeterRegistry bean, which Boot's own
@@ -104,6 +123,13 @@ public class TenantDataAutoConfiguration {
 	 * registering it as its own bean — sidesteps that entirely. This is exactly the workaround
 	 * a real consuming application had to discover independently before this default existed.
 	 *
+	 * <p>Only the single-database layout ({@code SCHEMA_PER_TENANT}, and the shared connection
+	 * used by {@code SHARED}) can be built from {@code spring.datasource.*}. When the configured
+	 * strategy is {@link TenantSchemaStrategy#DATABASE_PER_TENANT} and no application-supplied
+	 * provider bean exists, this method throws instead of returning a schema-switching provider:
+	 * a provider against one database would silently run schema-per-tenant while the operator
+	 * believes tenants are isolated by database.
+	 *
 	 * <p>Skipped when the application already declares its own {@link TenantDataSourceProvider}
 	 * bean, or when no {@link DataSourceProperties} bean is present (e.g.
 	 * {@code spring-boot-jdbc} isn't on the classpath at all, or Spring Boot's own
@@ -118,6 +144,10 @@ public class TenantDataAutoConfiguration {
 			SchemaInitSqlProvider schemaInitSqlProvider,
 			TenantDataProperties tenantDataProperties) {
 
+		if (tenantDataProperties.getSchemaStrategy() == TenantSchemaStrategy.DATABASE_PER_TENANT) {
+			throw databasePerTenantRequiresProvider();
+		}
+
 		HikariDataSource template = new HikariDataSource();
 		template.setJdbcUrl(dataSourceProperties.determineUrl());
 		template.setUsername(dataSourceProperties.getUsername());
@@ -126,6 +156,58 @@ public class TenantDataAutoConfiguration {
 
 		return SchemaPerTenantDataSourceProvider.from(
 				template, schemaNameResolver, schemaInitSqlProvider, tenantDataProperties);
+	}
+
+	// -------------------------------------------------------------------------
+	// DATABASE_PER_TENANT fail-closed guard
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Marker bean returned by {@link #databasePerTenantProviderGuard(TenantDataProperties)} when
+	 * the strategy is not {@code DATABASE_PER_TENANT}; carries no state. It exists only so the
+	 * guard method has a return type that Spring can instantiate eagerly at startup.
+	 */
+	static final class DatabasePerTenantProviderGuard {
+	}
+
+	/**
+	 * Fails startup when {@code DATABASE_PER_TENANT} is selected and the application declared
+	 * no {@link TenantDataSourceProvider} bean of its own.
+	 *
+	 * <p>Mechanism: throwing from the bean method rather than gating with a {@code @Conditional}
+	 * gives the clearest failure. A condition can only suppress bean registration — the context
+	 * would still start (just without the routing DataSource, or with the wrong default one) and
+	 * no explanation would be shown. An exception aborts context refresh and surfaces this exact
+	 * message as the startup failure's root cause. The guard is a separate bean from
+	 * {@link #tenantDataSourceProvider} because that method is conditional on
+	 * {@link DataSourceProperties}: an application without Spring Boot's JDBC
+	 * auto-configuration would otherwise skip it silently and never see the failure.
+	 *
+	 * <p>The condition skips this guard whenever the application supplied its own provider, and
+	 * whenever {@code DataSourceProperties} is present (in that case the default provider method
+	 * above performs the same fail-closed check).
+	 */
+	@Bean
+	@ConditionalOnMissingBean({TenantDataSourceProvider.class, DataSourceProperties.class})
+	public DatabasePerTenantProviderGuard databasePerTenantProviderGuard(TenantDataProperties properties) {
+		if (properties.getSchemaStrategy() == TenantSchemaStrategy.DATABASE_PER_TENANT) {
+			throw databasePerTenantRequiresProvider();
+		}
+		return new DatabasePerTenantProviderGuard();
+	}
+
+	/**
+	 * Single failure for every {@code DATABASE_PER_TENANT}-without-provider path, so operators
+	 * always see the same explanation and remedies.
+	 */
+	private static IllegalStateException databasePerTenantRequiresProvider() {
+		return new IllegalStateException(
+				"holon.tenant.data.schema-strategy=DATABASE_PER_TENANT requires an application-supplied "
+				+ "com.holonplatform.jdbc.TenantDataSourceProvider bean returning per-tenant JDBC "
+				+ "connection details (one database per tenant). The default provider built from "
+				+ "spring.datasource.* connects every tenant to the same database and only switches "
+				+ "schemas, which is SCHEMA_PER_TENANT. Declare a TenantDataSourceProvider bean, or set "
+				+ "holon.tenant.data.schema-strategy=SCHEMA_PER_TENANT.");
 	}
 
 	// -------------------------------------------------------------------------
@@ -191,6 +273,7 @@ public class TenantDataAutoConfiguration {
 		initializer.setEventPublisher(eventPublisher);
 		initializer.setDialect(properties.getDialect());
 		initializer.setAutoCreateSchema(properties.isAutoCreateSchema());
+		initializer.setStrategy(properties.getSchemaStrategy());
 		return initializer;
 	}
 

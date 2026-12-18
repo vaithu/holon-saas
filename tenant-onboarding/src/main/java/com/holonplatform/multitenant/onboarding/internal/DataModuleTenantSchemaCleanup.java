@@ -31,6 +31,18 @@ public class DataModuleTenantSchemaCleanup implements TenantSchemaCleanup {
 		this.registry = registry;
 	}
 
+	/**
+	 * {@code false} when no {@link TenantSchemaInitializer} is available, or when the configured
+	 * strategy leaves tenant databases to the application ({@code DATABASE_PER_TENANT}, where
+	 * {@code dropSchema} only evicts the pool). This bean is registered unconditionally, so its
+	 * presence alone must not be read as "a schema can be dropped" — deletion and offboarding
+	 * would otherwise record a tenant as erased when nothing was.
+	 */
+	@Override
+	public boolean canDropSchema() {
+		return schemaInitializer != null && schemaInitializer.canDropSchema();
+	}
+
 	@Override
 	public void dropSchema(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");

@@ -282,7 +282,7 @@ public void onOnboarded(TenantOnboardingCompletedEvent event) {
     // TenantContext is NOT bound here automatically — bind it yourself before writing
     // to the new tenant's own schema (see checklist Section 3, Rule A).
     TenantContextTemplate.run(event.getTenant(), () ->
-        myTenantScopedService.seedDefaults(event.tenantId()));
+        myTenantScopedService.seedDefaults(event.getTenantId()));
 }
 ```
 
@@ -326,7 +326,9 @@ public class ReportingService {
 
     public void customCheck() {
         if (!TenantContext.require().hasFeature(TenantFeature.AUDIT_LOG)) {
-            throw new UpgradeRequiredException(TenantFeature.AUDIT_LOG);
+            // com.holonplatform.multitenant.security.TenantFeatureNotEnabledException —
+            // the same exception @CheckTenantFeature throws.
+            throw new TenantFeatureNotEnabledException(TenantFeature.AUDIT_LOG);
         }
     }
 }

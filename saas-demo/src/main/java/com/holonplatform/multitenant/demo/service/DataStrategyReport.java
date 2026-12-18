@@ -28,7 +28,10 @@ import com.holonplatform.multitenant.data.config.TenantDataProperties;
  *       into {@code tenant_&lt;id&gt;}. Strong isolation, and a pool per tenant to pay for —
  *       hence the bounded registry.</li>
  *   <li>{@code DATABASE_PER_TENANT}: one pool per tenant against a different database entirely.
- *       The routing code is identical; only the provider differs.</li>
+ *       The routing code is identical; only the provider differs — and there is no default one:
+ *       the application must declare a {@code TenantDataSourceProvider} bean, otherwise startup
+ *       fails closed rather than quietly running schema-per-tenant. The application also owns
+ *       creating and dropping each tenant database.</li>
  *   <li>{@code SHARED}: every tenant on one pool, isolation expressed as a {@code tenant_id}
  *       column. The framework adds <em>no</em> query predicate for this — there is no filter or
  *       interceptor — so with {@code SHARED} the isolation is entirely the application's to

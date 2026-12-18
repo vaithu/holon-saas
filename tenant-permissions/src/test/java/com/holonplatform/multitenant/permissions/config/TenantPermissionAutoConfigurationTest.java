@@ -1,12 +1,20 @@
 package com.holonplatform.multitenant.permissions.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
+import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
+import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
+import com.holonplatform.multitenant.permissions.cache.InMemoryCacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.permissions.internal.PermissionAspect;
 import com.holonplatform.multitenant.permissions.internal.PermissionEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionDatastoreHelper;
+import com.holonplatform.multitenant.permissions.internal.TenantRoleManagementDatastoreHelper;
 import com.holonplatform.multitenant.permissions.internal.VirtualThreadOptimizedTenantPermissionService;
 import com.holonplatform.multitenant.permissions.provisioning.DefaultPermissionProvisioner;
+import com.holonplatform.multitenant.permissions.view.TenantRoleManagementService;
+import com.holonplatform.multitenant.permissions.view.internal.DefaultTenantRoleManagementService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -82,6 +90,51 @@ class TenantPermissionAutoConfigurationTest {
         contextRunner
                 .withPropertyValues("holon.tenant.permissions.plan-provisioning-enabled=false")
                 .run(ctx -> assertThat(ctx).doesNotHaveBean(DefaultPermissionProvisioner.class));
+    }
+
+    @Test
+    @DisplayName("auto-config wires the CacheInvalidationBroadcaster into the permission service")
+    void permissionService_publishesToBroadcasterBean() {
+        InMemoryCacheInvalidationBroadcaster broadcaster = new InMemoryCacheInvalidationBroadcaster();
+        contextRunner.withBean(CacheInvalidationBroadcaster.class, () -> broadcaster)
+                .run(ctx -> {
+                    TenantContext.set(TenantDetails.builder("acme").build());
+                    try {
+                        ctx.getBean(TenantPermissionService.class).invalidateTenantCache("acme");
+                    } finally {
+                        TenantContext.clear();
+                    }
+                    assertThat(broadcaster.getPublishedEvents()).hasSize(1);
+                    CacheInvalidationEvent event = broadcaster.getPublishedEvents().get(0);
+                    assertThat(event.cacheName())
+                            .isEqualTo(VirtualThreadOptimizedTenantPermissionService.CACHE_NAME);
+                    assertThat(event.isClearAll()).isTrue();
+                });
+    }
+
+    @Test
+    @DisplayName("auto-config wires the CacheInvalidationBroadcaster into the role management service")
+    void roleManagementService_publishesToBroadcasterBean() {
+        InMemoryCacheInvalidationBroadcaster broadcaster = new InMemoryCacheInvalidationBroadcaster();
+        contextRunner
+                .withBean(TenantRoleManagementDatastoreHelper.class,
+                        () -> mock(TenantRoleManagementDatastoreHelper.class))
+                .withBean(CacheInvalidationBroadcaster.class, () -> broadcaster)
+                .run(ctx -> {
+                    TenantContext.set(TenantDetails.builder("acme").build());
+                    try {
+                        ctx.getBean(TenantRoleManagementService.class)
+                                .setActionOverride("acme", "SALESMAN", "customer-details", "READ", true);
+                    } finally {
+                        TenantContext.clear();
+                    }
+                    assertThat(broadcaster.getListenerCount()).isGreaterThanOrEqualTo(2);
+                    assertThat(broadcaster.getPublishedEvents()).hasSize(1);
+                    CacheInvalidationEvent event = broadcaster.getPublishedEvents().get(0);
+                    assertThat(event.cacheName())
+                            .isEqualTo(DefaultTenantRoleManagementService.CACHE_NAME);
+                    assertThat(event.isClearAll()).isTrue();
+                });
     }
 
     // ── Support ───────────────────────────────────────────────────────────────

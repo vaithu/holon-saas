@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper
 import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.event.TenantStatusChangedEvent;
+import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -36,6 +37,8 @@ class DatabaseTenantAdminServiceTest {
     private List<Object> published;
     private List<String> purged;
     private AtomicBoolean authorized;
+    private TenantAdminAuthorizer authorizer;
+    private ApplicationEventPublisher publisher;
     private DatabaseTenantAdminService service;
 
     @BeforeEach
@@ -45,14 +48,20 @@ class DatabaseTenantAdminServiceTest {
         published = new ArrayList<>();
         purged = new ArrayList<>();
         authorized = new AtomicBoolean(true);
-        TenantAdminAuthorizer authorizer = operation -> {
+        authorizer = operation -> {
             if (!authorized.get()) {
                 throw new SecurityException("denied: " + operation);
             }
         };
-        ApplicationEventPublisher publisher = event -> published.add(event);
+        publisher = event -> published.add(event);
         TenantDataPurger purger = purged::add;
         service = new DatabaseTenantAdminService(helper, Optional.of(cache), authorizer, publisher, List.of(purger));
+    }
+
+    private DatabaseTenantAdminService serviceWith(List<TenantDataPurger> purgers,
+            TenantSchemaCleanup schemaCleanup, boolean deleteRequiresErasureParticipant) {
+        return new DatabaseTenantAdminService(helper, Optional.of(cache), authorizer, publisher, purgers,
+                null, null, schemaCleanup, deleteRequiresErasureParticipant);
     }
 
     @AfterEach
@@ -150,20 +159,138 @@ class DatabaseTenantAdminServiceTest {
     }
 
     @Test
-    @DisplayName("delete removes a DELETED tenant, runs purgers and publishes after commit")
+    @DisplayName("delete purges before removing the DELETED tenant row and publishes after commit")
     void deleteDeletedTenant() {
         TransactionSynchronizationManager.initSynchronization();
         when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        List<String> calls = new ArrayList<>();
+        doAnswer(inv -> {
+            calls.add("deleteRow");
+            return null;
+        }).when(helper).delete("acme");
+        DatabaseTenantAdminService ordered = serviceWith(List.of(id -> calls.add("purge")), null, true);
 
-        service.delete("acme");
-        verify(helper).delete("acme");
-        assertThat(purged).isEmpty();
+        ordered.delete("acme");
+        // Purge participants run inside the transaction, before the registry row is deleted.
+        assertThat(calls).containsExactly("purge", "deleteRow");
         assertThat(published).isEmpty();
+        verify(cache, never()).invalidate(anyString());
 
         TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
-        assertThat(purged).containsExactly("acme");
         assertThat(published).hasSize(1);
         verify(cache).invalidate("acme");
+    }
+
+    @Test
+    @DisplayName("delete aborts and keeps the row when a purger throws")
+    void deleteAbortsWhenPurgerFails() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        DatabaseTenantAdminService failing = serviceWith(
+                List.of(tenantId -> {
+                    throw new IllegalStateException("purge database unreachable");
+                }), null, true);
+
+        assertThatThrownBy(() -> failing.delete("acme"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("purge database unreachable");
+        verify(helper, never()).delete("acme");
+        assertThat(published).isEmpty();
+        verify(cache, never()).invalidate(anyString());
+    }
+
+    @Test
+    @DisplayName("delete fails closed when no purge participant exists and the opt-out is not set")
+    void deleteFailsClosedWithoutParticipant() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        DatabaseTenantAdminService noParticipant = serviceWith(List.of(), null, true);
+
+        assertThatThrownBy(() -> noParticipant.delete("acme"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("TenantOffboardingService.terminate")
+                .hasMessageContaining("holon.tenant.admin.delete-requires-erasure-participant");
+        verify(helper, never()).delete("acme");
+    }
+
+    @Test
+    @DisplayName("delete proceeds without participants when the fail-closed property is disabled")
+    void deleteProceedsWhenFailClosedDisabled() {
+        TransactionSynchronizationManager.initSynchronization();
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        DatabaseTenantAdminService noParticipant = serviceWith(List.of(), null, false);
+
+        noParticipant.delete("acme");
+
+        verify(helper).delete("acme");
+        assertThat(published).isEmpty();
+        TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
+        assertThat(published).hasSize(1);
+        verify(cache).invalidate("acme");
+    }
+
+    @Test
+    @DisplayName("delete drops the tenant schema and evicts its pool in platform scope before removing the row")
+    void deleteDropsSchemaThroughTenantSchemaCleanup() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        TenantSchemaCleanup cleanup = mock(TenantSchemaCleanup.class);
+        when(cleanup.canDropSchema()).thenReturn(true);
+        AtomicBoolean dropSawPlatformScope = new AtomicBoolean(false);
+        AtomicBoolean evictSawPlatformScope = new AtomicBoolean(false);
+        List<String> calls = new ArrayList<>();
+        doAnswer(inv -> {
+            dropSawPlatformScope.set(TenantContext.isPlatformScope());
+            calls.add("dropSchema");
+            return null;
+        }).when(cleanup).dropSchema("acme");
+        doAnswer(inv -> {
+            evictSawPlatformScope.set(TenantContext.isPlatformScope());
+            calls.add("evictTenantPool");
+            return null;
+        }).when(cleanup).evictTenantPool("acme");
+        doAnswer(inv -> {
+            calls.add("deleteRow");
+            return null;
+        }).when(helper).delete("acme");
+        DatabaseTenantAdminService schemaOnly = serviceWith(List.of(), cleanup, true);
+
+        schemaOnly.delete("acme");
+
+        assertThat(dropSawPlatformScope).isTrue();
+        assertThat(evictSawPlatformScope).isTrue();
+        assertThat(calls).containsExactly("dropSchema", "evictTenantPool", "deleteRow");
+        verify(cleanup).dropSchema("acme");
+        verify(cleanup).evictTenantPool("acme");
+    }
+
+    @Test
+    @DisplayName("a schema cleanup that cannot drop a schema does not satisfy the fail-closed delete check")
+    void deleteFailsClosedWhenSchemaCleanupCannotDrop() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        TenantSchemaCleanup incapable = mock(TenantSchemaCleanup.class);
+        when(incapable.canDropSchema()).thenReturn(false);
+        DatabaseTenantAdminService svc = serviceWith(List.of(), incapable, true);
+
+        assertThatThrownBy(() -> svc.delete("acme"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("holon.tenant.admin.delete-requires-erasure-participant");
+        verify(helper, never()).delete("acme");
+        verify(incapable, never()).dropSchema(anyString());
+    }
+
+    @Test
+    @DisplayName("a purger erases the tenant even when the schema cleanup cannot drop a schema")
+    void deleteWithPurgerSkipsSchemaDropWhenCleanupCannotDrop() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        TenantSchemaCleanup incapable = mock(TenantSchemaCleanup.class);
+        when(incapable.canDropSchema()).thenReturn(false);
+        List<String> purged = new ArrayList<>();
+        DatabaseTenantAdminService svc = serviceWith(List.of(purged::add), incapable, true);
+
+        svc.delete("acme");
+
+        assertThat(purged).containsExactly("acme");
+        verify(incapable, never()).dropSchema(anyString());
+        verify(incapable).evictTenantPool("acme");
+        verify(helper).delete("acme");
     }
 
     @Test

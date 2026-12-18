@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.permissions.config;
 
 import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
+import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.internal.*;
 import com.holonplatform.multitenant.permissions.provisioning.DefaultPermissionProvisioner;
@@ -137,9 +138,11 @@ public class TenantPermissionAutoConfiguration {
             ViewRegistry viewRegistry,
             SystemDefaultPermissionRegistry defaultPermissionRegistry,
             TenantUserRoleResolver tenantUserRoleResolver,
-            ApplicationEventPublisher eventPublisher) {
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<CacheInvalidationBroadcaster> invalidationBroadcaster) {
         return new DefaultTenantRoleManagementService(datastoreHelper, viewRegistry,
-                defaultPermissionRegistry, tenantUserRoleResolver, eventPublisher);
+                defaultPermissionRegistry, tenantUserRoleResolver, eventPublisher,
+                invalidationBroadcaster.getIfAvailable());
     }
 
     @Bean
@@ -164,10 +167,11 @@ public class TenantPermissionAutoConfiguration {
             TenantUserRoleResolver tenantUserRoleResolver,
             org.springframework.beans.factory.ObjectProvider<TenantRoleManagementService> roleManagementServiceProvider,
             SystemDefaultPermissionRegistry defaultPermissionRegistry,
-            ApplicationEventPublisher eventPublisher) {
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<CacheInvalidationBroadcaster> invalidationBroadcaster) {
         return new VirtualThreadOptimizedTenantPermissionService(
                 datastoreHelper, tenantUserRoleResolver, roleManagementServiceProvider,
-                defaultPermissionRegistry, eventPublisher);
+                defaultPermissionRegistry, eventPublisher, invalidationBroadcaster.getIfAvailable());
     }
 
     @Bean

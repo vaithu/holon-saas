@@ -99,6 +99,23 @@ fail-closed unless `holon.tenant.lifecycle.export-required=false`. Cache invalid
 events are published **after commit** only. `TenantOffboardingReaper` resumes interrupted runs
 under a cluster-wide `JobLock`.
 
+Every irreversible step needs a participant and fails closed without one: export
+(`holon.tenant.lifecycle.export-required`), `ANONYMISE` (at least one `TenantDataAnonymizer`;
+`holon.tenant.lifecycle.anonymise-required`) and `DELETE` (a `TenantDataPurger`, or a
+`TenantSchemaCleanup` that reports `canDropSchema()`; `holon.tenant.lifecycle.purge-required`).
+A missing participant records the failure on the lifecycle snapshot and leaves the stage for the
+next reconciliation run — a tenant is never recorded as purged or anonymised when nothing was.
+Each opt-out property exists for a deliberate, unsafe exception. A `SCHEMA_DROPPED` lifecycle
+event is published only when a schema was really dropped.
+
+The plain `TenantAdminService.delete(tenantId)` path is fail-closed too: purgers and the schema
+cleanup run **before** the registry row is removed, inside the same platform-scope transaction, so
+a participant failure rolls the delete back and the row survives for a retry. With no participant
+at all the delete is refused unless
+`holon.tenant.admin.delete-requires-erasure-participant=false` (unsafe — it leaves tenant data
+behind). Prefer `TenantOffboardingService.terminate(...)`, which adds export, a retention window
+and a tombstone.
+
 ### Stale provisioning recovery (`tenant-onboarding`)
 
 `StaleProvisioningReaper` recovers tenants stranded in PROVISIONING (a crash between
@@ -109,6 +126,14 @@ tenant.
 
 `TenantCacheInvalidationPublisher` (default: local Spring events, with a startup warning) plus
 the Redis transport in `tenant-cache-redis`. Suspension and offboarding evict only after commit.
+
+The authorization caches in `tenant-permissions` (`tenantUserResolution`,
+`tenantPermissionEvaluation`) publish on `CacheInvalidationBroadcaster` and apply remote events, so
+a role or membership change on one instance evicts the same entries on its siblings instead of
+leaving them to expire. Delivery is best-effort by contract: a lost message leaves an entry that
+its TTL reclaims, so the TTL remains the bound on staleness. Tenant-wide and role-wide evictions
+are published as whole-cache clears, because an event carries one key or a clear and no single key
+can express them.
 
 ---
 
@@ -147,10 +172,11 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   `@RateLimit(scope = …)`; an unresolved subject falls back to the tenant bucket, never to a
   bypass. `RateLimitExceptionHandler` turns a rejection into **429** with `Retry-After`,
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`.
-- **Cluster-safe jobs** — `com.holonplatform.multitenant.job.JobLock` with a JDBC implementation
-  in `tenant-core` and a Redis implementation in `tenant-cache-redis`
-  (`holon.tenant.job-lock.type`). Every framework job takes the lock; `NoOpJobLock` is
-  single-JVM only and exists so jobs work out of the box.
+- **Cluster-safe jobs** — `com.holonplatform.multitenant.job.JobLock` with a JPA implementation
+  (`JpaJobLock`, over the platform-schema `job_locks` table) in `tenant-core` and a Redis
+  implementation in `tenant-cache-redis` (`holon.tenant.job-lock.type`; `JDBC` is still accepted
+  as a value and now resolves to the JPA lock). Every framework job takes the lock;
+  `NoOpJobLock` is single-JVM only and exists so jobs work out of the box.
 - **Cache invalidation broadcast** — Redis transport in `tenant-cache-redis` for cross-instance
   invalidation.
 
@@ -166,11 +192,21 @@ mvn -B -ntp -Ppostgres-it verify   # same reactor + real PostgreSQL via Testcont
 The `postgres-it` profile adds the Testcontainers/PostgreSQL test dependencies to every module
 and **fails the build at `validate` when no Docker daemon is reachable** — without that guard
 the `@Testcontainers(disabledWithoutDocker = true)` tests would silently skip and a green build
-would claim PostgreSQL coverage it never ran. CI runs both (`build` and `postgres` jobs).
+would claim PostgreSQL coverage it never ran.
+
+`.github/workflows/ci.yml` defines both jobs (`build` and `postgres`). Two caveats: each job first
+runs `./tools/build-holon-forks.sh`, which needs `com.iyensoft:parent:2.1.0` to resolve — from the
+runner's `~/.m2` or from a `settings.xml` supplied as the `MAVEN_SETTINGS` secret — and the
+workflow has not been exercised on this branch, which has never been pushed. Until it runs, the
+PostgreSQL profile is unverified here.
 
 ## 6. Known gaps
 
 - Global connection budget for per-tenant pools is still a startup warning, not a hard cap.
+- `DATABASE_PER_TENANT` is supported only on top of an application-supplied
+  `TenantDataSourceProvider` (startup fails closed without one). The framework does not provision
+  or drop tenant databases, and a schema cleanup reports `canDropSchema() == false` under that
+  strategy, so deletion and offboarding need an application purger to erase tenant data.
 - No health indicator for the tenant pool registry / migration state (needs a `tenant-data` read
   API that does not exist yet).
 - `PlanCatalogue` is not yet wired into quota definition lookup (it changes the documented
