@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.demo.ui;
 
 import com.holonplatform.multitenant.demo.config.DemoAuthenticator;
 import com.holonplatform.multitenant.demo.config.PlatformAdmin;
+import com.holonplatform.multitenant.users.EmailNotVerifiedException;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.H2;
@@ -56,6 +57,11 @@ public class LoginView extends VerticalLayout {
                 // before it verifies the password, so this message appears whether or not
                 // the credentials were right.
                 Notification.show("This workspace is suspended. Contact the platform operator.")
+                        .addThemeVariants(com.vaadin.flow.component.notification.NotificationVariant.LUMO_ERROR);
+            } catch (EmailNotVerifiedException e) {
+                // Raised by DemoAuthenticator after the password was accepted, so it only tells
+                // someone who already knows the credentials why the login was refused.
+                Notification.show("Please verify your email address before signing in.")
                         .addThemeVariants(com.vaadin.flow.component.notification.NotificationVariant.LUMO_ERROR);
             } catch (AuthenticationException e) {
                 Notification.show("Invalid workspace, email or password")

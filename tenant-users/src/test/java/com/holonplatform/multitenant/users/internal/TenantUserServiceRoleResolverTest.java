@@ -20,14 +20,27 @@ class TenantUserServiceRoleResolverTest {
         return TenantUser.builder("u1", "acme", "alice@acme.com")
                 .role(TenantRole.ADMIN)
                 .status(status)
+                .emailVerified(true)
+                .build();
+    }
+
+    private static TenantUser unverifiedUser(TenantUserStatus status) {
+        return TenantUser.builder("u1", "acme", "alice@acme.com")
+                .role(TenantRole.ADMIN)
+                .status(status)
+                .emailVerified(false)
                 .build();
     }
 
     private static TenantUserServiceRoleResolver resolverFor(TenantUser user) {
+        return resolverFor(user, true);
+    }
+
+    private static TenantUserServiceRoleResolver resolverFor(TenantUser user, boolean emailVerificationRequired) {
         TenantUserDatastoreHelper helper = mock(TenantUserDatastoreHelper.class);
         when(helper.findByTenantIdAndEmailIgnoreCase(anyString(), anyString()))
                 .thenReturn(Optional.ofNullable(user));
-        return new TenantUserServiceRoleResolver(helper);
+        return new TenantUserServiceRoleResolver(helper, emailVerificationRequired);
     }
 
     @Test
@@ -73,5 +86,20 @@ class TenantUserServiceRoleResolverTest {
         unlocked.setLockedUntil(java.time.Instant.now().minusSeconds(60));
 
         assertThat(resolverFor(unlocked).resolve("acme", "alice@acme.com")).isPresent();
+    }
+
+    @Test
+    @DisplayName("ACTIVE users whose email is not verified resolve no role")
+    void unverifiedUser_resolvesEmpty() {
+        assertThat(resolverFor(unverifiedUser(TenantUserStatus.ACTIVE)).resolve("acme", "alice@acme.com")).isEmpty();
+    }
+
+    @Test
+    @DisplayName("opting out of email-verification enforcement restores role resolution for unverified users")
+    void unverifiedUser_resolvesRoleWhenEnforcementDisabled() {
+        Optional<ResolvedTenantUserRole> resolved = resolverFor(unverifiedUser(TenantUserStatus.ACTIVE), false)
+                .resolve("acme", "alice@acme.com");
+        assertThat(resolved).isPresent();
+        assertThat(resolved.get().platformRole()).isEqualTo("ADMIN");
     }
 }

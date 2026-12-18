@@ -73,6 +73,12 @@ public interface TenantUserService {
     /**
      * Transitions a user to {@link TenantUserStatus#ACTIVE ACTIVE}.
      *
+     * <p>Activation does not mark the email address verified. With email-verification
+     * enforcement enabled (the default) an administrator who must let a user sign in before
+     * that user completes the verification flow marks the account verified explicitly with
+     * {@link #markEmailVerified(String, String)}; the framework never bypasses the check
+     * implicitly.
+     *
      * @param tenantId tenant; must not be null
      * @param userId   user; must not be null
      * @return updated {@link TenantUser}
@@ -166,7 +172,8 @@ public interface TenantUserService {
      * Marks the account's email address as verified.
      *
      * <p>Called after a verification token has been validated (the caller may be unauthenticated),
-     * so implementations must not be permission-gated. Implementations that cannot persist this
+     * so implementations must not be permission-gated. This is also the explicit path for an
+     * administrator creating a pre-verified user. Implementations that cannot persist this
      * state should keep the default and fail closed with {@link UnsupportedOperationException}.
      *
      * @param tenantId tenant; must not be null

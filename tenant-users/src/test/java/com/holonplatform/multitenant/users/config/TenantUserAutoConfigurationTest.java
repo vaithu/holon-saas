@@ -2,6 +2,10 @@ package com.holonplatform.multitenant.users.config;
 
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantUserRoleResolver;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
+import com.holonplatform.multitenant.users.EmailNotVerifiedException;
+import com.holonplatform.multitenant.users.EmailVerificationEnforcer;
 import com.holonplatform.multitenant.users.EmailVerificationService;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
@@ -144,6 +148,92 @@ class TenantUserAutoConfigurationTest {
 
                     service.recordFailedLogin("acme", "user@example.com");
                     assertThat(service.isLocked("acme", "user@example.com")).isTrue();
+                });
+    }
+
+    // ── Email-verification enforcement ───────────────────────────────────────
+
+    @Test
+    @DisplayName("email-verification enforcement is required by default")
+    void emailVerificationProperties_defaultsToRequired() {
+        contextRunner.run(ctx -> {
+            TenantEmailVerificationProperties props = ctx.getBean(TenantEmailVerificationProperties.class);
+            assertThat(props.isRequired()).isTrue();
+            assertThat(ctx).hasSingleBean(EmailVerificationEnforcer.class);
+            assertThat(ctx.getBean(EmailVerificationEnforcer.class).isRequired()).isTrue();
+        });
+    }
+
+    @Test
+    @DisplayName("holon.tenant.users.email-verification.required=false opts out")
+    void emailVerificationProperties_bindOptOut() {
+        contextRunner
+                .withPropertyValues("holon.tenant.users.email-verification.required=false")
+                .run(ctx -> {
+                    assertThat(ctx.getBean(TenantEmailVerificationProperties.class).isRequired()).isFalse();
+                    assertThat(ctx.getBean(EmailVerificationEnforcer.class).isRequired()).isFalse();
+                });
+    }
+
+    @Test
+    @DisplayName("the auto-configured enforcer refuses an unverified user by default")
+    void emailVerificationEnforcer_refusesUnverifiedUserByDefault() {
+        contextRunner.run(ctx -> {
+            TenantDetails tenant = TenantDetails.builder("acme").build();
+            TenantContext.set(tenant);
+            TenantUserService service = ctx.getBean(TenantUserService.class);
+            service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
+
+            assertThatThrownBy(() -> ctx.getBean(EmailVerificationEnforcer.class)
+                    .checkAuthenticationAllowed(tenant, "user@example.com"))
+                    .isInstanceOf(EmailNotVerifiedException.class);
+        });
+    }
+
+    @Test
+    @DisplayName("the auto-configured enforcer allows an unverified user when opted out")
+    void emailVerificationEnforcer_allowsUnverifiedWhenOptedOut() {
+        contextRunner
+                .withPropertyValues("holon.tenant.users.email-verification.required=false")
+                .run(ctx -> {
+                    TenantDetails tenant = TenantDetails.builder("acme").build();
+                    TenantContext.set(tenant);
+                    TenantUserService service = ctx.getBean(TenantUserService.class);
+                    service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
+
+                    assertThatCode(() -> ctx.getBean(EmailVerificationEnforcer.class)
+                            .checkAuthenticationAllowed(tenant, "user@example.com"))
+                            .doesNotThrowAnyException();
+                });
+    }
+
+    @Test
+    @DisplayName("the auto-configured role resolver refuses unverified ACTIVE users by default")
+    void roleResolver_refusesUnverifiedUserByDefault() {
+        contextRunner.run(ctx -> {
+            TenantContext.set(TenantDetails.builder("acme").build());
+            TenantUserService service = ctx.getBean(TenantUserService.class);
+            service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
+            SystemPermissionContext.callAsSystem(() -> service.activate("acme", "u1"));
+
+            TenantUserRoleResolver resolver = ctx.getBean(TenantUserRoleResolver.class);
+            assertThat(resolver.resolve("acme", "user@example.com")).isEmpty();
+        });
+    }
+
+    @Test
+    @DisplayName("the auto-configured role resolver resolves unverified ACTIVE users when opted out")
+    void roleResolver_allowsUnverifiedUserWhenOptedOut() {
+        contextRunner
+                .withPropertyValues("holon.tenant.users.email-verification.required=false")
+                .run(ctx -> {
+                    TenantContext.set(TenantDetails.builder("acme").build());
+                    TenantUserService service = ctx.getBean(TenantUserService.class);
+                    service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
+                    SystemPermissionContext.callAsSystem(() -> service.activate("acme", "u1"));
+
+                    TenantUserRoleResolver resolver = ctx.getBean(TenantUserRoleResolver.class);
+                    assertThat(resolver.resolve("acme", "user@example.com")).isPresent();
                 });
     }
 

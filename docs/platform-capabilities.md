@@ -30,6 +30,14 @@ a later credential failure leaves the token burned (fail closed) rather than rep
 
 - `EmailVerificationService` (`requestVerification` / `confirmVerification`), single-use hashed
   tokens; accepting an invitation marks the email verified.
+- **Enforcement is on by default**: `EmailVerificationEnforcer` refuses an account whose email is
+  not verified, and `TenantUserServiceRoleResolver` resolves **no role** for it, so an
+  authentication path that skips the gate still grants nothing. The application calls the enforcer
+  from its login path *after* the password check — checking earlier would turn the login form into
+  an account-enumeration oracle — and a lookup that cannot be answered refuses authentication.
+  Opt out explicitly with `holon.tenant.users.email-verification.required=false`; a startup
+  warning fires when enforcement is on and no `EmailVerificationSender` bean exists, because then
+  no account can ever verify.
 - Lockout: `holon.tenant.users.lockout.max-attempts` and
   `holon.tenant.users.lockout.duration`. A locked user resolves **no role**, so it loses
   authorization immediately rather than at the next cache expiry.
@@ -166,9 +174,22 @@ The authorization caches in `tenant-permissions` (`tenantUserResolution`,
 `tenantPermissionEvaluation`) publish on `CacheInvalidationBroadcaster` and apply remote events, so
 a role or membership change on one instance evicts the same entries on its siblings instead of
 leaving them to expire. Delivery is best-effort by contract: a lost message leaves an entry that
-its TTL reclaims, so the TTL remains the bound on staleness. Tenant-wide and role-wide evictions
-are published as whole-cache clears, because an event carries one key or a clear and no single key
-can express them.
+its TTL reclaims, so the TTL remains the bound on staleness (30 s user resolution, 5 min permission
+evaluation).
+
+Tenant-wide and role-wide evictions are **prefix-scoped**: the new additive
+`CacheInvalidationPrefixEvent` evicts only the affected tenant's or role's entries, so one
+tenant's change no longer flushes every other tenant's cache on every instance. A broadcaster or
+listener that predates the event degrades to a whole-cache clear, which is a safe superset. A
+change to a base role also evicts the custom roles derived from it — otherwise a derived role could
+stay authorised for up to the evaluation TTL after its base was revoked.
+
+The Redis channel can be authenticated: with
+`holon.tenant.cache.invalidation.secret` set, every message carries an HMAC-SHA256 signature over
+the cache name, key/prefix and origin, and unsigned, malformed or tampered messages are dropped
+(fail closed). Without a secret the channel stays unsigned for compatibility and a startup warning
+says so. The signature authenticates the publisher; it does not prevent replay of a captured
+message, which can only re-evict entries, never authorise new ones.
 
 ---
 
@@ -202,7 +223,10 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
 - **Atomic usage counters (`tenant-quotas`)** — a DB-backed ledger makes quota reserve/commit
   safe under concurrency and across instances, with a reconciliation job
   (`holon.tenant.quotas.reconciliation.enabled`). An app schema without `tenant_quota_usage`
-  fails closed.
+  fails closed. **Admission never reads the per-JVM usage cache**: the reservation path resolves the
+  live provider count, so a stale cache on one instance cannot seed the ledger below real usage or
+  admit past the limit; the 30-second cache serves read-only checks (`checkQuota`, remaining,
+  listings) only.
 - **Rate limiting (`tenant-limits`)** — `RateLimitScope` TENANT / USER / IP via
   `@RateLimit(scope = …)`; an unresolved subject falls back to the tenant bucket, never to a
   bypass. `RateLimitExceptionHandler` turns a rejection into **429** with `Retry-After`,
@@ -244,8 +268,11 @@ PostgreSQL profile is unverified here.
   strategy, so deletion and offboarding need an application purger to erase tenant data.
 - No health indicator for the tenant pool registry / migration state (needs a `tenant-data` read
   API that does not exist yet).
-- `PlanCatalogue` is not yet wired into quota definition lookup (it changes the documented
-  fail-on-unknown-definition behaviour).
+- `PlanCatalogue` is registered but **no framework enforcement path consults it**: quotas resolve
+  from registered `QuotaDefinition`s, rate limits from `LimitDefinition`s and features from
+  `TenantDetails`/`TenantPlan.defaultFeatures()`. Wiring it in needs product decisions (key naming
+  and units, window semantics, precedence against application-registered definitions, missing-entry
+  behaviour, and whether `TenantPlanOverride` affects enforcement).
 - MFA step-up grants are per-JVM, and there is no TOTP replay protection within a time step.
 - No real payment-provider adapter ships; `PaymentWebhookEventParser` and the price providers
   are application-supplied SPIs.

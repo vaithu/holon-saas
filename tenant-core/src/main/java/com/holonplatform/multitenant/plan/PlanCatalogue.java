@@ -8,11 +8,30 @@ import java.util.Optional;
  * Single source of truth for plan entitlements: which features, quota values and rate limits
  * a {@link TenantPlan} grants — and any per-tenant overrides on top of it.
  *
- * <p>This is the framework's plan/entitlement catalogue. Billing, quota and rate-limit modules
- * read it; they must not maintain a second copy of plan data. The default implementation is
+ * <p>This is the framework's plan/entitlement catalogue. The default implementation is
  * {@link DefaultPlanCatalogue}, registered as a bean by
  * {@link PlanCatalogueAutoConfiguration} unless the application declares its own
  * {@link PlanCatalogue} bean.
+ *
+ * <h2>Not yet consulted by framework enforcement</h2>
+ * <p><strong>No framework enforcement path reads a {@code PlanCatalogue} bean at runtime.</strong>
+ * The bean is an application-facing catalogue: applications may inject it, seed it with
+ * {@code setPlan}/{@code setTenantOverride} and read it themselves, but the framework's own
+ * enforcement still resolves its inputs elsewhere:
+ * <ul>
+ *   <li>quota limits come from the {@code QuotaDefinition}s registered with
+ *       {@code TenantQuotaService#registerQuota}, looked up by the tenant's plan;</li>
+ *   <li>rate limits come from the {@code TenantRateLimiter.LimitDefinition}s registered with
+ *       {@code TenantRateLimiter#registerDefinition} (a limit plus its window, not a per-plan
+ *       value);</li>
+ *   <li>features are resolved by {@code TenantDetails#hasFeature} from the tenant's explicit
+ *       feature set and {@link TenantPlan#defaultFeatures()}.</li>
+ * </ul>
+ * <p>Wiring this catalogue into those enforcement paths is deliberately not done here: it needs
+ * product/policy decisions about key naming and units, what the window of a catalogue rate limit
+ * is, whether the catalogue is authoritative or a default for already-registered definitions, and
+ * what a missing entry means (the existing quota path fails closed on an unregistered definition
+ * or missing plan limit). Until those are settled, nothing consumes this bean at runtime.
  *
  * <h2>Fail-closed contract</h2>
  * <p>An unknown plan or an unset key is never guessed: {@link #findPlan(TenantPlan)} returns

@@ -29,9 +29,23 @@ import java.util.Optional;
 public class TenantUserServiceRoleResolver implements TenantUserRoleResolver {
 
     private final TenantUserDatastoreHelper datastoreHelper;
+    private final boolean emailVerificationRequired;
 
+    /** Creates a resolver with email-verification enforcement enabled (fail-closed default). */
     public TenantUserServiceRoleResolver(TenantUserDatastoreHelper datastoreHelper) {
+        this(datastoreHelper, true);
+    }
+
+    /**
+     * Creates a resolver with explicit email-verification enforcement configuration.
+     *
+     * @param datastoreHelper           user lookup; must not be null
+     * @param emailVerificationRequired whether an unverified email must resolve no role
+     */
+    public TenantUserServiceRoleResolver(TenantUserDatastoreHelper datastoreHelper,
+            boolean emailVerificationRequired) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
+        this.emailVerificationRequired = emailVerificationRequired;
     }
 
     @Override
@@ -42,6 +56,10 @@ public class TenantUserServiceRoleResolver implements TenantUserRoleResolver {
                 // users must resolve to no role at all, and neither may a temporarily locked one.
                 .filter(user -> user.getStatus() == TenantUserStatus.ACTIVE)
                 .filter(user -> !user.isLockedAt(now))
+                // An unverified email must not authorize anything either. Login is refused by
+                // EmailVerificationEnforcer; this second filter ensures that an authentication
+                // which bypassed that gate still resolves no role and hence no permission.
+                .filter(user -> !emailVerificationRequired || user.isEmailVerified())
                 .map(this::toResolvedRole);
     }
 
