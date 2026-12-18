@@ -29,6 +29,21 @@ public interface CacheInvalidationBroadcaster {
 	void publish(CacheInvalidationEvent event);
 
 	/**
+	 * Publishes a prefix-scoped invalidation to every instance: entries of {@code cacheName}
+	 * whose key starts with {@code keyPrefix} are evicted, leaving other tenants' entries alone.
+	 *
+	 * <p>The default implementation degrades to {@link CacheInvalidationEvent#clear(String)} so
+	 * a custom broadcaster that has not been updated still evicts the affected entries (as a
+	 * safe superset). Implementations that can express the prefix override this method.
+	 *
+	 * @param cacheName the Spring cache name; must not be null
+	 * @param keyPrefix the key prefix to evict; must not be null
+	 */
+	default void publishPrefix(String cacheName, String keyPrefix) {
+		publish(CacheInvalidationEvent.clear(cacheName));
+	}
+
+	/**
 	 * Registers a listener for invalidations from any instance. Idempotent per listener
 	 * instance: registering the same listener twice must not double-dispatch to it.
 	 *

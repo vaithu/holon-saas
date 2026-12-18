@@ -12,6 +12,7 @@ import com.holonplatform.multitenant.job.JobLock;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -148,13 +149,20 @@ public class TenantCacheRedisAutoConfiguration {
 	 * Replaces the local-only broadcaster from {@code CacheInvalidationAutoConfiguration} (this
 	 * configuration is ordered before it) so an eviction performed on one instance reaches the
 	 * caches of all of them.
+	 *
+	 * <p>{@code holon.tenant.cache.invalidation.secret} is optional so existing deployments keep
+	 * working; when set, messages are HMAC-signed and unsigned/tampered ones are rejected. When
+	 * absent, the broadcaster logs a startup warning because the pub/sub channel is writable by
+	 * anyone who can reach Redis.
 	 */
 	@Bean
 	@ConditionalOnBean(StringRedisTemplate.class)
 	@ConditionalOnMissingBean(CacheInvalidationBroadcaster.class)
 	public CacheInvalidationBroadcaster cacheInvalidationBroadcaster(
-			RedisCacheInvalidationTransport cacheInvalidationTransport) {
-		return new RedisCacheInvalidationBroadcaster(cacheInvalidationTransport);
+			RedisCacheInvalidationTransport cacheInvalidationTransport,
+			@Value("${holon.tenant.cache.invalidation.secret:}") String sharedSecret) {
+		return new RedisCacheInvalidationBroadcaster(cacheInvalidationTransport,
+				RedisCacheInvalidationBroadcaster.DEFAULT_CHANNEL, sharedSecret);
 	}
 
 	// ── Health (optional) ─────────────────────────────────────────────────────

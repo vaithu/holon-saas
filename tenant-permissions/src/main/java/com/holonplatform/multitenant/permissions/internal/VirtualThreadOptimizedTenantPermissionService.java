@@ -9,6 +9,8 @@ import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.TenantUserRoleResolver.ResolvedTenantUserRole;
 import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
+import com.holonplatform.multitenant.cache.CacheInvalidationListener;
+import com.holonplatform.multitenant.cache.CacheInvalidationPrefixEvent;
 import com.holonplatform.multitenant.permissions.RolePermissions;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
@@ -234,7 +236,17 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
         this.invalidationBroadcaster = invalidationBroadcaster;
         if (invalidationBroadcaster != null) {
             try {
-                invalidationBroadcaster.addListener(this::onRemoteInvalidation);
+                invalidationBroadcaster.addListener(new CacheInvalidationListener() {
+                    @Override
+                    public void onInvalidation(CacheInvalidationEvent event) {
+                        onRemoteInvalidation(event);
+                    }
+
+                    @Override
+                    public void onPrefixInvalidation(CacheInvalidationPrefixEvent event) {
+                        onRemotePrefixInvalidation(event);
+                    }
+                });
             } catch (RuntimeException e) {
                 // Best-effort: a cache-coherence failure must not prevent the permission service
                 // from starting; the cache TTL remains the bound on sibling staleness.
@@ -464,9 +476,9 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             userResolutionCache.clear();
         }
         // A tenant-wide eviction covers every user cached for that tenant, including users
-        // resolved only on sibling instances. CacheInvalidationEvent carries one key or a
-        // whole-cache clear, so no single key can express this: clear the cache remotely.
-        publishInvalidation(CacheInvalidationEvent.clear(userResolutionCache.getName()));
+        // resolved only on sibling instances. Publish the tenant prefix so siblings evict only
+        // this tenant's entries; a listener that predates prefix events degrades to a full clear.
+        publishPrefixInvalidation(userResolutionCache.getName(), tenantPrefix(tenantId));
     }
 
     /** Cache key format shared by the read path and both invalidation paths. */
@@ -496,8 +508,15 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
                 .orElse(false);
     }
 
+    private static String tenantPrefix(String tenantId) {
+        return tenantId + "|";
+    }
+
     private boolean evictTenantEntries(String tenantId) {
-        String prefix = tenantId + "|";
+        return evictEntriesWithPrefix(tenantPrefix(tenantId));
+    }
+
+    private boolean evictEntriesWithPrefix(String prefix) {
         return nativeCaffeineCache()
                 .map(nativeCache -> {
                     nativeCache.asMap().keySet().stream()
@@ -520,6 +539,40 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
             // must never fail the permission write that triggered the eviction.
             log.warn("Failed to publish cache invalidation for '{}' key '{}': {}",
                     event.cacheName(), event.key(), e.getMessage(), e);
+        }
+    }
+
+    private void publishPrefixInvalidation(String cacheName, String keyPrefix) {
+        if (invalidationBroadcaster == null) {
+            return;
+        }
+        try {
+            invalidationBroadcaster.publishPrefix(cacheName, keyPrefix);
+        } catch (RuntimeException e) {
+            // Best-effort by contract: the local entries are already evicted and a broken
+            // transport must never fail the permission write that triggered the eviction.
+            log.warn("Failed to publish prefix cache invalidation for '{}' prefix '{}': {}",
+                    cacheName, keyPrefix, e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Applies a prefix-scoped invalidation from another instance to this instance's cache.
+     *
+     * <p>A non-Caffeine cache cannot be scanned, so the only stale-free fallback is a full clear.
+     */
+    private void onRemotePrefixInvalidation(CacheInvalidationPrefixEvent event) {
+        if (!userResolutionCache.getName().equals(event.cacheName())) {
+            return;
+        }
+        try {
+            String prefix = event.keyPrefix();
+            if (prefix == null || prefix.isEmpty() || !evictEntriesWithPrefix(prefix)) {
+                userResolutionCache.clear();
+            }
+        } catch (RuntimeException e) {
+            log.warn("Failed to apply remote cache invalidation for '{}' prefix '{}': {}",
+                    event.cacheName(), event.keyPrefix(), e.getMessage(), e);
         }
     }
 

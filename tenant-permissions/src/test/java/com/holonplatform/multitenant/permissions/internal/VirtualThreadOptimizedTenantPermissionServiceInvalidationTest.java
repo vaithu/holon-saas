@@ -8,6 +8,8 @@ import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.TenantUserRoleResolver.ResolvedTenantUserRole;
 import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
+import com.holonplatform.multitenant.cache.CacheInvalidationListener;
+import com.holonplatform.multitenant.cache.CacheInvalidationPrefixEvent;
 import com.holonplatform.multitenant.permissions.cache.InMemoryCacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.permissions.view.TenantRoleManagementService;
 import com.holonplatform.multitenant.permissions.view.internal.DefaultSystemDefaultPermissionRegistry;
@@ -22,6 +24,7 @@ import org.springframework.cache.concurrent.ConcurrentMapCache;
 import org.springframework.security.authentication.TestingAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -171,8 +174,8 @@ class VirtualThreadOptimizedTenantPermissionServiceInvalidationTest {
     }
 
     @Test
-    @DisplayName("invalidateTenantCache publishes a full clear that empties a sibling's cache")
-    void invalidateTenantCache_publishesClearAndClearsSibling() {
+    @DisplayName("invalidateTenantCache publishes a tenant prefix so a sibling evicts only that tenant")
+    void invalidateTenantCache_publishesTenantPrefixAndEvictsOnlyThatTenantOnSibling() {
         VirtualThreadOptimizedTenantPermissionService instanceA = newService(broadcaster);
         VirtualThreadOptimizedTenantPermissionService instanceB = newService(broadcaster);
 
@@ -182,16 +185,33 @@ class VirtualThreadOptimizedTenantPermissionServiceInvalidationTest {
         TenantContext.set(TenantDetails.builder("acme").build());
         instanceA.invalidateTenantCache("acme");
 
-        List<CacheInvalidationEvent> events = broadcaster.getPublishedEvents();
-        assertThat(events).hasSize(1);
-        assertThat(events.get(0).cacheName()).isEqualTo(CACHE_NAME);
-        assertThat(events.get(0).isClearAll()).isTrue();
-        assertThat(events.get(0).key()).isNull();
+        List<CacheInvalidationPrefixEvent> prefixEvents = broadcaster.getPublishedPrefixEvents();
+        assertThat(prefixEvents).hasSize(1);
+        assertThat(prefixEvents.get(0).cacheName()).isEqualTo(CACHE_NAME);
+        assertThat(prefixEvents.get(0).keyPrefix()).isEqualTo("acme|");
+        assertThat(broadcaster.getPublishedEvents())
+                .as("a tenant-scoped eviction must not ask every instance to clear every tenant")
+                .isEmpty();
 
         resolveUser(instanceB, "acme", "alice@acme.com");
         resolveUser(instanceB, "umbrella", "bob@umbrella.com");
         assertThat(resolutionCount("acme", "alice@acme.com")).isEqualTo(2);
-        assertThat(resolutionCount("umbrella", "bob@umbrella.com")).isEqualTo(2);
+        assertThat(resolutionCount("umbrella", "bob@umbrella.com"))
+                .as("another tenant's cached entries must survive")
+                .isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a listener that predates prefix events still evicts the affected entries via a clear fallback")
+    void legacyListener_degradesPrefixEventToFullClear() {
+        List<CacheInvalidationEvent> legacyEvents = new ArrayList<>();
+        CacheInvalidationListener legacy = legacyEvents::add;
+
+        legacy.onPrefixInvalidation(CacheInvalidationPrefixEvent.prefix(CACHE_NAME, "acme|"));
+
+        assertThat(legacyEvents).hasSize(1);
+        assertThat(legacyEvents.get(0).cacheName()).isEqualTo(CACHE_NAME);
+        assertThat(legacyEvents.get(0).isClearAll()).isTrue();
     }
 
     @Test
@@ -258,6 +278,7 @@ class VirtualThreadOptimizedTenantPermissionServiceInvalidationTest {
     void throwingBroadcaster_doesNotFailWrite() {
         CacheInvalidationBroadcaster failing = mock(CacheInvalidationBroadcaster.class);
         doThrow(new RuntimeException("transport down")).when(failing).publish(any());
+        doThrow(new RuntimeException("transport down")).when(failing).publishPrefix(anyString(), anyString());
         VirtualThreadOptimizedTenantPermissionService service = newService(failing);
         resolveUser(service, "acme", "alice@acme.com");
 

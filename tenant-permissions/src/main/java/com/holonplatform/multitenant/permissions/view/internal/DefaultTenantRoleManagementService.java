@@ -5,6 +5,8 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
+import com.holonplatform.multitenant.cache.CacheInvalidationListener;
+import com.holonplatform.multitenant.cache.CacheInvalidationPrefixEvent;
 import com.holonplatform.multitenant.permissions.internal.TenantCustomRoleEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionOverrideEntity;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
@@ -152,7 +154,17 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
         this.invalidationBroadcaster = invalidationBroadcaster;
         if (invalidationBroadcaster != null) {
             try {
-                invalidationBroadcaster.addListener(this::onRemoteInvalidation);
+                invalidationBroadcaster.addListener(new CacheInvalidationListener() {
+                    @Override
+                    public void onInvalidation(CacheInvalidationEvent event) {
+                        onRemoteInvalidation(event);
+                    }
+
+                    @Override
+                    public void onPrefixInvalidation(CacheInvalidationPrefixEvent event) {
+                        onRemotePrefixInvalidation(event);
+                    }
+                });
             } catch (RuntimeException e) {
                 // Best-effort: a cache-coherence failure must not prevent the service from
                 // starting; the cache TTL remains the bound on sibling staleness.
@@ -458,34 +470,121 @@ public class DefaultTenantRoleManagementService implements TenantRoleManagementS
     }
 
     private void invalidateCache(String tenantId, String roleName) {
+        String cacheName = permissionEvaluationCache.getName();
+        Set<String> affectedRoles;
+        try {
+            affectedRoles = rolesAffectedByChange(tenantId, roleName);
+        } catch (RuntimeException e) {
+            // Fail safe: if derived roles cannot be listed, evict the whole tenant prefix (still
+            // narrower than a global clear) so no derived role's cached decision stays stale.
+            log.warn("Could not list custom roles for tenant '{}' while invalidating role '{}': "
+                    + "{} — falling back to a tenant-wide eviction", tenantId, roleName, e.getMessage());
+            String tenantPrefix = tenantPrefix(tenantId);
+            if (!evictEntriesWithPrefix(tenantPrefix)) {
+                permissionEvaluationCache.clear();
+            }
+            publishPrefixInvalidation(cacheName, tenantPrefix);
+            return;
+        }
         // Spring's Cache abstraction exposes no key-enumeration API, so this only precisely
         // evicts matching entries when the cache is Caffeine-backed (the default); for any
         // other Cache implementation, fall back to a full clear — a safe superset (a spurious
         // re-evaluation for another tenant/role, never a stale permission decision).
-        String prefix = tenantId + ":" + roleName + ":";
-        if (permissionEvaluationCache instanceof CaffeineCache caffeineCache) {
-            com.github.benmanes.caffeine.cache.Cache<Object, Object> nativeCache = caffeineCache.getNativeCache();
-            nativeCache.asMap().keySet().removeIf(key -> key instanceof String s && s.startsWith(prefix));
-        } else {
+        boolean precise = true;
+        for (String affectedRole : affectedRoles) {
+            precise &= evictEntriesWithPrefix(rolePrefix(tenantId, affectedRole));
+        }
+        if (!precise) {
             permissionEvaluationCache.clear();
         }
-        // A role-wide eviction removes every cached evaluation of that role across views and
-        // actions — an unknown set on sibling instances — while CacheInvalidationEvent carries
-        // one key or a whole-cache clear. Clear the cache remotely so no stale decision survives.
-        publishInvalidation(CacheInvalidationEvent.clear(permissionEvaluationCache.getName()));
+        // Publish the (tenant, role) prefix(es) so siblings evict only the affected roles'
+        // cached evaluations instead of every tenant's cache; a listener that predates prefix
+        // events degrades to a full clear, which is the safe superset.
+        for (String affectedRole : affectedRoles) {
+            publishPrefixInvalidation(cacheName, rolePrefix(tenantId, affectedRole));
+        }
     }
 
-    private void publishInvalidation(CacheInvalidationEvent event) {
+    /**
+     * Returns every role whose cached evaluations can change when {@code roleName}'s overrides
+     * change: the role itself plus any custom role that inherits from it as its base role.
+     * {@link #evaluatePermission} consults the base role's override and baseline default for a
+     * custom role, so a cached decision for the derived role is stale when the base role changes.
+     */
+    private Set<String> rolesAffectedByChange(String tenantId, String roleName) {
+        Set<String> roles = new LinkedHashSet<>();
+        roles.add(roleName);
+        List<TenantCustomRoleEntity> customRoles = datastoreHelper.findCustomRolesByTenant(tenantId);
+        if (customRoles != null) {
+            for (TenantCustomRoleEntity custom : customRoles) {
+                if (custom == null || custom.getRoleName() == null || custom.getBaseRole() == null) {
+                    continue;
+                }
+                if (roleName.equalsIgnoreCase(custom.getBaseRole().trim())) {
+                    roles.add(custom.getRoleName().toUpperCase(Locale.ROOT).trim());
+                }
+            }
+        }
+        return roles;
+    }
+
+    private static String tenantPrefix(String tenantId) {
+        return tenantId + ":";
+    }
+
+    private static String rolePrefix(String tenantId, String roleName) {
+        return tenantId + ":" + roleName + ":";
+    }
+
+    /**
+     * Evicts every cached evaluation whose key starts with {@code prefix}.
+     *
+     * @return {@code true} when the cache is Caffeine-backed and the eviction was precise;
+     *         {@code false} when the caller must fall back to a full clear
+     */
+    private boolean evictEntriesWithPrefix(String prefix) {
+        if (permissionEvaluationCache instanceof CaffeineCache caffeineCache) {
+            com.github.benmanes.caffeine.cache.Cache<Object, Object> nativeCache = caffeineCache.getNativeCache();
+            nativeCache.asMap().keySet().stream()
+                    .filter(key -> key instanceof String s && s.startsWith(prefix))
+                    .collect(Collectors.toList())
+                    .forEach(nativeCache::invalidate);
+            return true;
+        }
+        return false;
+    }
+
+    private void publishPrefixInvalidation(String cacheName, String keyPrefix) {
         if (invalidationBroadcaster == null) {
             return;
         }
         try {
-            invalidationBroadcaster.publish(event);
+            invalidationBroadcaster.publishPrefix(cacheName, keyPrefix);
         } catch (RuntimeException e) {
-            // Best-effort by contract: the local entry is already evicted and a broken transport
-            // must never fail the role/permission write that triggered the eviction.
-            log.warn("Failed to publish cache invalidation for '{}' key '{}': {}",
-                    event.cacheName(), event.key(), e.getMessage(), e);
+            // Best-effort by contract: the local entries are already evicted and a broken
+            // transport must never fail the role/permission write that triggered the eviction.
+            log.warn("Failed to publish prefix cache invalidation for '{}' prefix '{}': {}",
+                    cacheName, keyPrefix, e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Applies a prefix-scoped invalidation from another instance to this instance's cache.
+     *
+     * <p>A non-Caffeine cache cannot be scanned, so the only stale-free fallback is a full clear.
+     */
+    private void onRemotePrefixInvalidation(CacheInvalidationPrefixEvent event) {
+        if (!permissionEvaluationCache.getName().equals(event.cacheName())) {
+            return;
+        }
+        try {
+            String prefix = event.keyPrefix();
+            if (prefix == null || prefix.isEmpty() || !evictEntriesWithPrefix(prefix)) {
+                permissionEvaluationCache.clear();
+            }
+        } catch (RuntimeException e) {
+            log.warn("Failed to apply remote cache invalidation for '{}' prefix '{}': {}",
+                    event.cacheName(), event.keyPrefix(), e.getMessage(), e);
         }
     }
 

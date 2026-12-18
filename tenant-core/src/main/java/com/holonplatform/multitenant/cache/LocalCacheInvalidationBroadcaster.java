@@ -30,6 +30,13 @@ public class LocalCacheInvalidationBroadcaster implements CacheInvalidationBroad
 	}
 
 	@Override
+	public void publishPrefix(String cacheName, String keyPrefix) {
+		Objects.requireNonNull(cacheName, "cacheName must not be null");
+		Objects.requireNonNull(keyPrefix, "keyPrefix must not be null");
+		dispatchPrefix(CacheInvalidationPrefixEvent.prefix(cacheName, keyPrefix), null);
+	}
+
+	@Override
 	public void addListener(CacheInvalidationListener listener) {
 		Objects.requireNonNull(listener, "listener must not be null");
 		// Compare by identity: listeners are lambdas or beans, and List.contains uses equals,
@@ -56,6 +63,23 @@ public class LocalCacheInvalidationBroadcaster implements CacheInvalidationBroad
 			} catch (RuntimeException e) {
 				log.warn("Cache invalidation listener failed for cache '{}' key '{}': {}",
 						event.cacheName(), event.key(), e.getMessage(), e);
+			}
+		}
+	}
+
+	/**
+	 * Dispatches a prefix-scoped event to local listeners, skipping the given origin.
+	 */
+	protected void dispatchPrefix(CacheInvalidationPrefixEvent event, String ignoredOrigin) {
+		if (ignoredOrigin != null && ignoredOrigin.equals(event.origin())) {
+			return;
+		}
+		for (CacheInvalidationListener listener : listeners) {
+			try {
+				listener.onPrefixInvalidation(event);
+			} catch (RuntimeException e) {
+				log.warn("Cache invalidation listener failed for cache '{}' prefix '{}': {}",
+						event.cacheName(), event.keyPrefix(), e.getMessage(), e);
 			}
 		}
 	}

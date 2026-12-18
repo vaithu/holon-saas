@@ -19,4 +19,17 @@ public interface CacheInvalidationListener {
 	 * @param event the event; never null
 	 */
 	void onInvalidation(CacheInvalidationEvent event);
+
+	/**
+	 * Applies a prefix-scoped invalidation event.
+	 *
+	 * <p>The default implementation degrades to a whole-cache clear: a listener written before
+	 * prefix events existed cannot evict a subset, and clearing everything is the only fallback
+	 * that guarantees no stale entry for the affected tenant survives.
+	 *
+	 * @param event the prefix event; never null
+	 */
+	default void onPrefixInvalidation(CacheInvalidationPrefixEvent event) {
+		onInvalidation(new CacheInvalidationEvent(event.cacheName(), null, event.origin()));
+	}
 }

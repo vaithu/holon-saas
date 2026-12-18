@@ -41,6 +41,11 @@ import java.util.stream.Collectors;
  * and evicts the cached usage so the next check sees the write; {@link QuotaReservation#release()}
  * simply drops the pending units. The counter is per application instance.
  *
+ * <p>Admission never reads the usage cache: when a {@link QuotaUsageCounterStore} is configured
+ * the database's conditional UPDATE is the arbiter (seeded from the live provider count, not the
+ * cache), and without one admission reads the live provider count. A warm but stale read cache
+ * therefore cannot authorise a unit beyond the limit.
+ *
  * <h2>Usage cache (performance at 10k users)</h2>
  * <p>{@code @EnforceQuota} intercepts annotated methods on every call. Without caching, each
  * intercept triggers a {@code SELECT COUNT(*)} against the tenant DB. A short-lived cache
@@ -49,9 +54,11 @@ import java.util.stream.Collectors;
  * {@code expireAfterWrite}), so the entries of a deleted tenant or an obsolete quota key are
  * reclaimed instead of accumulating forever in a plain map.
  *
- * <p>The cache is explicitly invalidated via {@link #invalidateUsageCache(String, QuotaKey)}
- * whenever the quota service itself records a change (a committed reservation). Downstream code
- * that mutates quota-counted resources outside {@code @EnforceQuota} should call it too.
+ * <p>The cache serves read-only/reporting paths ({@link #checkQuota}, {@link #getRemaining},
+ * {@link #getAllQuotas}) only — it is never consulted by admission. It is explicitly invalidated
+ * via {@link #invalidateUsageCache(String, QuotaKey)} whenever the quota service itself records a
+ * change (a committed reservation). Downstream code that mutates quota-counted resources outside
+ * {@code @EnforceQuota} should call it too.
  */
 public class DefaultTenantQuotaService implements TenantQuotaService {
 
@@ -266,13 +273,16 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
         // rather than a check-then-act: with a limit of N, the (N+1)-th concurrent caller
         // sees the units the earlier callers reserved and is refused.
         //
-        // The usage itself is read *inside* the critical section. Reading it outside would
-        // leave a window: a caller that read a cached 0 just before another caller committed
-        // (and evicted the cache) would still be admitted. Reads are cache hits in the steady
-        // state, and a commit evicts the entry so the read after it cannot be stale.
+        // The usage itself is read live *inside* the critical section. Reading it outside would
+        // leave a window: a caller that counted 0 just before another caller committed would
+        // still be admitted. Admission deliberately does not use the read cache, so a stale
+        // cached entry can never under-count the used units.
         pendingUnits.compute(ck, (k, pending) -> {
             long inFlight = pending != null ? Math.max(0L, pending.get()) : 0L;
-            long usage = resolveUsageCached(tenantId, key);
+            // Read the live provider count, never the read cache: a warm stale entry would
+            // under-count the used units and admit one above the limit. The cache is for
+            // read-only/reporting paths only.
+            long usage = resolveUsage(tenantId, key);
             seenUsage[0] = usage;
             observed[0] = usage + inFlight;
             if (limit != -1L && usage + inFlight + units > limit) {
@@ -434,7 +444,10 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
      * reconciliation job keeps it equal to the provider count.
      */
     private QuotaReservation reserveWithStore(String tenantId, QuotaKey key, long units, long limit) {
-        long seed = resolveUsageCached(tenantId, key);
+        // Seed from the live provider count, never the per-JVM read cache. The seed becomes the
+        // counter's initial value in the database, so a stale cached count would initialise the
+        // shared ledger too low and let the guarded UPDATE admit units past the real limit.
+        long seed = resolveUsage(tenantId, key);
         boolean admitted;
         try {
             admitted = counterStore.tryReserve(tenantId, key.key(), units, limit, seed);

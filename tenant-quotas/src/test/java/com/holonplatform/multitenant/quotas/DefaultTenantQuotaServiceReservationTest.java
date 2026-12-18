@@ -115,6 +115,18 @@ class DefaultTenantQuotaServiceReservationTest {
     }
 
     @Test
+    @DisplayName("admission reads the live usage, so a warm stale cache cannot admit past the limit")
+    void reserve_ignoresStaleCachedUsage() {
+        bindTenant(TenantPlan.FREE); // limit 5
+        // Warm the read cache at usage=0, then the real usage reaches the limit.
+        assertThat(service.checkQuota(TENANT, QuotaKeys.MAX_USERS).currentUsage()).isZero();
+        created.set(5L);
+
+        assertThatExceptionOfType(QuotaExceededException.class)
+                .isThrownBy(() -> service.reserve(TENANT, QuotaKeys.MAX_USERS));
+    }
+
+    @Test
     @DisplayName("release returns the unit without touching the usage count")
     void release_returnsUnit() {
         bindTenant(TenantPlan.FREE);

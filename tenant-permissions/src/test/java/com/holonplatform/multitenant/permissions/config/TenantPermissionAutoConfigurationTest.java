@@ -4,7 +4,7 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
-import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
+import com.holonplatform.multitenant.cache.CacheInvalidationPrefixEvent;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.cache.InMemoryCacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.permissions.internal.PermissionAspect;
@@ -104,11 +104,11 @@ class TenantPermissionAutoConfigurationTest {
                     } finally {
                         TenantContext.clear();
                     }
-                    assertThat(broadcaster.getPublishedEvents()).hasSize(1);
-                    CacheInvalidationEvent event = broadcaster.getPublishedEvents().get(0);
+                    assertThat(broadcaster.getPublishedPrefixEvents()).hasSize(1);
+                    CacheInvalidationPrefixEvent event = broadcaster.getPublishedPrefixEvents().get(0);
                     assertThat(event.cacheName())
                             .isEqualTo(VirtualThreadOptimizedTenantPermissionService.CACHE_NAME);
-                    assertThat(event.isClearAll()).isTrue();
+                    assertThat(event.keyPrefix()).isEqualTo("acme|");
                 });
     }
 
@@ -129,11 +129,11 @@ class TenantPermissionAutoConfigurationTest {
                         TenantContext.clear();
                     }
                     assertThat(broadcaster.getListenerCount()).isGreaterThanOrEqualTo(2);
-                    assertThat(broadcaster.getPublishedEvents()).hasSize(1);
-                    CacheInvalidationEvent event = broadcaster.getPublishedEvents().get(0);
+                    assertThat(broadcaster.getPublishedPrefixEvents()).hasSize(1);
+                    CacheInvalidationPrefixEvent event = broadcaster.getPublishedPrefixEvents().get(0);
                     assertThat(event.cacheName())
                             .isEqualTo(DefaultTenantRoleManagementService.CACHE_NAME);
-                    assertThat(event.isClearAll()).isTrue();
+                    assertThat(event.keyPrefix()).isEqualTo("acme:SALESMAN:");
                 });
     }
 

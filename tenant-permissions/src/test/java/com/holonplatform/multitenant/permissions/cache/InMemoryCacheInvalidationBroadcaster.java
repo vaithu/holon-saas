@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.permissions.cache;
 import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
 import com.holonplatform.multitenant.cache.CacheInvalidationListener;
+import com.holonplatform.multitenant.cache.CacheInvalidationPrefixEvent;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -17,6 +18,7 @@ public class InMemoryCacheInvalidationBroadcaster implements CacheInvalidationBr
 
     private final List<CacheInvalidationListener> listeners = new CopyOnWriteArrayList<>();
     private final List<CacheInvalidationEvent> publishedEvents = new CopyOnWriteArrayList<>();
+    private final List<CacheInvalidationPrefixEvent> publishedPrefixEvents = new CopyOnWriteArrayList<>();
     private boolean publishing;
 
     @Override
@@ -39,12 +41,35 @@ public class InMemoryCacheInvalidationBroadcaster implements CacheInvalidationBr
     }
 
     @Override
+    public void publishPrefix(String cacheName, String keyPrefix) {
+        if (publishing) {
+            throw new IllegalStateException(
+                    "A listener re-published an invalidation while an event was being dispatched: "
+                            + cacheName + " prefix " + keyPrefix);
+        }
+        CacheInvalidationPrefixEvent event = CacheInvalidationPrefixEvent.prefix(cacheName, keyPrefix);
+        publishedPrefixEvents.add(event);
+        publishing = true;
+        try {
+            for (CacheInvalidationListener listener : new ArrayList<>(listeners)) {
+                listener.onPrefixInvalidation(event);
+            }
+        } finally {
+            publishing = false;
+        }
+    }
+
+    @Override
     public void addListener(CacheInvalidationListener listener) {
         listeners.add(listener);
     }
 
     public List<CacheInvalidationEvent> getPublishedEvents() {
         return List.copyOf(publishedEvents);
+    }
+
+    public List<CacheInvalidationPrefixEvent> getPublishedPrefixEvents() {
+        return List.copyOf(publishedPrefixEvents);
     }
 
     public int getListenerCount() {

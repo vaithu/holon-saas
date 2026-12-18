@@ -6,7 +6,9 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.cache.CacheInvalidationBroadcaster;
 import com.holonplatform.multitenant.cache.CacheInvalidationEvent;
+import com.holonplatform.multitenant.cache.CacheInvalidationPrefixEvent;
 import com.holonplatform.multitenant.permissions.cache.InMemoryCacheInvalidationBroadcaster;
+import com.holonplatform.multitenant.permissions.internal.TenantCustomRoleEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionOverrideEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantRoleManagementDatastoreHelper;
 import com.holonplatform.multitenant.permissions.internal.VirtualThreadOptimizedTenantPermissionService;
@@ -23,7 +25,6 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -61,6 +62,7 @@ class DefaultTenantRoleManagementServiceInvalidationTest {
         when(datastoreHelper.findOverride(anyString(), anyString(), anyString(), anyString()))
                 .thenReturn(Optional.empty());
         when(datastoreHelper.findCustomRole(anyString(), anyString())).thenReturn(Optional.empty());
+        when(datastoreHelper.findCustomRolesByTenant(anyString())).thenReturn(List.of());
         when(defaultPermissionRegistry.isDefaultAllowed(anyString(), anyString(), anyString()))
                 .thenReturn(false);
 
@@ -80,8 +82,8 @@ class DefaultTenantRoleManagementServiceInvalidationTest {
     }
 
     @Test
-    @DisplayName("setActionOverride publishes a full clear and evicts the role locally")
-    void setActionOverride_publishesFullClear() {
+    @DisplayName("setActionOverride publishes a (tenant, role) prefix and evicts the role locally")
+    void setActionOverride_publishesRolePrefix() {
         DefaultTenantRoleManagementService service = newService(broadcaster);
         assertThat(service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION)).isFalse();
         verify(datastoreHelper, times(1)).findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION);
@@ -91,19 +93,21 @@ class DefaultTenantRoleManagementServiceInvalidationTest {
                         TENANT_ID, ROLE, VIEW_ID, ACTION, true)));
         service.setActionOverride(TENANT_ID, ROLE, VIEW_ID, ACTION, true);
 
-        List<CacheInvalidationEvent> events = broadcaster.getPublishedEvents();
+        List<CacheInvalidationPrefixEvent> events = broadcaster.getPublishedPrefixEvents();
         assertThat(events).hasSize(1);
         assertThat(events.get(0).cacheName()).isEqualTo(CACHE_NAME);
-        assertThat(events.get(0).isClearAll()).isTrue();
-        assertThat(events.get(0).key()).isNull();
+        assertThat(events.get(0).keyPrefix()).isEqualTo(TENANT_ID + ":" + ROLE + ":");
+        assertThat(broadcaster.getPublishedEvents())
+                .as("a role-scoped eviction must not clear every tenant's evaluation cache")
+                .isEmpty();
 
         assertThat(service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION)).isTrue();
         verify(datastoreHelper, times(2)).findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION);
     }
 
     @Test
-    @DisplayName("a sibling instance clears its evaluation cache on a remote clear event")
-    void siblingInstance_clearsOnRemoteClear() {
+    @DisplayName("a sibling instance evicts only the affected tenant and role on a prefix event")
+    void siblingInstance_evictsOnlyAffectedTenantAndRole() {
         DefaultTenantRoleManagementService instanceA = newService(broadcaster);
         DefaultTenantRoleManagementService instanceB = newService(broadcaster);
 
@@ -118,8 +122,69 @@ class DefaultTenantRoleManagementServiceInvalidationTest {
                 () -> instanceB.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION));
 
         verify(datastoreHelper, times(2)).findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION);
+        verify(datastoreHelper, times(1)).findOverride("umbrella", ROLE, VIEW_ID, ACTION);
+        assertThat(broadcaster.getPublishedPrefixEvents()).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("a remote prefix event leaves other roles of the same tenant cached")
+    void remotePrefixEvent_evictsOnlyMatchingTenantAndRole() {
+        DefaultTenantRoleManagementService service = newService(broadcaster);
+        service.isActionPermitted(TENANT_ID, ROLE, "view-a", ACTION);
+        service.isActionPermitted(TENANT_ID, "MANAGER", "view-a", ACTION);
+        TenantContextTemplate.run(TenantDetails.builder("umbrella").build(),
+                () -> service.isActionPermitted("umbrella", ROLE, "view-a", ACTION));
+
+        broadcaster.publishPrefix(CACHE_NAME, TENANT_ID + ":" + ROLE + ":");
+
+        service.isActionPermitted(TENANT_ID, ROLE, "view-a", ACTION);
+        service.isActionPermitted(TENANT_ID, "MANAGER", "view-a", ACTION);
+        TenantContextTemplate.run(TenantDetails.builder("umbrella").build(),
+                () -> service.isActionPermitted("umbrella", ROLE, "view-a", ACTION));
+
+        verify(datastoreHelper, times(2)).findOverride(TENANT_ID, ROLE, "view-a", ACTION);
+        verify(datastoreHelper, times(1)).findOverride(TENANT_ID, "MANAGER", "view-a", ACTION);
+        verify(datastoreHelper, times(1)).findOverride("umbrella", ROLE, "view-a", ACTION);
+    }
+
+    @Test
+    @DisplayName("a change to a base role also evicts evaluations cached for a role derived from it")
+    void baseRoleChange_evictsDerivedRoleCachedEvaluations() {
+        when(datastoreHelper.findCustomRolesByTenant(TENANT_ID))
+                .thenReturn(List.of(new TenantCustomRoleEntity(
+                        TENANT_ID, "SUPPORT", "Support", null, ROLE)));
+        DefaultTenantRoleManagementService service = newService(broadcaster);
+
+        // Warm the evaluation cache for the derived role.
+        service.isActionPermitted(TENANT_ID, "SUPPORT", VIEW_ID, ACTION);
+        verify(datastoreHelper, times(1)).findOverride(TENANT_ID, "SUPPORT", VIEW_ID, ACTION);
+
+        service.setActionOverride(TENANT_ID, ROLE, VIEW_ID, ACTION, true);
+
+        assertThat(broadcaster.getPublishedPrefixEvents())
+                .extracting(CacheInvalidationPrefixEvent::keyPrefix)
+                .contains(TENANT_ID + ":" + ROLE + ":", TENANT_ID + ":SUPPORT:");
+
+        service.isActionPermitted(TENANT_ID, "SUPPORT", VIEW_ID, ACTION);
+        verify(datastoreHelper, times(2)).findOverride(TENANT_ID, "SUPPORT", VIEW_ID, ACTION);
+    }
+
+    @Test
+    @DisplayName("a legacy clear event still clears every cached evaluation")
+    void legacyClearEvent_stillClearsEverything() {
+        DefaultTenantRoleManagementService service = newService(broadcaster);
+        service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION);
+        TenantContextTemplate.run(TenantDetails.builder("umbrella").build(),
+                () -> service.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION));
+
+        broadcaster.publish(CacheInvalidationEvent.clear(CACHE_NAME));
+
+        service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION);
+        TenantContextTemplate.run(TenantDetails.builder("umbrella").build(),
+                () -> service.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION));
+
+        verify(datastoreHelper, times(2)).findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION);
         verify(datastoreHelper, times(2)).findOverride("umbrella", ROLE, VIEW_ID, ACTION);
-        assertThat(broadcaster.getPublishedEvents()).hasSize(1);
     }
 
     @Test
@@ -177,7 +242,7 @@ class DefaultTenantRoleManagementServiceInvalidationTest {
     @DisplayName("a broadcaster that throws does not fail the role write")
     void throwingBroadcaster_doesNotFailWrite() {
         CacheInvalidationBroadcaster failing = mock(CacheInvalidationBroadcaster.class);
-        doThrow(new RuntimeException("transport down")).when(failing).publish(any());
+        doThrow(new RuntimeException("transport down")).when(failing).publishPrefix(anyString(), anyString());
         DefaultTenantRoleManagementService service = newService(failing);
         assertThat(service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION)).isFalse();
 
@@ -189,6 +254,6 @@ class DefaultTenantRoleManagementServiceInvalidationTest {
 
         assertThat(service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION)).isTrue();
         verify(datastoreHelper, times(2)).findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION);
-        verify(failing, times(1)).publish(any());
+        verify(failing, times(1)).publishPrefix(anyString(), anyString());
     }
 }
