@@ -54,7 +54,14 @@ class TenantApiKeyAuthenticationFilterTest {
     }
 
     private ApiKeyCreated createKey(Set<String> scopes, Instant expiresAt) {
-        return service.create(TENANT, "Bot key", "reporting-bot", scopes, expiresAt);
+        // Key management is tenant-scoped, so the tenant is bound for the setup call only: the
+        // filter tests below deliberately start with no tenant bound.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+        try {
+            return service.create(TENANT, "Bot key", "reporting-bot", scopes, expiresAt);
+        } finally {
+            TenantContext.clear();
+        }
     }
 
     @Test
@@ -98,9 +105,15 @@ class TenantApiKeyAuthenticationFilterTest {
         assertThat(TenantContext.get()).isEmpty();
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
 
-        // Last-used tracking is updated by the filter.
-        assertThat(service.find(TENANT, created.prefix()).orElseThrow().getLastUsedAt())
-                .isEqualTo(clock.instant());
+        // Last-used tracking is updated by the filter. The lookup itself is tenant-scoped, so the
+        // tenant is bound for the assertion only — the filter left no tenant behind.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+        try {
+            assertThat(service.find(TENANT, created.prefix()).orElseThrow().getLastUsedAt())
+                    .isEqualTo(clock.instant());
+        } finally {
+            TenantContext.clear();
+        }
     }
 
     @Test
@@ -138,7 +151,13 @@ class TenantApiKeyAuthenticationFilterTest {
         clock.advance(Duration.ofSeconds(31));
 
         ApiKeyCreated revoked = createKey(Set.of("A"), null);
-        service.revoke(TENANT, revoked.prefix());
+        // Key management is tenant-scoped, so the tenant is bound for the setup call only.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+        try {
+            service.revoke(TENANT, revoked.prefix());
+        } finally {
+            TenantContext.clear();
+        }
 
         String[] badTokens = {
                 "malformed",

@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.invitations.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.invitations.InvitationRequest;
 import com.holonplatform.multitenant.invitations.InvitationStatus;
 import com.holonplatform.multitenant.invitations.TenantInvitationService;
@@ -69,6 +71,9 @@ class TenantInvitationAutoConfigurationTest {
     @DisplayName("auto-configured service can invite and retrieve invitations")
     void autoConfig_service_isFunctional() {
         contextRunner.run(ctx -> {
+            // Invitations are tenant-scoped, so the tenant must be bound for the call to reach
+            // the service's own logic.
+            TenantContext.set(TenantDetails.builder("acme").build());
             TenantInvitationService service = ctx.getBean(TenantInvitationService.class);
             UserInvitation created = service.invite(
                     InvitationRequest.builder("acme", "user@example.com").build());

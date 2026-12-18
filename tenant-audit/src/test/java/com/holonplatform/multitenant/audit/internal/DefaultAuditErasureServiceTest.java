@@ -1,9 +1,15 @@
 package com.holonplatform.multitenant.audit.internal;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.audit.AuditAction;
 import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditSeverity;
 import com.holonplatform.multitenant.audit.TenantAuditService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -26,6 +32,17 @@ class DefaultAuditErasureServiceTest {
     private final AuditEntryDatastoreHelper helper = mock(AuditEntryDatastoreHelper.class);
     private final TenantAuditService auditService = mock(TenantAuditService.class);
     private final DefaultAuditErasureService service = new DefaultAuditErasureService(helper, auditService);
+
+    @BeforeEach
+    void bindTenantContext() {
+        TenantContext.set(TenantDetails.builder(TENANT)
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+    }
+
+    @AfterEach
+    void clearTenantContext() {
+        TenantContext.clear();
+    }
 
     @Test
     @DisplayName("eraseActor deletes every matching row and audits the deletion")

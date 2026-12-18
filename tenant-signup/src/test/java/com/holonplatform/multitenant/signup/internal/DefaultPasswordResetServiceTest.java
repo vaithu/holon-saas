@@ -36,6 +36,15 @@ import static org.mockito.Mockito.when;
 class DefaultPasswordResetServiceTest {
 
     private static final String TENANT = "acme";
+
+    /**
+     * Password reset is tenant-scoped: the service refuses a caller-supplied tenant id when nothing
+     * is bound, so a test starts with the tenant it acts on.
+     */
+    @BeforeEach
+    void bindTenant() {
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+    }
     private static final String EMAIL = "alice@acme.test";
 
     private Map<String, PasswordResetToken> tokens;
@@ -210,8 +219,12 @@ class DefaultPasswordResetServiceTest {
         credentialsStore.put(TENANT, EMAIL, "enc:OldPass1!");
         String rawToken = service.requestReset(TENANT, EMAIL);
 
+        // Bind the tenant the token is presented under, so the tenant guard passes and it is the
+        // service's own token/tenant check that rejects it.
+        TenantContext.set(TenantDetails.builder("other").build());
         assertThatThrownBy(() -> service.confirmReset("other", rawToken, "NewPass2!"))
                 .isInstanceOf(PasswordResetException.class);
+        TenantContext.set(TenantDetails.builder(TENANT).build());
         assertThat(credentialsStore.passwords.get(TENANT + "|" + EMAIL)).isEqualTo("enc:OldPass1!");
     }
 

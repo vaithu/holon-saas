@@ -1,8 +1,11 @@
 package com.holonplatform.multitenant;
 
 import com.holonplatform.multitenant.exception.TenantContextException;
+import com.holonplatform.multitenant.exception.TenantMismatchException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import java.util.Optional;
 
@@ -109,6 +112,96 @@ class TenantContextTest {
 		assertThatThrownBy(TenantContext::require)
 				.isInstanceOf(TenantContextException.class)
 				.hasMessageContaining("No TenantDetails");
+	}
+
+	// -------------------------------------------------------------------------
+	// Cross-tenant guard: requireMatchingTenant
+	// -------------------------------------------------------------------------
+
+	@Test
+	void requireMatchingTenant_passes_whenBoundTenantMatches() {
+		TenantContext.set(TenantDetails.builder("acme").build());
+
+		assertThatCode(() -> TenantContext.requireMatchingTenant("acme")).doesNotThrowAnyException();
+	}
+
+	@Test
+	void requireMatchingTenant_throwsTenantMismatch_whenBoundTenantDiffers() {
+		TenantContext.set(TenantDetails.builder("acme").build());
+
+		assertThatThrownBy(() -> TenantContext.requireMatchingTenant("globex"))
+				.isInstanceOf(TenantMismatchException.class);
+	}
+
+	@Test
+	void requireMatchingTenant_throwsTenantMismatch_whenRequestedTenantIsNull() {
+		TenantContext.set(TenantDetails.builder("acme").build());
+
+		assertThatThrownBy(() -> TenantContext.requireMatchingTenant(null))
+				.isInstanceOf(TenantMismatchException.class);
+	}
+
+	@Test
+	void requireMatchingTenant_throwsTenantContextException_whenNoTenantBoundAndNotInPlatformScope() {
+		// The old behaviour returned silently here, which let a caller with an empty context
+		// reach any tenant just by passing its id.
+		assertThatThrownBy(() -> TenantContext.requireMatchingTenant("acme"))
+				.isInstanceOf(TenantContextException.class)
+				.hasMessageContaining("acme");
+	}
+
+	@Test
+	void requireMatchingTenant_passes_whenNoTenantBoundButInsideCallInPlatformScope() {
+		assertThatCode(() -> TenantContext.callInPlatformScope(() -> {
+			TenantContext.requireMatchingTenant("acme");
+			return null;
+		})).doesNotThrowAnyException();
+	}
+
+	@Test
+	void requireMatchingTenant_passes_whenNoTenantBoundButInsideRunInPlatformScope() {
+		assertThatCode(() -> TenantContext.runInPlatformScope(() -> TenantContext.requireMatchingTenant("acme")))
+				.doesNotThrowAnyException();
+	}
+
+	@Test
+	void requireMatchingTenant_failsClosedAgain_afterPlatformScopeExits() {
+		TenantContext.callInPlatformScope(() -> {
+			TenantContext.requireMatchingTenant("acme");
+			return null;
+		});
+
+		assertThatThrownBy(() -> TenantContext.requireMatchingTenant("acme"))
+				.isInstanceOf(TenantContextException.class);
+	}
+
+	@Test
+	void requireMatchingTenant_stillRejectsMismatch_insidePlatformScopeWhenTenantBound() {
+		TenantContext.set(TenantDetails.builder("acme").build());
+
+		assertThatThrownBy(() -> TenantContext.callInPlatformScope(() -> {
+			TenantContext.requireMatchingTenant("globex");
+			return null;
+		})).isInstanceOf(TenantMismatchException.class);
+	}
+
+	@Test
+	void requireMatchingTenant_nestedPlatformScope_restoresOuterState() {
+		AtomicBoolean outerStillPlatform = new AtomicBoolean(false);
+		TenantContext.callInPlatformScope(() -> {
+			TenantContext.callInPlatformScope(() -> {
+				TenantContext.requireMatchingTenant("acme");
+				return null;
+			});
+			TenantContext.requireMatchingTenant("beta");
+			outerStillPlatform.set(TenantContext.isPlatformScope());
+			return null;
+		});
+
+		assertThat(outerStillPlatform).isTrue();
+		assertThat(TenantContext.isPlatformScope()).isFalse();
+		assertThatThrownBy(() -> TenantContext.requireMatchingTenant("acme"))
+				.isInstanceOf(TenantContextException.class);
 	}
 
 	// -------------------------------------------------------------------------

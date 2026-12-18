@@ -34,7 +34,9 @@ class DefaultTenantApiKeyServiceTest {
 
     @BeforeEach
     void setUp() {
-        TenantContext.clear();
+        // Key management is tenant-scoped and refuses a caller-supplied tenant id when nothing is
+        // bound, so the default state is the tenant the test manages keys for.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
         clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
         store = new InMemoryTenantApiKeyStore();
         auditEvents = new ArrayList<>();

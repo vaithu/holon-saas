@@ -5,6 +5,7 @@ import com.holonplatform.multitenant.billing.TenantBillingException;
 import com.holonplatform.multitenant.billing.UsageRecord;
 import com.holonplatform.multitenant.billing.internal.DatastoreConstraintUtils;
 import com.holonplatform.multitenant.billing.internal.UsageRecordDatastoreHelper;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -25,6 +26,12 @@ import java.util.function.Supplier;
  *
  * <p>Usage is stored in the tenant schema; every method validates the supplied tenant against
  * the bound {@link TenantContext}.
+ *
+ * <h2>Authorization</h2>
+ * <p>Ingestion ({@link #record(UsageRecord)}) is a billing write and carries
+ * {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})} so a member cannot inflate or fabricate
+ * billable usage. Background producers (batch collectors, scheduled meters) have no human principal
+ * and must run inside {@link com.holonplatform.multitenant.permissions.SystemPermissionContext}.</p>
  */
 public class UsageMeteringService {
 
@@ -46,6 +53,7 @@ public class UsageMeteringService {
      * @throws TenantBillingException on a mismatched tenant, an idempotency-key collision with
      *                               different content, or a persistence failure
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public UsageRecord record(UsageRecord record) {
         Objects.requireNonNull(record, "record must not be null");
         String tenantId = record.tenantId();

@@ -1,6 +1,8 @@
 package com.holonplatform.multitenant.security.config;
 
 import com.holonplatform.multitenant.audit.TenantAuditService;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeEvent;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeType;
 import com.holonplatform.multitenant.security.apikey.InMemoryTenantApiKeyStore;
 import com.holonplatform.multitenant.security.apikey.TenantApiKeyAuthenticationFilter;
 import com.holonplatform.multitenant.security.apikey.TenantApiKeyService;
@@ -13,6 +15,8 @@ import com.holonplatform.multitenant.security.mfa.MfaStepUpService;
 import com.holonplatform.multitenant.security.mfa.TenantMfaService;
 import com.holonplatform.multitenant.security.mfa.TenantMfaStore;
 import com.holonplatform.multitenant.security.session.InMemoryTenantSessionRegistry;
+import com.holonplatform.multitenant.security.session.TenantAccessChangeSessionRevocationListener;
+import com.holonplatform.multitenant.security.session.TenantSession;
 import com.holonplatform.multitenant.security.session.TenantSessionRegistry;
 import com.holonplatform.multitenant.security.session.TenantSessionRevocationHooks;
 import com.holonplatform.multitenant.security.session.TenantSessionValidationFilter;
@@ -22,6 +26,8 @@ import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -52,6 +58,7 @@ class TenantIdentityAutoConfigurationTest {
             assertThat(context).hasSingleBean(TenantApiKeyService.class);
             assertThat(context).hasSingleBean(TenantSessionRegistry.class);
             assertThat(context).hasSingleBean(TenantSessionRevocationHooks.class);
+            assertThat(context).hasSingleBean(TenantAccessChangeSessionRevocationListener.class);
             assertThat(context).hasSingleBean(TenantMfaStore.class);
             assertThat(context).hasSingleBean(TenantMfaService.class);
             assertThat(context).hasSingleBean(MfaStepUpService.class);
@@ -147,6 +154,22 @@ class TenantIdentityAutoConfigurationTest {
                             .hasRootCauseMessage(
                                     "holon.tenant.identity.api-key.store=DATASTORE requires a Holon Datastore bean");
                 });
+    }
+
+    @Test
+    void membershipChangeEventsRevokeUserSessionsThroughTheListener() {
+        contextRunner.run(context -> {
+            TenantSessionRegistry registry = context.getBean(TenantSessionRegistry.class);
+            Instant now = Instant.now();
+            registry.register(TenantSession.create("s1", "acme", "u1", now,
+                    now.plusSeconds(3600), "127.0.0.1", "test-agent"));
+            assertThat(registry.isActive("s1")).isTrue();
+
+            context.publishEvent(new TenantAccessChangeEvent(this, "acme",
+                    TenantAccessChangeType.USER_SUSPENDED, "u1", "suspended", "admin@acme.com"));
+
+            assertThat(registry.isActive("s1")).isFalse();
+        });
     }
 
     @Test

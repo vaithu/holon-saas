@@ -171,8 +171,15 @@ class DefaultSignupServiceValidationTest {
 	}
 
 	@Test
-	void signup_resumes_whenExistingWorkspaceHasNoActiveOwner() {
-		assertExistingWorkspaceResume(TenantUserStatus.SUSPENDED, true);
+	void signup_refusesResume_whenExistingWorkspaceHasSuspendedOwner() {
+		// A suspended owner still owns the workspace: resuming it would hand OWNER to whoever signs
+		// up, without any proof of ownership. Only a workspace with no owner at all is resumable.
+		assertExistingWorkspaceResume(TenantUserStatus.SUSPENDED, false);
+	}
+
+	@Test
+	void signup_resumes_whenExistingWorkspaceHasNoOwnerAtAll() {
+		assertExistingWorkspaceResume(null, true);
 	}
 
 	private void assertExistingWorkspaceResume(TenantUserStatus ownerStatus, boolean shouldResume) {
@@ -183,10 +190,16 @@ class DefaultSignupServiceValidationTest {
 
 		when(onboardingService.onboard(any())).thenThrow(new TenantAlreadyExistsException(tenantId));
 		when(tenantRepository.findById(tenantId)).thenReturn(Optional.of(active));
-		TenantUser existingOwner = mock(TenantUser.class);
-		when(existingOwner.getStatus()).thenReturn(ownerStatus);
-		when(tenantUserService.findByRole(eq(tenantId), eq(TenantRole.OWNER), anyInt(), anyInt()))
-				.thenReturn(List.of(existingOwner));
+		if (ownerStatus == null) {
+			// A partially-failed signup: the workspace exists but no owner membership was created.
+			when(tenantUserService.findByRole(eq(tenantId), eq(TenantRole.OWNER), anyInt(), anyInt()))
+					.thenReturn(List.of());
+		} else {
+			TenantUser existingOwner = mock(TenantUser.class);
+			when(existingOwner.getStatus()).thenReturn(ownerStatus);
+			when(tenantUserService.findByRole(eq(tenantId), eq(TenantRole.OWNER), anyInt(), anyInt()))
+					.thenReturn(List.of(existingOwner));
+		}
 		when(credentialsStore.existsByEmail(tenantId, email)).thenReturn(false);
 		when(tenantUserService.acceptInvitation(anyString(), anyString(), anyString(),
 				eq(TenantRole.OWNER), isNull())).thenReturn(mock(TenantUser.class));

@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.users.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.users.EmailVerificationService;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
@@ -9,6 +11,7 @@ import com.holonplatform.multitenant.users.internal.DefaultEmailVerificationServ
 import com.holonplatform.multitenant.users.internal.EmailVerificationTokenDatastoreHelper;
 import com.holonplatform.multitenant.users.internal.LoginFailureLockoutListener;
 import com.holonplatform.multitenant.users.internal.TenantUserDatastoreHelper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -34,6 +37,12 @@ class TenantUserAutoConfigurationTest {
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(TenantUserAutoConfiguration.class))
             .withUserConfiguration(DatastoreHelperConfig.class);
+
+    /** The service under test is tenant-scoped, so the tenant it acts on must be bound. */
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
 
     // ── Default bean registration ─────────────────────────────────────────────
 
@@ -76,6 +85,7 @@ class TenantUserAutoConfigurationTest {
     @DisplayName("auto-configured service can invite and retrieve users")
     void autoConfig_service_isFunctional() {
         contextRunner.run(ctx -> {
+            TenantContext.set(TenantDetails.builder("acme").build());
             TenantUserService service = ctx.getBean(TenantUserService.class);
             service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
             assertThat(service.findById("acme", "u1")).isPresent();
@@ -125,6 +135,7 @@ class TenantUserAutoConfigurationTest {
         contextRunner
                 .withPropertyValues("holon.tenant.users.lockout.max-attempts=2")
                 .run(ctx -> {
+                    TenantContext.set(TenantDetails.builder("acme").build());
                     TenantUserService service = ctx.getBean(TenantUserService.class);
                     service.invite("acme", "u1", "user@example.com", TenantRole.MEMBER);
 

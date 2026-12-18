@@ -16,6 +16,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 
@@ -58,11 +59,13 @@ public class TenantUserAutoConfiguration {
     @ConditionalOnMissingBean(TenantUserService.class)
     public TenantUserService databaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
             ObjectProvider<TenantPermissionService> permissionServiceProvider,
+            ObjectProvider<ApplicationEventPublisher> eventPublisherProvider,
             TenantUserLockoutProperties lockoutProperties) {
         // Lazy provider avoids an auto-configuration ordering cycle: tenant-permissions backs off
         // until the TenantUserRoleResolver bean declared below exists.
         return new DatabaseTenantUserService(datastoreHelper, permissionServiceProvider.getIfAvailable(),
-                lockoutProperties.getMaxAttempts(), lockoutProperties.getDuration());
+                lockoutProperties.getMaxAttempts(), lockoutProperties.getDuration(),
+                eventPublisherProvider.getIfAvailable());
     }
 
     @Bean

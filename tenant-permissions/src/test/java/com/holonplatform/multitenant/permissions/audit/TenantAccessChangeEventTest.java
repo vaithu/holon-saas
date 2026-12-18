@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.permissions.audit;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionDatastoreHelper;
 import com.holonplatform.multitenant.permissions.internal.VirtualThreadOptimizedTenantPermissionService;
@@ -9,6 +11,7 @@ import com.holonplatform.multitenant.permissions.view.ViewRegistry;
 import com.holonplatform.multitenant.permissions.view.internal.DefaultTenantRoleManagementService;
 import com.holonplatform.multitenant.permissions.internal.TenantRoleManagementDatastoreHelper;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
@@ -31,9 +34,20 @@ import static org.mockito.Mockito.*;
  */
 class TenantAccessChangeEventTest {
 
+    /**
+     * The services under test are tenant-scoped and refuse a caller-supplied tenant id when
+     * nothing is bound to the thread, so each test binds the tenant it writes to — which is what
+     * a request-bound caller does in production.
+     */
+    @BeforeEach
+    void bindTenant() {
+        TenantContext.set(TenantDetails.builder("acme").build());
+    }
+
     @AfterEach
     void clearSecurityContext() {
         SecurityContextHolder.clearContext();
+        TenantContext.clear();
     }
 
     private void authenticateAs(String user) {

@@ -17,6 +17,23 @@
             <groupId>com.holon-platform.multi-tenancy</groupId>
             <artifactId>holon-multi-tenant-core</artifactId>
         </dependency>
+        <!-- Permission guard for billing writes (@RequiresPermission) and the explicit system
+             scope used by scheduled/webhook paths (SystemPermissionContext). tenant-permissions
+             depends only on tenant-core (plus an optional tenant-onboarding), so there is no
+             dependency cycle. -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-permissions</artifactId>
+        </dependency>
+        <!-- Optional: @RequiresPermission is enforced by a Spring AOP aspect. Applications must
+             provide AOP (the starter does); keeping it optional means module-only consumers are
+             not forced onto AOP. Also on this module's own test classpath so the permission
+             enforcement tests can build an AOP proxy around the real aspect. -->
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>

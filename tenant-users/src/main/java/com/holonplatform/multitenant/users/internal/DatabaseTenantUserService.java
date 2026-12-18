@@ -4,6 +4,9 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
+import com.holonplatform.multitenant.permissions.audit.AuditActors;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeEvent;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeType;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserException;
@@ -11,11 +14,14 @@ import com.holonplatform.multitenant.users.TenantUserService;
 import com.holonplatform.multitenant.users.TenantUserStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -33,10 +39,18 @@ import java.util.Optional;
  *
  * <h2>Authorization &amp; tenant scope</h2>
  * <p>Every tenant-scoped method validates the caller-supplied {@code tenantId} against
- * {@link TenantContext#requireMatchingTenant(String)}. Role changes additionally require an
- * authenticated actor whose role is at least as high as both the target's current role and the
- * requested role; self-promotion is rejected. Status and role changes invalidate the permission
- * service's cached user→role resolution so suspensions take effect immediately.
+ * {@link TenantContext#requireMatchingTenant(String)}. Every membership mutation
+ * ({@code activate}, {@code suspend}, {@code remove}, {@code changeRole}) additionally requires
+ * an authenticated actor whose role is at least as high as the target's current role, unless the
+ * call is an explicit {@link SystemPermissionContext} system call; self-targeting is not exempt
+ * from the role hierarchy, and the sole OWNER can never be suspended, removed or demoted.
+ * Status and role changes invalidate the permission service's cached user→role resolution so
+ * suspensions take effect immediately.
+ *
+ * <h2>Access-change audit events</h2>
+ * <p>When an {@code ApplicationEventPublisher} is supplied, every membership mutation publishes
+ * a {@code TenantAccessChangeEvent} (after the transaction commits, when one is active) so an
+ * audit listener can record who changed whose access and when.
  */
 @Service
 public class DatabaseTenantUserService implements TenantUserService {
@@ -53,9 +67,11 @@ public class DatabaseTenantUserService implements TenantUserService {
     private final TenantPermissionService permissionService;
     private final int maxFailedLoginAttempts;
     private final Duration lockoutDuration;
+    /** Optional: without one, membership mutations simply leave no audit event. */
+    private final ApplicationEventPublisher eventPublisher;
 
     public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper) {
-        this(datastoreHelper, null, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION);
+        this(datastoreHelper, null, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION, null);
     }
 
     /**
@@ -64,7 +80,7 @@ public class DatabaseTenantUserService implements TenantUserService {
      */
     public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
             TenantPermissionService permissionService) {
-        this(datastoreHelper, permissionService, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION);
+        this(datastoreHelper, permissionService, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION, null);
     }
 
     /**
@@ -77,8 +93,38 @@ public class DatabaseTenantUserService implements TenantUserService {
             TenantPermissionService permissionService,
             int maxFailedLoginAttempts,
             Duration lockoutDuration) {
+        this(datastoreHelper, permissionService, maxFailedLoginAttempts, lockoutDuration, null);
+    }
+
+    /**
+     * Creates the service with login-lockout configuration and an optional publisher used to emit
+     * {@link TenantAccessChangeEvent}s for membership mutations.
+     *
+     * @param eventPublisher publishes access-change events; may be null (no audit trail)
+     */
+    public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
+            TenantPermissionService permissionService,
+            ApplicationEventPublisher eventPublisher) {
+        this(datastoreHelper, permissionService, DEFAULT_MAX_FAILED_LOGIN_ATTEMPTS, DEFAULT_LOCKOUT_DURATION,
+                eventPublisher);
+    }
+
+    /**
+     * Creates the service with explicit login-lockout configuration and an optional audit-event
+     * publisher.
+     *
+     * @param maxFailedLoginAttempts consecutive failures that trigger a lockout; must be positive
+     * @param lockoutDuration        how long the account stays locked; must be positive
+     * @param eventPublisher         publishes access-change events; may be null (no audit trail)
+     */
+    public DatabaseTenantUserService(TenantUserDatastoreHelper datastoreHelper,
+            TenantPermissionService permissionService,
+            int maxFailedLoginAttempts,
+            Duration lockoutDuration,
+            ApplicationEventPublisher eventPublisher) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.permissionService = permissionService;
+        this.eventPublisher = eventPublisher;
         if (maxFailedLoginAttempts <= 0) {
             throw new IllegalArgumentException("maxFailedLoginAttempts must be positive");
         }
@@ -101,6 +147,10 @@ public class DatabaseTenantUserService implements TenantUserService {
         Objects.requireNonNull(role, "role must not be null");
         TenantContext.requireMatchingTenant(tenantId);
 
+        // Creating a membership is a grant of access, so it obeys the same rank rule as
+        // activate/suspend/remove: an authenticated caller cannot mint a role above their own.
+        requireActorCanGrantRole(tenantId, role);
+
         Optional<TenantUser> existing = datastoreHelper.findById(userId, tenantId);
         if (existing.isPresent()) {
             throw new TenantUserException(
@@ -115,6 +165,8 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         datastoreHelper.save(user);
         log.info("Invited user '{}' ({}) to tenant '{}' as {}", userId, email, tenantId, role);
+        publishAccessChange(tenantId, TenantAccessChangeType.USER_ADDED, userId,
+                "Invited as " + role);
         return user;
     }
 
@@ -165,6 +217,8 @@ public class DatabaseTenantUserService implements TenantUserService {
 
         datastoreHelper.save(user);
         log.info("Invitation accepted — user '{}' ({}) joined tenant '{}' as {}", userId, email, tenantId, role);
+        publishAccessChange(tenantId, TenantAccessChangeType.USER_ADDED, userId,
+                "Joined as " + role);
         return user;
     }
 
@@ -179,10 +233,13 @@ public class DatabaseTenantUserService implements TenantUserService {
             throw new TenantUserException("Cannot activate removed user", tenantId, userId);
         }
 
+        requireActorAtLeastTarget(tenantId, user, "activate");
+
         user.setStatus(TenantUserStatus.ACTIVE);
         datastoreHelper.save(user);
         invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Activated user '{}' in tenant '{}'", userId, tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.USER_ACTIVATED, userId, "Activated");
         return user;
     }
 
@@ -199,10 +256,14 @@ public class DatabaseTenantUserService implements TenantUserService {
                     tenantId, userId);
         }
 
+        requireNotSoleOwner(tenantId, user, "suspend");
+        requireActorAtLeastTarget(tenantId, user, "suspend");
+
         user.setStatus(TenantUserStatus.SUSPENDED);
         datastoreHelper.save(user);
         invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Suspended user '{}' in tenant '{}'", userId, tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.USER_SUSPENDED, userId, "Suspended");
         return user;
     }
 
@@ -214,16 +275,14 @@ public class DatabaseTenantUserService implements TenantUserService {
         TenantContext.requireMatchingTenant(tenantId);
         TenantUser user = requireUser(tenantId, userId);
 
-        if (user.getRole() == TenantRole.OWNER && countNonRemovedByRole(tenantId, TenantRole.OWNER) <= 1) {
-            throw new TenantUserException(
-                    "Cannot remove the sole OWNER of tenant '" + tenantId + "'",
-                    tenantId, userId);
-        }
+        requireNotSoleOwner(tenantId, user, "remove");
+        requireActorAtLeastTarget(tenantId, user, "remove");
 
         user.setStatus(TenantUserStatus.REMOVED);
         datastoreHelper.save(user);
         invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Removed user '{}' from tenant '{}'", userId, tenantId);
+        publishAccessChange(tenantId, TenantAccessChangeType.USER_REMOVED, userId, "Removed");
     }
 
     @Override
@@ -265,6 +324,8 @@ public class DatabaseTenantUserService implements TenantUserService {
         datastoreHelper.save(user);
         invalidatePermissionCache(tenantId, user.getEmail());
         log.info("Changed role of user '{}' in tenant '{}' to {}", userId, tenantId, newRole);
+        publishAccessChange(tenantId, TenantAccessChangeType.USER_ROLE_CHANGED, userId,
+                currentRole + " -> " + newRole);
         return user;
     }
 
@@ -489,7 +550,7 @@ public class DatabaseTenantUserService implements TenantUserService {
                 || auth instanceof AnonymousAuthenticationToken
                 || auth.getName() == null || auth.getName().isBlank()) {
             throw new TenantUserException(
-                    "An authenticated tenant member is required to change roles", tenantId, null);
+                    "An authenticated tenant member is required for this operation", tenantId, null);
         }
         return datastoreHelper.findByTenantIdAndEmailIgnoreCase(tenantId, auth.getName())
                 .filter(u -> u.getStatus() != TenantUserStatus.REMOVED)
@@ -498,6 +559,103 @@ public class DatabaseTenantUserService implements TenantUserService {
                         "Authenticated actor '" + auth.getName()
                                 + "' is not an active member of tenant '" + tenantId + "'",
                         tenantId, null));
+    }
+
+    /**
+     * Applies the rank rule to the creation of a membership: unless this is an explicit system
+     * call, an authenticated caller may not create a user whose role outranks their own.
+     *
+     * <p>Unlike {@link #requireActorAtLeastTarget}, a thread with no authenticated principal is
+     * left to the {@code @RequiresPermission} gate on {@code invite} rather than rejected here.
+     * The gate already denies it — {@code currentUserHasPermission} resolves no membership for an
+     * anonymous principal and returns false — and this method is a defence-in-depth check against
+     * escalation by an authenticated actor, not the authorization decision itself. Rejecting
+     * here as well would break framework bootstrap paths that call {@code invite} outside a
+     * request (seeding, data migration) and would not close any hole the gate leaves open.
+     */
+    private void requireActorCanGrantRole(String tenantId, TenantRole requestedRole) {
+        if (SystemPermissionContext.isSystemCall()) {
+            return;
+        }
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()
+                || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank()) {
+            return;
+        }
+        TenantUser actor = requireActiveActor(tenantId);
+        if (!actor.getRole().isAtLeast(requestedRole)) {
+            throw new TenantUserException(
+                    "Actor role " + actor.getRole() + " cannot invite a " + requestedRole + " user",
+                    tenantId, null);
+        }
+    }
+
+    /**
+     * Applies the actor-rank rule shared by {@code activate}/{@code suspend}/{@code remove} and
+     * {@code changeRole}: unless this is an explicit system call, the authenticated actor must be
+     * an active member whose role is at least as high as the target's current role. The rule is
+     * enforced even when actor and target are the same membership — self-targeting is not an
+     * exemption from the role hierarchy (the sole-OWNER guards protect the remaining case).
+     */
+    private void requireActorAtLeastTarget(String tenantId, TenantUser target, String action) {
+        if (SystemPermissionContext.isSystemCall()) {
+            return;
+        }
+        TenantUser actor = requireActiveActor(tenantId);
+        if (!actor.getRole().isAtLeast(target.getRole())) {
+            throw new TenantUserException(
+                    "Actor role " + actor.getRole() + " cannot " + action + " a " + target.getRole()
+                            + " user",
+                    tenantId, target.getUserId());
+        }
+    }
+
+    /**
+     * Rejects suspending or removing an OWNER when no other non-REMOVED OWNER exists, so a
+     * tenant can never be left without an owner. Applies to system calls too.
+     */
+    private void requireNotSoleOwner(String tenantId, TenantUser target, String action) {
+        if (target.getRole() == TenantRole.OWNER
+                && countNonRemovedByRole(tenantId, TenantRole.OWNER) <= 1) {
+            throw new TenantUserException(
+                    "Cannot " + action + " the sole OWNER of tenant '" + tenantId + "'",
+                    tenantId, target.getUserId());
+        }
+    }
+
+    /**
+     * Publishes a membership access-change event. When a transaction is active the event is
+     * registered for {@code afterCommit}, so a mutation that rolls back leaves no audit trail;
+     * otherwise (no transaction, e.g. direct unit-of-work call) it is published immediately.
+     * Best-effort: a listener failure must not roll back a mutation that already succeeded.
+     */
+    private void publishAccessChange(String tenantId, TenantAccessChangeType type,
+                                     String subject, String detail) {
+        if (eventPublisher == null) {
+            return;
+        }
+        // Resolve the actor at mutation time: the after-commit callback can run after the
+        // request's authentication has already been cleared from the security context.
+        String actor = AuditActors.currentActor();
+        Runnable publish = () -> {
+            try {
+                eventPublisher.publishEvent(new TenantAccessChangeEvent(
+                        this, tenantId, type, subject, detail, actor));
+            } catch (RuntimeException e) {
+                log.warn("Failed to publish access-change event {} for tenant '{}'", type, tenantId, e);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    publish.run();
+                }
+            });
+        } else {
+            publish.run();
+        }
     }
 
     private long countNonRemovedByRole(String tenantId, TenantRole role) {

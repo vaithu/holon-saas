@@ -197,6 +197,10 @@ class TenantPermissionServiceSecurityTest {
         VirtualThreadOptimizedTenantPermissionService bridged = new VirtualThreadOptimizedTenantPermissionService(
                 helper, roleResolver, provider, new DefaultSystemDefaultPermissionRegistry());
 
+        // hasPermission(tenantId, ...) is tenant-scoped: it refuses a caller-supplied id when no
+        // tenant is bound, so bind the tenant the query is about.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+
         assertThat(bridged.hasPermission(TENANT, "SALESMAN", "customer-details:CREATE")).isTrue();
         verify(roleManagementService).isActionPermitted(TENANT, "SALESMAN", "customer-details", "CREATE");
     }

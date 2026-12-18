@@ -99,8 +99,9 @@ public class TenantAccessChangeAuditListener {
 
     private static AuditAction mapAction(TenantAccessChangeType type) {
         return switch (type) {
-            case ROLE_CREATED, USER_ADDED, DEFAULT_PERMISSIONS_SEEDED -> AuditAction.CREATE;
-            case ROLE_DELETED, USER_REMOVED -> AuditAction.DELETE;
+            case ROLE_CREATED, USER_ADDED, DEFAULT_PERMISSIONS_SEEDED,
+                 INVITATION_CREATED, INVITATION_ACCEPTED -> AuditAction.CREATE;
+            case ROLE_DELETED, USER_REMOVED, INVITATION_REVOKED -> AuditAction.DELETE;
             case USER_ROLE_CHANGED -> AuditAction.USER_ROLE_CHANGED;
             // AuditAction has no dedicated vocabulary for permission grants/revocations or for
             // user suspension; UPDATE with an explicit description and resource type keeps the
@@ -117,6 +118,7 @@ public class TenantAccessChangeAuditListener {
                     "Role";
             case USER_ADDED, USER_REMOVED, USER_ROLE_CHANGED, USER_SUSPENDED, USER_ACTIVATED ->
                     "User";
+            case INVITATION_CREATED, INVITATION_ACCEPTED, INVITATION_REVOKED -> "Invitation";
             default -> "Permission";
         };
     }
@@ -128,7 +130,7 @@ public class TenantAccessChangeAuditListener {
         // CriticalAuditNotifier exists for genuinely destructive events.
         return switch (type) {
             case PERMISSIONS_REVOKED, PERMISSIONS_CLEARED, ROLE_DELETED, ROLE_RESET, ROLE_VIEW_RESET,
-                 USER_REMOVED, USER_SUSPENDED -> AuditSeverity.WARNING;
+                 USER_REMOVED, USER_SUSPENDED, INVITATION_REVOKED -> AuditSeverity.WARNING;
             default -> AuditSeverity.INFO;
         };
     }

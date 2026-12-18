@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.permissions.internal;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import com.holonplatform.auth.AuthContext;
+import com.holonplatform.multitenant.PermissionBearingPrincipal;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.TenantUserRoleResolver.ResolvedTenantUserRole;
@@ -23,6 +24,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.cache.Cache;
 import org.springframework.cache.caffeine.CaffeineCache;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -199,24 +202,68 @@ public class VirtualThreadOptimizedTenantPermissionService implements TenantPerm
     @Override
     @Transactional(readOnly = true)
     public boolean currentUserHasPermission(String permission) {
-        if (permission != null) {
-            String[] bridged = splitViewAction(permission);
-            if (bridged != null) {
-                TenantRoleManagementService roleManagementService = roleManagementServiceProvider.getIfAvailable();
-                if (roleManagementService != null) {
-                    log.trace("Delegating view/action permission '{}' to TenantRoleManagementService", permission);
-                    return roleManagementService.currentUserCanPerformAction(bridged[0], bridged[1]);
-                }
-                log.warn("Permission '{}' looks like a 'viewId:ACTION' key, but no "
-                        + "TenantRoleManagementService bean is available — falling back to the flat "
-                        + "permission store, where it is very unlikely to have been explicitly granted.",
-                        permission);
+        if (permission == null) {
+            // Fail closed: an absent permission key must never authorize anything.
+            return false;
+        }
+
+        // Machine principals (API keys / service accounts) have no tenant_users membership, so
+        // role resolution would always deny them. Authorize them solely from the grants carried
+        // on the principal. Do not fall through to role resolution on a miss: that would let a
+        // service-account name which happens to match a member's email inherit that member's
+        // role permissions, exceeding the key's declared scope set.
+        Optional<PermissionBearingPrincipal> permissionBearingPrincipal = currentPermissionBearingPrincipal();
+        if (permissionBearingPrincipal.isPresent()) {
+            return hasGrantedPermission(permissionBearingPrincipal.get(), permission);
+        }
+
+        String[] bridged = splitViewAction(permission);
+        if (bridged != null) {
+            TenantRoleManagementService roleManagementService = roleManagementServiceProvider.getIfAvailable();
+            if (roleManagementService != null) {
+                log.trace("Delegating view/action permission '{}' to TenantRoleManagementService", permission);
+                return roleManagementService.currentUserCanPerformAction(bridged[0], bridged[1]);
             }
+            log.warn("Permission '{}' looks like a 'viewId:ACTION' key, but no "
+                    + "TenantRoleManagementService bean is available — falling back to the flat "
+                    + "permission store, where it is very unlikely to have been explicitly granted.",
+                    permission);
         }
         return TenantContext.get()
                 .flatMap(tenant -> resolveCurrentTenantUser(tenant.tenantId()))
                 .map(role -> hasPermission(role, permission))
                 .orElse(false);
+    }
+
+    /**
+     * Resolves the permission-bearing principal of the current Spring Security authentication,
+     * when the principal implements {@link PermissionBearingPrincipal}.
+     *
+     * <p>Reads Spring Security's {@code SecurityContextHolder} directly instead of Holon's
+     * {@code AuthContext} because the API-key authentication filter (and Spring Security
+     * generally) installs the standard authentication there, while Holon's wrapper does not
+     * expose the underlying principal object through its interface.
+     */
+    private static Optional<PermissionBearingPrincipal> currentPermissionBearingPrincipal() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || !authentication.isAuthenticated()) {
+            return Optional.empty();
+        }
+        return authentication.getPrincipal() instanceof PermissionBearingPrincipal principal
+                ? Optional.of(principal)
+                : Optional.empty();
+    }
+
+    /**
+     * Checks a principal's own grants using the same semantics as the flat role store: an exact
+     * permission match or the {@code "*"} wildcard. Fails closed when the grant set is null/empty.
+     */
+    private static boolean hasGrantedPermission(PermissionBearingPrincipal principal, String permission) {
+        Set<String> granted = principal.grantedPermissions();
+        if (granted == null || granted.isEmpty()) {
+            return false;
+        }
+        return granted.contains(permission) || granted.contains("*");
     }
 
     @Override

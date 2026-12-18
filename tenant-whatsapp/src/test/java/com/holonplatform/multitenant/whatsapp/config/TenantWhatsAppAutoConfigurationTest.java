@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.whatsapp.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.whatsapp.TenantWhatsAppService;
 import com.holonplatform.multitenant.whatsapp.WhatsAppConversation;
 import com.holonplatform.multitenant.whatsapp.WhatsAppMessage;
@@ -8,6 +10,7 @@ import com.holonplatform.multitenant.whatsapp.internal.WhatsAppConversationDatas
 import com.holonplatform.multitenant.whatsapp.exception.WhatsAppNotConfiguredException;
 import com.holonplatform.multitenant.whatsapp.internal.WhatsAppMessageDatastoreHelper;
 import com.holonplatform.multitenant.whatsapp.service.ConversationWindowTracker;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -82,14 +85,24 @@ class TenantWhatsAppAutoConfigurationTest {
 
     // ── Registered service is functional ─────────────────────────────────────
 
+    /** Clears the binding even when an assertion fails, so it cannot leak into the next test. */
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
+
     @Test
     @DisplayName("auto-configured service fails closed on send when credentials are not configured")
     void autoConfig_service_failsClosedWhenUnconfigured() {
         contextRunner.run(ctx -> {
+            // The service is tenant-scoped, so the tenant it is asked about must be bound for the
+            // "not configured" answer to be reachable at all.
+            TenantContext.set(TenantDetails.builder("acme").build());
             TenantWhatsAppService service = ctx.getBean(TenantWhatsAppService.class);
             assertThatThrownBy(() -> service.sendTextMessage("acme", "+15551234567", "hello there"))
                     .isInstanceOf(WhatsAppNotConfiguredException.class);
             assertThat(service.listMessages("acme", 0, 10)).isEmpty();
+            TenantContext.clear();
         });
     }
 

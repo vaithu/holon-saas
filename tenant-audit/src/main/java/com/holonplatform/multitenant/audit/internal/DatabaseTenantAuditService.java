@@ -15,6 +15,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.List;
@@ -45,6 +47,21 @@ import java.util.Optional;
  * entries a security team wants to keep. (This is the argument that used to be applied to
  * {@code log}: it fixed the failure path by breaking the success path.)
  *
+ * <h2>Hash chain: serialised per tenant</h2>
+ * <p>Each entry's hash links to its predecessor's hash. Reading the head, hashing and inserting
+ * without coordination let two concurrent writers read the same predecessor and fork the chain —
+ * the integrity verifier then reported the second entry as tampered. {@code log} therefore
+ * acquires the tenant's chain head through {@link AuditChainHeadStore} (a pessimistic row lock in
+ * {@link JpaAuditChainHeadStore}) before computing the hash and advances it after the insert, all
+ * in the same transaction. A rolled-back transaction rolls back the head update together with the
+ * entry, so the head never points at a row that was not committed.
+ *
+ * <h2>CRITICAL alerting fires after commit</h2>
+ * <p>The {@link CriticalAuditNotifier} is invoked from an after-commit callback when a
+ * transaction is active, and immediately when none is. Alerting from inside the transaction could
+ * page about an entry whose transaction subsequently rolls back — a page for a record that never
+ * existed; an after-commit callback only fires for entries that were committed.
+ *
  * <h2>Why no {@code @RequiresPermission} gate on writes</h2>
  * <p>This is the framework's internal write path, invoked by {@code AuditAspect} on
  * behalf of whichever principal happens to be running the audited business method — not
@@ -62,30 +79,45 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     private final AuditEntryDatastoreHelper datastoreHelper;
     private final CriticalAuditNotifier criticalAuditNotifier;
     private final AuditMetricsRecorder metricsRecorder;
+    private final AuditChainHeadStore chainHeadStore;
 
     /**
      * Keeps the original single-argument constructor: it is used by existing callers and tests
      * and wires the logging notifier plus no-op metrics, i.e. the same defaults the
-     * auto-configuration applies when no custom beans exist.
+     * auto-configuration applies when no custom beans exist. Without the extra arguments the head
+     * is derived from the newest hashed entry on every write ({@link LatestEntryHashAuditChainHeadStore}),
+     * i.e. the previous, unserialised behaviour.
      */
     public DatabaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper) {
-        this(datastoreHelper, new LoggingCriticalAuditNotifier(), AuditMetricsRecorder.noop());
+        this(datastoreHelper, new LoggingCriticalAuditNotifier(), AuditMetricsRecorder.noop(),
+                new LatestEntryHashAuditChainHeadStore(datastoreHelper));
+    }
+
+    public DatabaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper,
+                                      CriticalAuditNotifier criticalAuditNotifier,
+                                      AuditMetricsRecorder metricsRecorder) {
+        this(datastoreHelper, criticalAuditNotifier, metricsRecorder,
+                new LatestEntryHashAuditChainHeadStore(datastoreHelper));
     }
 
     @Autowired
     public DatabaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper,
                                       CriticalAuditNotifier criticalAuditNotifier,
-                                      AuditMetricsRecorder metricsRecorder) {
+                                      AuditMetricsRecorder metricsRecorder,
+                                      AuditChainHeadStore chainHeadStore) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.criticalAuditNotifier = criticalAuditNotifier != null
                 ? criticalAuditNotifier : new LoggingCriticalAuditNotifier();
         this.metricsRecorder = metricsRecorder != null ? metricsRecorder : AuditMetricsRecorder.noop();
+        this.chainHeadStore = chainHeadStore != null
+                ? chainHeadStore : new LatestEntryHashAuditChainHeadStore(this.datastoreHelper);
     }
 
     // -- Recording ---------------------------------------------------------
 
     /**
-     * Persists an audit entry in the caller's transaction.
+     * Persists an audit entry in the caller's transaction, chained to the tenant's locked chain
+     * head.
      *
      * @see TenantAuditService for why this must not be {@code REQUIRES_NEW}
      */
@@ -102,15 +134,17 @@ public class DatabaseTenantAuditService implements TenantAuditService {
             entry.setCreatedAt(Instant.now());
         }
 
-        // Hash chain: link to the newest hashed entry of this tenant (or GENESIS). The hash is
-        // computed before insert because the row is immutable once persisted — an UPDATE is
-        // refused by AuditEntry's @PreUpdate guard.
-        String previousHash = datastoreHelper.findLatestEntryHash(entry.getTenantId())
-                .orElse(AuditHashChain.GENESIS);
+        // Hash chain: acquire the tenant's head (locking the head row for this transaction where
+        // the store supports it), compute the entry hash from it, insert the entry, then advance
+        // the head. The hash is computed before insert because the row is immutable once
+        // persisted — an UPDATE is refused by AuditEntry's @PreUpdate guard.
+        String previousHash = chainHeadStore.acquireHead(entry.getTenantId());
         entry.setPreviousHash(previousHash);
         entry.setEntryHash(AuditHashChain.computeHash(entry, previousHash));
 
         datastoreHelper.save(entry);
+        chainHeadStore.advanceHead(entry.getTenantId(), entry.getEntryHash());
+
         recordMetrics(entry);
         if (entry.getSeverity() == AuditSeverity.CRITICAL) {
             notifyCritical(entry);
@@ -129,12 +163,30 @@ public class DatabaseTenantAuditService implements TenantAuditService {
         }
     }
 
+    /**
+     * Defers the notifier call until the transaction that wrote the entry commits when a
+     * transaction is active, and invokes it immediately otherwise. A rollback therefore never
+     * pages: a registerSynchronization callback only runs its {@code afterCommit} on commit.
+     */
     private void notifyCritical(AuditEntry entry) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    deliverCritical(entry);
+                }
+            });
+        } else {
+            deliverCritical(entry);
+        }
+    }
+
+    private void deliverCritical(AuditEntry entry) {
         try {
             criticalAuditNotifier.onCriticalEntry(entry);
         } catch (RuntimeException e) {
-            // The audit row is already persisted (and joins the caller's transaction). An
-            // unreachable pager must not roll back the record it was supposed to alert about.
+            // The audit row is already committed. An unreachable pager must not surface as a
+            // failure of the operation it was supposed to alert about.
             log.error("Critical audit notifier failed for tenant '{}' action '{}' — the audit "
                             + "entry itself was written",
                     entry.getTenantId(), entry.getAction(), e);
@@ -224,7 +276,9 @@ public class DatabaseTenantAuditService implements TenantAuditService {
     // -- Lifecycle ---------------------------------------------------------------
 
     /**
-     * Erases every audit row of a tenant with one bulk {@code DELETE}.
+     * Erases every audit row of a tenant with one bulk {@code DELETE}, together with the tenant's
+     * chain head: with no rows left, a surviving head would link the next entry to a hash whose
+     * row no longer exists.
      *
      * <p>The reported count is the number of rows the statement actually removed — it used to
      * be a separate {@code COUNT} followed by a single-row delete, which logged the full count
@@ -238,6 +292,7 @@ public class DatabaseTenantAuditService implements TenantAuditService {
         TenantContext.requireMatchingTenant(tenantId);
 
         long deleted = datastoreHelper.deleteByTenantId(tenantId);
+        chainHeadStore.resetHead(tenantId);
         log.info("Deleted {} audit entries for tenant '{}'", deleted, tenantId);
     }
 

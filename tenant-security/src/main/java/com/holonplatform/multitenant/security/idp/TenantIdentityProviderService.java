@@ -112,12 +112,7 @@ public class TenantIdentityProviderService {
         if (tenantId == null) {
             return false;
         }
-        try {
-            TenantContext.requireMatchingTenant(tenantId);
-        } catch (RuntimeException e) {
-            return false;
-        }
-        TenantDetails tenant = resolveTenant(tenantId);
+        TenantDetails tenant = resolveTenantForGate(tenantId);
         return tenant != null && tenant.hasFeature(TenantFeature.SSO);
     }
 
@@ -126,11 +121,30 @@ public class TenantIdentityProviderService {
      */
     public void requireSsoEnabled(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
-        TenantContext.requireMatchingTenant(tenantId);
-        TenantDetails tenant = resolveTenant(tenantId);
+        TenantDetails tenant = resolveTenantForGate(tenantId);
         if (tenant == null || !tenant.hasFeature(TenantFeature.SSO)) {
             throw new TenantFeatureNotEnabledException(TenantFeature.SSO);
         }
+    }
+
+    /**
+     * Resolves the tenant the feature gate applies to.
+     *
+     * <p>When a tenant is bound it must match the requested id: a caller may not gate on another
+     * workspace's entitlements, which {@link TenantContext#requireMatchingTenant(String)} rejects
+     * with {@code TenantMismatchException}.
+     *
+     * <p>When nothing is bound, the caller is asking before a tenant context exists — the sign-in
+     * page asks whether a workspace offers SSO before anyone has signed in — so the tenant is
+     * resolved through the {@link TenantDetailsLoader} instead of being refused. That is not a
+     * hole in the guard: the loader is the framework's own source of tenant details, and a tenant
+     * that cannot be resolved yields {@code null}, which both gates treat as "not entitled".
+     */
+    private TenantDetails resolveTenantForGate(String tenantId) {
+        if (TenantContext.peekTenantId() != null) {
+            TenantContext.requireMatchingTenant(tenantId);
+        }
+        return resolveTenant(tenantId);
     }
 
     private TenantDetails resolveTenant(String tenantId) {

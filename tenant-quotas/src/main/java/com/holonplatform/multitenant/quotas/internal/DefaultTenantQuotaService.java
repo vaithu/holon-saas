@@ -492,7 +492,13 @@ public class DefaultTenantQuotaService implements TenantQuotaService {
      * @return the bound tenant details, or {@code null} when the policy allows lenient handling
      */
     private TenantDetails requireTenant(String tenantId, String quotaKey) {
-        TenantContext.requireMatchingTenant(tenantId);
+        // Only a *bound* tenant is checked for a match. When nothing is bound the policy below
+        // decides (fail closed by default, lenient only when the deployment explicitly opted in
+        // with holon.tenant.quotas.fail-on-missing-tenant=false) — calling requireMatchingTenant
+        // unconditionally would reject that documented lenient branch before it is reached.
+        if (TenantContext.peekTenantId() != null) {
+            TenantContext.requireMatchingTenant(tenantId);
+        }
 
         if (TenantContext.peekTenantId() == null) {
             if (policy.failOnMissingTenant()) {

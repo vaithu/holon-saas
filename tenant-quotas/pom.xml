@@ -33,6 +33,17 @@
             <groupId>org.springframework</groupId>
             <artifactId>spring-context</artifactId>
         </dependency>
+        <!--
+            Backs JpaQuotaUsageCounterStore: a Spring Data JPA repository (entity + @Modifying @Query)
+            over the tenant-schema tenant_quota_usage counters. Not optional because the shared
+            admission ledger is the default multi-instance-safe configuration and the store's
+            @Modifying statements are the admission arbiter; without JPA the module falls back to
+            the single-instance in-flight counter only.
+        -->
+        <dependency>
+            <groupId>org.springframework.data</groupId>
+            <artifactId>spring-data-jpa</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>
@@ -73,11 +84,41 @@
             <artifactId>mockito-core</artifactId>
             <scope>test</scope>
         </dependency>
-        <!-- Test-only: DataSourceQuotaUsageCounterStoreTest exercises the real SQL against H2,
-             which is also what CI runs. -->
+        <!-- Test-only: JpaQuotaUsageCounterStoreTest runs the real @Modifying statements through
+             Hibernate against H2, which is also what CI runs. -->
         <dependency>
             <groupId>com.h2database</groupId>
             <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Test-only: provides the Hibernate / JPA runtime for the H2-backed counter store test
+             (the test bootstraps Boot's HibernateJpaAutoConfiguration directly). -->
+        <dependency>
+            <groupId>com.holon-platform.jpa</groupId>
+            <artifactId>holon-starter-jpa-hibernate</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Test-only: Hibernate's bean-validation integration needs a jakarta.el-namespaced
+             EL implementation on the classpath at EntityManagerFactory bootstrap, even when
+             no entity actually uses Bean Validation annotations. -->
+        <dependency>
+            <groupId>org.glassfish</groupId>
+            <artifactId>jakarta.el</artifactId>
+            <version>4.0.2</version>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            Test-only: holon-starter-jpa-hibernate (above) pulls holon-datastore-jpa-spring-boot,
+            which bundles a logback-spring.xml that unconditionally declares JSON appenders using
+            net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder. With the starter on the
+            test classpath and this library absent, Logback configuration fails and every
+            tenant-quotas test that boots a Spring application context fails at startup. The root pom
+            manages the version for exactly this reason; it is test-scoped here because the
+            starter that needs it is test-scoped, so nothing leaks to consumers of the module.
+        -->
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

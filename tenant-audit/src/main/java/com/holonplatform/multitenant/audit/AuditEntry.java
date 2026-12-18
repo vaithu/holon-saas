@@ -72,7 +72,16 @@ public class AuditEntry {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false)
+    /**
+     * Named explicitly, like every other multi-word column on this entity and on the other
+     * framework entities (see {@code TenantUser}). The bundled {@code V1.1} migration creates
+     * {@code tenant_id} / {@code created_at}, and the {@code @Table} indexes below name them that
+     * way too — an implicit name only matches the migration when the persistence provider happens
+     * to apply a camelCase-to-underscore physical naming strategy, which the Holon JPA
+     * EntityManagerFactory does not. Relying on it made every audit insert target columns that do
+     * not exist, and because {@code AuditAspect} logs and swallows the failure, that was silent.
+     */
+    @Column(name = "tenant_id", nullable = false)
     private String tenantId;
 
     @Column(nullable = false)
@@ -98,7 +107,7 @@ public class AuditEntry {
     @Enumerated(EnumType.STRING)
     private AuditSeverity severity;
 
-    @Column(nullable = false)
+    @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
     /**

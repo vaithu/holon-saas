@@ -19,6 +19,12 @@ import java.util.Optional;
  *   activate → ACTIVE      (from SUSPENDED)
  *   remove   → REMOVED
  * </pre>
+ *
+ * <h2>Authorization invariants</h2>
+ * <p>Implementations enforce, in addition to {@code @RequiresPermission}: an actor may not
+ * {@link #activate}, {@link #suspend}, {@link #remove} or change the role of a membership whose
+ * role outranks the actor's own (self-targeting is not an exemption); and the sole OWNER of a
+ * tenant can never be suspended, removed or demoted.
  */
 public interface TenantUserService {
 

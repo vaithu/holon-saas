@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.security.apikey;
 
 import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import com.holonplatform.multitenant.security.TenantSecurityException;
 import com.holonplatform.multitenant.security.audit.CurrentActor;
 import com.holonplatform.multitenant.security.audit.IdentityAuditAction;
@@ -19,8 +20,11 @@ import java.util.Set;
  * Default {@link TenantApiKeyService}.
  *
  * <p>Every method validates the caller-supplied tenant id against the bound
- * {@link TenantContext}; this is a filter check, not an authorization check — callers should
- * still guard the management surface (for example with Spring Security) at the application layer.
+ * {@link TenantContext}. Mutating and listing management operations are additionally guarded by
+ * {@code @RequiresPermission({"API_KEY_MANAGE", "ADMIN"})} so a plain tenant member cannot mint,
+ * rotate, revoke or enumerate service credentials. Authentication and last-used tracking are
+ * deliberately left unguarded: they are executed by the request filter before/independently of a
+ * user permission context and must not depend on the permission service being active.
  */
 public class DefaultTenantApiKeyService implements TenantApiKeyService {
 
@@ -40,6 +44,7 @@ public class DefaultTenantApiKeyService implements TenantApiKeyService {
     }
 
     @Override
+    @RequiresPermission({"API_KEY_MANAGE", "ADMIN"})
     public ApiKeyCreated create(String tenantId, String name, String serviceAccount,
                                 Set<String> scopes, Instant expiresAt) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
@@ -71,6 +76,7 @@ public class DefaultTenantApiKeyService implements TenantApiKeyService {
     }
 
     @Override
+    @RequiresPermission({"API_KEY_MANAGE", "ADMIN"})
     public List<TenantApiKey> list(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);
@@ -78,6 +84,7 @@ public class DefaultTenantApiKeyService implements TenantApiKeyService {
     }
 
     @Override
+    @RequiresPermission({"API_KEY_MANAGE", "ADMIN"})
     public Optional<TenantApiKey> find(String tenantId, String prefix) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(prefix, "prefix must not be null");
@@ -86,6 +93,7 @@ public class DefaultTenantApiKeyService implements TenantApiKeyService {
     }
 
     @Override
+    @RequiresPermission({"API_KEY_MANAGE", "ADMIN"})
     public ApiKeyCreated rotate(String tenantId, String prefix) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(prefix, "prefix must not be null");
@@ -110,6 +118,7 @@ public class DefaultTenantApiKeyService implements TenantApiKeyService {
     }
 
     @Override
+    @RequiresPermission({"API_KEY_MANAGE", "ADMIN"})
     public boolean revoke(String tenantId, String prefix) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(prefix, "prefix must not be null");

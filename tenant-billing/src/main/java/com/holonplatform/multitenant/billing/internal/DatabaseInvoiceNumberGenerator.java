@@ -5,6 +5,7 @@ import com.holonplatform.multitenant.billing.InvoiceNumberSequence;
 import com.holonplatform.multitenant.billing.TenantBillingException;
 import com.holonplatform.multitenant.billing.invoicing.InvoiceNumberFormatter;
 import com.holonplatform.multitenant.billing.invoicing.InvoiceNumberGenerator;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 
 import java.time.Instant;
 import java.util.Objects;
@@ -23,6 +24,12 @@ import java.util.Optional;
  * <p>The counter row is created lazily; two concurrent first-time callers race on the insert and
  * the loser retries the read. No transaction is opened here — the caller's transaction (which
  * also writes the invoice) makes the increment and the invoice atomic.
+ *
+ * <p>Allocating a number is part of invoice issuance, so it carries
+ * {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})}: a caller that could allocate numbers
+ * without billing rights could consume the gap-free sequence. Callers that already hold the
+ * permission (or run inside {@link com.holonplatform.multitenant.permissions.SystemPermissionContext},
+ * such as the renewal and usage-reconciliation jobs) pass unchanged.
  */
 public class DatabaseInvoiceNumberGenerator implements InvoiceNumberGenerator {
 
@@ -41,6 +48,7 @@ public class DatabaseInvoiceNumberGenerator implements InvoiceNumberGenerator {
     }
 
     @Override
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public String nextInvoiceNumber(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);

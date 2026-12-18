@@ -8,6 +8,7 @@ import com.holonplatform.multitenant.billing.pricing.PlanPrice;
 import com.holonplatform.multitenant.billing.pricing.PlanPriceProvider;
 import com.holonplatform.multitenant.billing.proration.ProrationCalculator;
 import com.holonplatform.multitenant.billing.proration.ProrationResult;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -30,6 +31,12 @@ import java.util.function.Supplier;
  * Publishing a second event would duplicate that write path.
  *
  * <h2>Money is never guessed</h2>
+ * <h2>Authorization</h2>
+ * <p>Starting a trial and changing a plan are billing writes: both carry
+ * {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})}. Onboarding/bootstrap code that must
+ * start a trial with no authenticated principal enters
+ * {@link com.holonplatform.multitenant.permissions.SystemPermissionContext} explicitly.
+ *
  * <p>Proration requires a {@link PlanPriceProvider} and a price for both the old and new plan.
  * A missing price, a currency mismatch, or a subscription without a bounded period fails the
  * change before the subscription is touched. A downgrade produces a negative net amount, which
@@ -74,6 +81,7 @@ public class SubscriptionLifecycleService {
      * @return the stored subscription
      * @throws TenantBillingException if the tenant already has a subscription or the input is invalid
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription startTrial(String tenantId, TenantPlan plan, Instant now, Duration trialPeriod) {
         requireTenant(tenantId);
         Objects.requireNonNull(plan, "plan must not be null");
@@ -109,6 +117,7 @@ public class SubscriptionLifecycleService {
      * @throws TenantBillingException if there is no subscription, the plan cannot be changed, a
      *                               price is missing, periods are missing/ended, or currencies differ
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public PlanChangeResult changePlanWithProration(String tenantId, TenantPlan newPlan, Instant changeAt) {
         requireTenant(tenantId);
         Objects.requireNonNull(newPlan, "newPlan must not be null");

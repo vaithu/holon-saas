@@ -4,6 +4,12 @@ import com.holonplatform.multitenant.audit.AuditAction;
 import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditHashChain;
 import com.holonplatform.multitenant.audit.AuditIntegrityVerification;
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.TenantStatus;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -23,6 +29,17 @@ class DatabaseAuditIntegrityServiceTest {
 
     private final AuditEntryDatastoreHelper helper = mock(AuditEntryDatastoreHelper.class);
     private final DatabaseAuditIntegrityService service = new DatabaseAuditIntegrityService(helper);
+
+    @BeforeEach
+    void bindTenantContext() {
+        TenantContext.set(TenantDetails.builder(TENANT)
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+    }
+
+    @AfterEach
+    void clearTenantContext() {
+        TenantContext.clear();
+    }
 
     private static AuditEntry hashed(long id, String description, String previousHash) {
         AuditEntry entry = AuditEntry.builder(TENANT, AuditAction.LOGIN)

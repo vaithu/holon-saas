@@ -1,18 +1,22 @@
 package com.holonplatform.multitenant.demo.service;
 
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.util.List;
-
-import javax.sql.DataSource;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import com.holonplatform.multitenant.TenantContextTemplate;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
 import com.holonplatform.multitenant.data.config.TenantDataProperties;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityManagerFactory;
+import org.springframework.orm.jpa.SharedEntityManagerCreator;
 
 /**
  * F24 — the bounded pool registry, and what happens when a deployment has more tenants than
@@ -52,12 +56,22 @@ public class PoolRegistryReport {
 
     private final ObjectProvider<MeterRegistry> meters;
 
+    private final TransactionTemplate transactionTemplate;
+
+    private final EntityManager entityManager;
+
     public PoolRegistryReport(TenantDataProperties properties,
                               ObjectProvider<TenantDataSourceRegistry> registry,
-                              ObjectProvider<MeterRegistry> meters) {
-        this.properties = properties;
-        this.registry   = registry;
-        this.meters     = meters;
+                              ObjectProvider<MeterRegistry> meters,
+                              EntityManagerFactory entityManagerFactory,
+                              PlatformTransactionManager transactionManager) {
+        this.properties          = properties;
+        this.registry            = registry;
+        this.meters              = meters;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        // Shared EntityManager proxy: participates in the transaction opened by the template, so
+        // the query runs on the same connection a tenant request would use.
+        this.entityManager       = SharedEntityManagerCreator.createSharedEntityManager(entityManagerFactory);
     }
 
     /** The configured ceiling on simultaneously-open pools. */
@@ -92,8 +106,15 @@ public class PoolRegistryReport {
 
     /**
      * Uses a tenant's pool, creating it if it is not cached and marking it as recently used if
-     * it is. A connection is actually opened, so a pool that was evicted and silently failed to
-     * be re-creatable would surface here rather than look like a success.
+     * it is. A connection is actually opened and a trivial query executed, so a pool that was
+     * evicted and silently failed to be re-creatable would surface here rather than look like a
+     * success.
+     *
+     * <p>The probe runs as a JPA native query inside a transaction opened with the tenant bound,
+     * which makes the application's tenant-aware DataSource route it to the tenant's pool exactly
+     * as a real request would. The reported schema name comes from the same
+     * {@link SchemaNameResolver} the router uses — the connection itself is never opened directly
+     * here, so the module holds no raw JDBC data access.
      *
      * @return a short description of what happened, for display
      */
@@ -103,12 +124,23 @@ public class PoolRegistryReport {
             return tenantId + " → no registry available";
         }
         boolean wasCached = current.activeTenantIds().contains(tenantId);
-        DataSource dataSource = current.getDataSource(tenantId);
-        try (Connection connection = dataSource.getConnection()) {
-            String schema = connection.getSchema();
+        // Asking the registry for the pool is what creates it (and may evict another pool, which
+        // is the bounded behaviour this report is about).
+        current.getDataSource(tenantId);
+
+        // Only the tenant id matters for routing; the fabricated details object never leaves this
+        // method. Using the same resolver as the router keeps the reported schema honest.
+        TenantDetails routingDetails = TenantDetails.builder(tenantId).build();
+        String schema = SchemaNameResolver.withPrefixAndSuffix(
+                properties.getSchemaPrefix() == null ? "" : properties.getSchemaPrefix(),
+                properties.getSchemaSuffix() == null ? "" : properties.getSchemaSuffix())
+                .resolveSchema(tenantId);
+        try {
+            TenantContextTemplate.run(routingDetails, () -> transactionTemplate.executeWithoutResult(status ->
+                    entityManager.createNativeQuery("SELECT 1").getSingleResult()));
             return tenantId + " → " + (wasCached ? "reused cached pool" : "created new pool")
-                    + ", connected to schema " + (schema == null ? "(none)" : schema);
-        } catch (SQLException e) {
+                    + ", connected to schema " + schema;
+        } catch (RuntimeException e) {
             return tenantId + " → FAILED to connect: " + e.getMessage();
         }
     }

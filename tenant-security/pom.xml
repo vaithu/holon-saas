@@ -17,6 +17,17 @@
             <groupId>com.holon-platform.multi-tenancy</groupId>
             <artifactId>holon-multi-tenant-core</artifactId>
         </dependency>
+        <!--
+            Required (not optional): API-key management is guarded with the
+            @RequiresPermission annotation and session revocation listens for
+            TenantAccessChangeEvent, both owned by tenant-permissions. That module does not
+            depend on tenant-security (and nothing it depends on does), so this direction
+            cannot create a reactor cycle.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-permissions</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>

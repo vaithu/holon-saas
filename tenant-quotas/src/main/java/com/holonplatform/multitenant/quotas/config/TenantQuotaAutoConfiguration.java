@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.quotas.config;
 
+import com.holonplatform.multitenant.HolonSaasRepositoryFactory;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantDetailsRepository;
@@ -10,13 +11,14 @@ import com.holonplatform.multitenant.quotas.QuotaMetricsRecorder;
 import com.holonplatform.multitenant.quotas.QuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.QuotaUsageProvider;
 import com.holonplatform.multitenant.quotas.TenantQuotaService;
-import com.holonplatform.multitenant.quotas.internal.DataSourceQuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.internal.DefaultTenantQuotaService;
+import com.holonplatform.multitenant.quotas.internal.JpaQuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.internal.MicrometerQuotaMetricsRecorder;
 import com.holonplatform.multitenant.quotas.internal.QuotaAspect;
 import com.holonplatform.multitenant.quotas.internal.QuotaReconciliationJob;
 import com.holonplatform.multitenant.quotas.internal.QuotaReconciliationScheduler;
 import com.holonplatform.multitenant.quotas.internal.QuotaUsageStoreHealthIndicator;
+import com.holonplatform.multitenant.quotas.internal.TenantQuotaUsageRepository;
 import com.holonplatform.multitenant.quotas.internal.UserCountQuotaProvider;
 import com.holonplatform.multitenant.users.TenantUserService;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -34,7 +36,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-import javax.sql.DataSource;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -82,13 +83,13 @@ import java.util.function.Supplier;
  * </table>
  *
  * <h2>Shared, multi-instance-safe usage counters</h2>
- * <p>When a {@link DataSource} bean exists, a {@link DataSourceQuotaUsageCounterStore} is
+ * <p>When a JPA {@code EntityManagerFactory} bean exists, a {@link JpaQuotaUsageCounterStore} is
  * registered over the {@code tenant_quota_usage} table (created by
- * {@code V1.6__operations.sql}). Admissions then happen as a single conditional
- * {@code UPDATE} in the database, so two instances cannot both admit the last unit — the
- * per-JVM in-flight counter alone cannot prevent that. Without a {@code DataSource} the service
- * keeps the original single-instance behaviour. The counters are an admission ledger and can
- * drift; {@link QuotaReconciliationJob} resets them to the provider-derived counts.
+ * {@code V1.6__operations.sql}) using a Spring Data JPA repository. Admissions then happen as a
+ * single conditional {@code UPDATE} in the database, so two instances cannot both admit the last
+ * unit — the per-JVM in-flight counter alone cannot prevent that. Without JPA the service keeps
+ * the original single-instance behaviour. The counters are an admission ledger and can drift;
+ * {@link QuotaReconciliationJob} resets them to the provider-derived counts.
  *
  * <table>
  *   <caption>Reconciliation properties</caption>
@@ -126,6 +127,9 @@ import java.util.function.Supplier;
 @AutoConfigureAfter(name = {
         "com.holonplatform.multitenant.data.config.TenantDataAutoConfiguration",
         "com.holonplatform.multitenant.job.JobLockAutoConfiguration",
+        "com.holonplatform.jpa.spring.boot.JpaAutoConfiguration",
+        "org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration",
+        "org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration",
         "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration",
         "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
         "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
@@ -175,16 +179,24 @@ public class TenantQuotaAutoConfiguration {
     }
 
     /**
-     * Shared admission ledger. Registered as soon as a {@link DataSource} bean exists — the
-     * ledger is a single table in the database every instance already talks to, so this is the
-     * default multi-instance-safe configuration rather than an opt-in. Applications that want
-     * the old single-instance behaviour can declare their own {@link TenantQuotaService} bean.
+     * Shared admission ledger. Registered as soon as a JPA {@code EntityManagerFactory} bean
+     * exists — the ledger is a single table in the database every instance already talks to, so
+     * this is the default multi-instance-safe configuration rather than an opt-in. Applications
+     * that want the old single-instance behaviour can declare their own
+     * {@link QuotaUsageCounterStore} or {@link TenantQuotaService} bean.
+     *
+     * <p>The repository interface lives in an internal package outside any consuming
+     * application's own base package, so it is built explicitly through
+     * {@link HolonSaasRepositoryFactory} rather than discovered by repository scanning.
      */
     @Bean
     @ConditionalOnMissingBean(QuotaUsageCounterStore.class)
-    @ConditionalOnBean(DataSource.class)
-    public DataSourceQuotaUsageCounterStore quotaUsageCounterStore(DataSource dataSource) {
-        return new DataSourceQuotaUsageCounterStore(dataSource);
+    @ConditionalOnBean(EntityManagerFactory.class)
+    public JpaQuotaUsageCounterStore quotaUsageCounterStore(EntityManagerFactory entityManagerFactory,
+                                                            BeanFactory beanFactory) {
+        TenantQuotaUsageRepository repository = HolonSaasRepositoryFactory.create(
+                TenantQuotaUsageRepository.class, entityManagerFactory, beanFactory);
+        return new JpaQuotaUsageCounterStore(repository);
     }
 
     /**

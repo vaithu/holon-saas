@@ -1,11 +1,16 @@
 package com.holonplatform.multitenant.permissions.view.internal;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantContextTemplate;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantUserRoleResolver;
 import com.holonplatform.multitenant.permissions.internal.TenantCustomRoleEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantPermissionOverrideEntity;
 import com.holonplatform.multitenant.permissions.internal.TenantRoleManagementDatastoreHelper;
 import com.holonplatform.multitenant.permissions.view.SystemDefaultPermissionRegistry;
 import com.holonplatform.multitenant.permissions.view.ViewRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.cache.Cache;
 import org.springframework.cache.concurrent.ConcurrentMapCache;
@@ -23,6 +28,21 @@ import static org.mockito.Mockito.*;
 class DefaultTenantRoleManagementServiceCachingTest {
 
     private static final String TENANT_ID = "acme";
+
+    /**
+     * The service is tenant-scoped and refuses a caller-supplied tenant id when nothing is bound
+     * to the thread, so each test binds the tenant it works on. The one test that also touches a
+     * second tenant binds that one around the individual calls.
+     */
+    @BeforeEach
+    void bindTenant() {
+        TenantContext.set(TenantDetails.builder(TENANT_ID).build());
+    }
+
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
     private static final String ROLE = "SALESMAN";
     private static final String VIEW_ID = "customer-details";
     private static final String ACTION = "READ";
@@ -67,7 +87,8 @@ class DefaultTenantRoleManagementServiceCachingTest {
 
         // Warm the cache for two different (tenant, role) pairs.
         service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION);
-        service.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION);
+        TenantContextTemplate.run(TenantDetails.builder("umbrella").build(),
+                () -> service.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION));
 
         // Overriding acme/SALESMAN evicts only that entry.
         when(datastoreHelper.findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION))
@@ -75,7 +96,8 @@ class DefaultTenantRoleManagementServiceCachingTest {
         service.setActionOverride(TENANT_ID, ROLE, VIEW_ID, ACTION, true);
 
         assertThat(service.isActionPermitted(TENANT_ID, ROLE, VIEW_ID, ACTION)).isTrue();
-        assertThat(service.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION)).isFalse();
+        TenantContextTemplate.run(TenantDetails.builder("umbrella").build(),
+                () -> assertThat(service.isActionPermitted("umbrella", ROLE, VIEW_ID, ACTION)).isFalse());
 
         // acme/SALESMAN was re-evaluated (evicted); umbrella/SALESMAN stayed cached (1 lookup only).
         verify(datastoreHelper, times(2)).findOverride(TENANT_ID, ROLE, VIEW_ID, ACTION);

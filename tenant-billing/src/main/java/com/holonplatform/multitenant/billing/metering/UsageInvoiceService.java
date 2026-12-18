@@ -16,6 +16,7 @@ import com.holonplatform.multitenant.billing.pricing.UsagePriceProvider;
 import com.holonplatform.multitenant.billing.tax.TaxAmount;
 import com.holonplatform.multitenant.billing.tax.TaxCalculator;
 import com.holonplatform.multitenant.billing.tax.TaxRule;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,6 +53,12 @@ import java.util.function.Supplier;
  *       guarded bulk update; if fewer rows change than were aggregated, billing rolls back so
  *       the same usage can never be invoiced twice.</li>
  * </ul>
+ *
+ * <h2>Authorization</h2>
+ * <p>Issuing an invoice ({@link #issueInvoice}) is a billing write and carries
+ * {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})}. The scheduled
+ * {@code UsageReconciliationJob} has no human principal and runs its per-tenant work inside
+ * {@link com.holonplatform.multitenant.permissions.SystemPermissionContext}.</p>
  */
 public class UsageInvoiceService {
 
@@ -101,6 +108,7 @@ public class UsageInvoiceService {
      * @throws TenantBillingException if pricing is missing, currencies are mixed, or concurrent
      *                               billing was detected
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Optional<Invoice> issueInvoice(String tenantId, Instant periodStart, Instant periodEnd) {
         requireTenant(tenantId);
         Objects.requireNonNull(periodStart, "periodStart must not be null");

@@ -1,10 +1,6 @@
 package com.holonplatform.multitenant.demo.service;
 
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.util.List;
-
-import javax.sql.DataSource;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
@@ -78,19 +74,5 @@ public class DataStrategyReport {
     public List<String> pooledTenantIds() {
         TenantDataSourceRegistry current = registry.getIfAvailable();
         return current == null ? List.of() : current.activeTenantIds().stream().sorted().toList();
-    }
-
-    /**
-     * Asks the database itself which schema the connection landed in, rather than repeating the
-     * resolver's arithmetic. This is the only assertion that can distinguish a strategy that is
-     * configured from one that is working.
-     */
-    public String observedSchema(DataSource dataSource) {
-        try (Connection connection = dataSource.getConnection()) {
-            String schema = connection.getSchema();
-            return schema == null ? "(driver reports none)" : schema;
-        } catch (SQLException e) {
-            return "(failed: " + e.getMessage() + ")";
-        }
     }
 }

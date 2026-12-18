@@ -12,6 +12,7 @@ import com.holonplatform.multitenant.billing.WebhookEventStatus;
 import com.holonplatform.multitenant.billing.dunning.DunningService;
 import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.WebhookEventLogDatastoreHelper;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -161,7 +162,15 @@ public class PaymentWebhookService {
             // Bind the tenant BEFORE the transaction begins: the transaction acquires its
             // connection from the tenant-aware DataSource at begin time, so binding afterwards
             // would run against the wrong schema.
-            return TenantContextTemplate.call(tenant, () -> inTransaction(() -> processEvent(event, request)));
+            //
+            // The caller was authenticated by the provider's signature, not by a tenant user, so
+            // the billing/dunning writes below (markInvoicePaid, onPaymentSucceeded,
+            // onPaymentFailed, cancel) run in an explicit system permission scope — those
+            // methods are @RequiresPermission-guarded and there is no principal here. The scope
+            // covers only this one verified event and exits with it, so nothing outside the
+            // webhook path inherits the bypass.
+            return TenantContextTemplate.call(tenant, () -> SystemPermissionContext.callAsSystem(
+                    () -> inTransaction(() -> processEvent(event, request))));
         } catch (RuntimeException ex) {
             log.error("Failed to apply webhook event '{}' for tenant '{}': {}",
                     event.eventId(), event.tenantId(), ex.getMessage(), ex);

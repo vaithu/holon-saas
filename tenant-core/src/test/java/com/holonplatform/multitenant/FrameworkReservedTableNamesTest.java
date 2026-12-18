@@ -21,12 +21,14 @@ class FrameworkReservedTableNamesTest {
 				.containsAll(FrameworkReservedTableNames.LIFECYCLE_TABLES)
 				.containsAll(FrameworkReservedTableNames.BILLING_TABLES)
 				.containsAll(FrameworkReservedTableNames.OPERATIONS_TABLES)
+				.containsAll(FrameworkReservedTableNames.AUDIT_TABLES)
 				.hasSize(FrameworkReservedTableNames.BASELINE.size()
 						+ FrameworkReservedTableNames.MODULE_TABLES.size()
 						+ FrameworkReservedTableNames.IDENTITY_TABLES.size()
 						+ FrameworkReservedTableNames.LIFECYCLE_TABLES.size()
 						+ FrameworkReservedTableNames.BILLING_TABLES.size()
-						+ FrameworkReservedTableNames.OPERATIONS_TABLES.size());
+						+ FrameworkReservedTableNames.OPERATIONS_TABLES.size()
+						+ FrameworkReservedTableNames.AUDIT_TABLES.size());
 	}
 
 	@Test

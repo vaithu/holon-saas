@@ -8,6 +8,7 @@ import com.holonplatform.multitenant.audit.internal.AuditEntryDatastoreHelper;
 import com.holonplatform.multitenant.audit.internal.DatabaseTenantAuditService;
 import com.holonplatform.multitenant.exception.TenantMismatchException;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.annotation.Propagation;
@@ -32,6 +33,12 @@ class DatabaseTenantAuditServiceTest {
 
     private final AuditEntryDatastoreHelper helper = mock(AuditEntryDatastoreHelper.class);
     private final DatabaseTenantAuditService service = new DatabaseTenantAuditService(helper);
+
+    @BeforeEach
+    void bindTenantContext() {
+        TenantContext.set(TenantDetails.builder("acme")
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+    }
 
     @AfterEach
     void clearTenantContext() {

@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.settings.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.settings.TenantPlanSettingDefault;
 import com.holonplatform.multitenant.settings.TenantSetting;
@@ -9,6 +11,7 @@ import com.holonplatform.multitenant.settings.TenantSettingsService;
 import com.holonplatform.multitenant.settings.internal.DatabaseTenantSettingsService;
 import com.holonplatform.multitenant.settings.internal.TenantPlanSettingDefaultDatastoreHelper;
 import com.holonplatform.multitenant.settings.internal.TenantSettingOverrideDatastoreHelper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -37,6 +40,12 @@ class TenantSettingsAutoConfigurationTest {
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(TenantSettingsAutoConfiguration.class))
             .withUserConfiguration(DatastoreHelperConfig.class);
+
+    /** The service under test is tenant-scoped, so the tenant it acts on must be bound. */
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
 
     // ── Default bean registration ─────────────────────────────────────────────
 
@@ -79,6 +88,7 @@ class TenantSettingsAutoConfigurationTest {
     @DisplayName("auto-configured settings service returns global default for MAX_UPLOAD_MB")
     void autoConfig_service_returnsGlobalDefault() {
         contextRunner.run(ctx -> {
+            TenantContext.set(TenantDetails.builder("any-tenant").build());
             TenantSettingsService service = ctx.getBean(TenantSettingsService.class);
             assertThat(service.get("any-tenant", TenantSettingKeys.MAX_UPLOAD_MB))
                     .hasValue("10");
@@ -89,6 +99,7 @@ class TenantSettingsAutoConfigurationTest {
     @DisplayName("auto-configured settings service stores and retrieves tenant overrides")
     void autoConfig_service_storesAndRetrieves() {
         contextRunner.run(ctx -> {
+            TenantContext.set(TenantDetails.builder("acme").build());
             TenantSettingsService service = ctx.getBean(TenantSettingsService.class);
             service.set("acme", TenantSettingKeys.LOGO_URL, "https://logo.acme.com/logo.png");
             assertThat(service.get("acme", TenantSettingKeys.LOGO_URL))

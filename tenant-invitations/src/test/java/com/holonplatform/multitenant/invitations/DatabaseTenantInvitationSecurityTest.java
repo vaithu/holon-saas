@@ -37,6 +37,20 @@ class DatabaseTenantInvitationSecurityTest {
 
     private static final String TENANT = "acme";
 
+    /**
+     * Invitations are tenant-scoped: the service refuses a caller-supplied tenant id when nothing
+     * is bound, so a test starts with the tenant it acts on. The mismatch test binds another one.
+     */
+    @BeforeEach
+    void bindTenant() {
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+    }
+
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
+
     private final Map<String, UserInvitation> store = new ConcurrentHashMap<>();
     private final AtomicBoolean failNextAcceptedSave = new AtomicBoolean(false);
     private UserInvitationDatastoreHelper datastoreHelper;

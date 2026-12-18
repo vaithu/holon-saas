@@ -8,6 +8,7 @@ import com.holonplatform.multitenant.billing.TenantBillingService;
 import com.holonplatform.multitenant.billing.internal.DatastoreConstraintUtils;
 import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.PaymentProfileDatastoreHelper;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,6 +37,12 @@ import java.util.function.Supplier;
  *   <li>The charge idempotency key defaults to the invoice id, so retrying a charge for the same
  *       invoice reuses the provider-side key and cannot double-charge.</li>
  * </ul>
+ *
+ * <h2>Authorization</h2>
+ * <p>Registering a customer, attaching a payment method, charging an invoice and refunding are
+ * money-moving writes and carry {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})}. The
+ * renewal job and dunning retries charge with no human principal and therefore run inside
+ * {@link com.holonplatform.multitenant.permissions.SystemPermissionContext}.</p>
  *
  * <p>All tenant-scoped methods validate the caller-supplied tenant against the bound
  * {@link TenantContext}. The gateway dependency is optional: the service is constructed even
@@ -82,6 +89,7 @@ public class PaymentCollectionService {
      * @throws PaymentGatewayException  when no gateway is configured or the provider refuses
      * @throws TenantBillingException   on tenant mismatch or profile persistence failure
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public PaymentProfile registerCustomer(String tenantId, String email, String name) {
         requireTenant(tenantId);
         PaymentGateway gateway = requireGateway();
@@ -132,6 +140,7 @@ public class PaymentCollectionService {
      * @param expYear                   expiry year (0 when unknown)
      * @return the updated payment profile
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public PaymentProfile attachPaymentMethod(String tenantId, String providerPaymentMethodToken,
             PaymentMethodType type, String last4, int expMonth, int expYear) {
         requireTenant(tenantId);
@@ -184,6 +193,7 @@ public class PaymentCollectionService {
      * @param idempotencyKey provider idempotency key; when null/blank the invoice id is used
      * @return attempt result; never null
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public PaymentAttemptResult payInvoice(String tenantId, String invoiceId, String idempotencyKey) {
         requireTenant(tenantId);
         Objects.requireNonNull(invoiceId, "invoiceId must not be null");
@@ -289,6 +299,7 @@ public class PaymentCollectionService {
      * @param reason            optional reason
      * @return refund result; never null
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public RefundResult refund(String tenantId, String providerChargeRef, BigDecimal amount,
             String currency, String idempotencyKey, String reason) {
         requireTenant(tenantId);

@@ -8,6 +8,7 @@ import com.holonplatform.multitenant.billing.SubscriptionStatus;
 import com.holonplatform.multitenant.billing.TenantBillingException;
 import com.holonplatform.multitenant.billing.TenantBillingService;
 import com.holonplatform.multitenant.event.TenantPlanChangedEvent;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -42,6 +43,17 @@ import java.util.Optional;
  * {@link TenantPlanChangedEvent} — after the transaction commits, never before — so the module
  * that owns the tenant record can update it and evict its cache. Without that, a tenant would
  * be billed for one plan and authorized for another.
+ *
+ * <h2>Authorization</h2>
+ * <p>Every write method is guarded with {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})}
+ * (ADMIN/OWNER hold the wildcard {@code "*"} grant, so they pass). Reads stay tenant-scoped only:
+ * a member of the tenant may inspect its own subscription and invoices, but changing the plan,
+ * cancelling, expiring, renewing, deleting or settling an invoice requires a billing manager.
+ * Scheduled jobs and payment webhooks have no human principal and therefore execute these
+ * methods inside {@link com.holonplatform.multitenant.permissions.SystemPermissionContext}; the
+ * guard is not weakened for HTTP-facing callers. Enforcement relies on the {@code PermissionAspect}
+ * being registered (tenant-permissions auto-configuration) — without AOP the annotations are inert,
+ * exactly as for {@code tenant-settings}.</p>
  *
  * <h2>Invoices</h2>
  * <p>Invoice rows are append-only apart from the one legal in-place change, the transition to
@@ -96,6 +108,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription save(Subscription subscription) {
         Objects.requireNonNull(subscription, "subscription must not be null");
         String tenantId = subscription.tenantId();
@@ -140,6 +153,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription changePlan(String tenantId, TenantPlan newPlan) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(newPlan, "newPlan must not be null");
@@ -174,6 +188,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription cancel(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);
@@ -206,6 +221,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription expire(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);
@@ -235,6 +251,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription markPastDue(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);
@@ -263,6 +280,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription reactivate(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);
@@ -292,6 +310,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Subscription renewPeriod(String tenantId, Instant newPeriodStart, Instant newPeriodEnd) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(newPeriodStart, "newPeriodStart must not be null");
@@ -345,6 +364,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Invoice saveInvoice(Invoice invoice) {
         Objects.requireNonNull(invoice, "invoice must not be null");
         TenantContext.requireMatchingTenant(invoice.tenantId());
@@ -382,6 +402,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Invoice markInvoicePaid(String tenantId, String invoiceId, Instant paidAt) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(invoiceId, "invoiceId must not be null");
@@ -431,6 +452,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
      */
     @Override
     @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public void deleteAll(String tenantId) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         TenantContext.requireMatchingTenant(tenantId);

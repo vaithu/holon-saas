@@ -19,6 +19,7 @@ import com.holonplatform.multitenant.billing.tax.TaxCalculator;
 import com.holonplatform.multitenant.billing.tax.TaxRule;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -173,8 +174,15 @@ public class SubscriptionRenewalJob {
                 }
                 scanned++;
                 try {
+                    // A scheduled cascade has no authenticated principal, while every billing
+                    // write it drives (expire, saveInvoice, renewPeriod, dunning) is
+                    // @RequiresPermission-guarded. Each tenant's work therefore enters an
+                    // explicit system permission scope, nested inside the tenant binding and
+                    // exited with this tenant's unit of work — it never leaks to other tenants
+                    // or to the rest of the JVM.
                     TenantOutcome outcome = TenantContextTemplate.call(tenant,
-                            () -> inTransaction(() -> renewTenant(tenant.tenantId(), now)));
+                            () -> SystemPermissionContext.callAsSystem(
+                                    () -> inTransaction(() -> renewTenant(tenant.tenantId(), now))));
                     switch (outcome) {
                         case RENEWED -> renewed++;
                         case EXPIRED -> expired++;

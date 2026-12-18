@@ -1,6 +1,8 @@
 package com.holonplatform.multitenant.users.internal;
 
 import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.exception.TenantMismatchException;
 import com.holonplatform.multitenant.users.EmailVerificationException;
 import com.holonplatform.multitenant.users.EmailVerificationSender;
 import com.holonplatform.multitenant.users.EmailVerificationToken;
@@ -93,6 +95,7 @@ class DefaultEmailVerificationServiceTest {
 
         service = new DefaultEmailVerificationService(tokenHelper, userHelper, userService,
                 sender, Duration.ofHours(2));
+        TenantContext.set(TenantDetails.builder(TENANT).build());
     }
 
     @AfterEach
@@ -201,7 +204,10 @@ class DefaultEmailVerificationServiceTest {
                 .isInstanceOf(EmailVerificationException.class);
 
         String crossTenant = service.requestVerification(TENANT, EMAIL);
+        // A token issued for one workspace must not verify against another. The tenant guard now
+        // rejects that before the token is even read, which is the earlier and stronger of the
+        // two rejections this used to produce.
         assertThatThrownBy(() -> service.confirmVerification("other", crossTenant))
-                .isInstanceOf(EmailVerificationException.class);
+                .isInstanceOf(TenantMismatchException.class);
     }
 }

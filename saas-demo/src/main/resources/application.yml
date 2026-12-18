@@ -58,6 +58,16 @@ holon:
     security:
       isolation-enforced: true
       principal-fallback-enabled: true
+      # The platform operator (see PlatformAdmin) is a plain Spring Security User with NO tenant:
+      # TenantIsolationFilter fails closed for any authenticated request whose principal does not
+      # carry a tenant, so every /admin/** request would otherwise be answered with 403. These
+      # paths are exactly the platform-console routes; they are still gated by Spring Security
+      # `@RolesAllowed(PlatformAdmin.ROLE)` on every admin view. No tenant-scoped data is
+      # reachable from them: the operator has no tenant bound, so its queries land on the control
+      # plane, and TenantAdminService/TenantBillingService enforce PLATFORM_ADMIN themselves.
+      isolation-exempt-paths:
+        - /admin
+        - /admin/**
   saas:
     invitations:
       accept-base-url: http://localhost:8080/accept-invite

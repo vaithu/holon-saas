@@ -1,13 +1,20 @@
 package com.holonplatform.multitenant.demo.service;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.orm.jpa.SharedEntityManagerCreator;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.EntityManagerFactory;
 
 /**
  * F26 — what happens when provisioning a tenant fails halfway through.
@@ -33,6 +40,13 @@ import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
  * marked {@code DELETED}, which still counts as existing — so the retry in point 4 failed with
  * "tenant already exists" and the name was burned permanently, even though
  * {@code TenantOnboardingFailedEvent}'s own documentation promised the opposite.
+ *
+ * <h2>Why native DDL through JPA</h2>
+ * <p>The rig is schema-qualified DDL and DML against a schema Flyway has not migrated yet, so no
+ * entity or repository can express it. It is executed as native queries through the shared JPA
+ * {@link EntityManager} in a transaction opened in platform scope — the statements carry their
+ * own schema qualification, and platform scope keeps the connection on the bootstrap pool where
+ * the schema DDL is allowed. This removes the raw {@code JdbcTemplate} the probe used to hold.
  */
 @Service
 public class OnboardingFailureProbe {
@@ -42,13 +56,26 @@ public class OnboardingFailureProbe {
 
     private static final AtomicInteger SEQUENCE = new AtomicInteger();
 
+    /**
+     * Generated schema names are quoted identifiers, and a tenant id may legitimately contain
+     * dashes ({@code acme-corp} is a valid workspace id), so the pattern allows them. What it must
+     * reject is anything that could break out of the quoted identifier — quotes, whitespace,
+     * semicolons — which is the DDL interpolation vector this check closes.
+     */
+    private static final Pattern SAFE_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_-]*");
+
     private final TenantOnboardingService onboarding;
 
-    private final JdbcTemplate platformJdbc;
+    private final TransactionTemplate transactionTemplate;
 
-    public OnboardingFailureProbe(TenantOnboardingService onboarding, JdbcTemplate platformJdbc) {
-        this.onboarding   = onboarding;
-        this.platformJdbc = platformJdbc;
+    private final EntityManager entityManager;
+
+    public OnboardingFailureProbe(TenantOnboardingService onboarding,
+                                  EntityManagerFactory entityManagerFactory,
+                                  PlatformTransactionManager transactionManager) {
+        this.onboarding          = onboarding;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.entityManager       = SharedEntityManagerCreator.createSharedEntityManager(entityManagerFactory);
     }
 
     /**
@@ -108,8 +135,11 @@ public class OnboardingFailureProbe {
      * state a migration interrupted by a crash or a lost connection leaves behind.
      */
     private void rigFailedMigration(String schema) {
-        platformJdbc.execute("CREATE SCHEMA IF NOT EXISTS \"" + schema + "\"");
-        platformJdbc.execute("""
+        if (!SAFE_IDENTIFIER.matcher(schema).matches()) {
+            throw new IllegalArgumentException("Unsafe schema identifier: " + schema);
+        }
+        execute("CREATE SCHEMA IF NOT EXISTS \"" + schema + "\"");
+        execute("""
                 CREATE TABLE IF NOT EXISTS "%s"."flyway_schema_history" (
                     installed_rank INT          NOT NULL,
                     version        VARCHAR(50),
@@ -123,7 +153,7 @@ public class OnboardingFailureProbe {
                     success        BOOLEAN      NOT NULL,
                     CONSTRAINT "%s_pk" PRIMARY KEY (installed_rank)
                 )""".formatted(schema, schema.replace('-', '_')));
-        platformJdbc.update("""
+        execute("""
                 INSERT INTO "%s"."flyway_schema_history"
                     (installed_rank, version, description, type, script, checksum,
                      installed_by, execution_time, success)
@@ -138,7 +168,7 @@ public class OnboardingFailureProbe {
      */
     private void removeRig(String schema) {
         try {
-            platformJdbc.execute("DROP TABLE IF EXISTS \"" + schema + "\".\"flyway_schema_history\"");
+            execute("DROP TABLE IF EXISTS \"" + schema + "\".\"flyway_schema_history\"");
         } catch (RuntimeException alreadyGone) {
             // The framework now drops a schema it created when the tenant migration fails, so the
             // rigged history table is usually gone by the time cleanup runs. H2 refuses
@@ -146,5 +176,15 @@ public class OnboardingFailureProbe {
             // the scenario under test — the identifier release and the retry are.
             log.debug("Rig for schema '{}' was already removed: {}", schema, alreadyGone.getMessage());
         }
+    }
+
+    /**
+     * Executes one schema-qualified statement as a JPA native query in its own transaction, in
+     * platform scope so the connection always comes from the bootstrap pool regardless of any
+     * tenant bound to the thread.
+     */
+    private void execute(String sql) {
+        TenantContext.runInPlatformScope(() -> transactionTemplate.executeWithoutResult(
+                status -> entityManager.createNativeQuery(sql).executeUpdate()));
     }
 }

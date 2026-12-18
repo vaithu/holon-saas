@@ -118,14 +118,21 @@ public final class FrameworkReservedTableNames {
 			"tenant_quota_usage");
 
 	/**
+	 * Tables created by {@code V1.7__audit_chain_head.sql} — the per-tenant audit hash-chain
+	 * head that serialises audit writes so concurrent writers cannot fork the chain.
+	 */
+	public static final Set<String> AUDIT_TABLES = Set.of(
+			"tenant_audit_chain_head");
+
+	/**
 	 * The complete set of reserved tenant-schema table names — the union of {@link #BASELINE},
 	 * {@link #MODULE_TABLES}, {@link #IDENTITY_TABLES}, {@link #LIFECYCLE_TABLES},
-	 * {@link #BILLING_TABLES} and {@link #OPERATIONS_TABLES}. This is the set a new application
-	 * should check its own table names against.
+	 * {@link #BILLING_TABLES}, {@link #OPERATIONS_TABLES} and {@link #AUDIT_TABLES}. This is the
+	 * set a new application should check its own table names against.
 	 */
 	public static final Set<String> ALL = java.util.stream.Stream
 			.of(BASELINE, MODULE_TABLES, IDENTITY_TABLES, LIFECYCLE_TABLES, BILLING_TABLES,
-					OPERATIONS_TABLES)
+					OPERATIONS_TABLES, AUDIT_TABLES)
 			.flatMap(Set::stream)
 			.collect(java.util.stream.Collectors.toUnmodifiableSet());
 }

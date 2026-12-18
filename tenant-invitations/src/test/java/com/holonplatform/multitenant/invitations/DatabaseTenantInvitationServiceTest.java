@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.invitations;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.invitations.exception.InvitationAlreadyAcceptedException;
 import com.holonplatform.multitenant.invitations.exception.InvitationException;
 import com.holonplatform.multitenant.invitations.exception.InvitationExpiredException;
@@ -7,13 +9,22 @@ import com.holonplatform.multitenant.invitations.InvitationTokens;
 import com.holonplatform.multitenant.invitations.exception.InvitationNotFoundException;
 import com.holonplatform.multitenant.invitations.internal.DatabaseTenantInvitationService;
 import com.holonplatform.multitenant.invitations.internal.UserInvitationDatastoreHelper;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeEvent;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeType;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserService;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEvent;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,6 +37,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,6 +53,21 @@ import static org.mockito.Mockito.when;
  * exercised against the in-memory {@code DefaultTenantInvitationService}.
  */
 class DatabaseTenantInvitationServiceTest {
+
+    /**
+     * Invitations are tenant-scoped: the service refuses a caller-supplied tenant id when nothing
+     * is bound to the thread, so a test starts with the tenant it acts on. The two tests that
+     * deliberately drive two workspaces from one thread clear this and declare platform scope.
+     */
+    @BeforeEach
+    void bindTenant() {
+        TenantContext.set(TenantDetails.builder("acme").build());
+    }
+
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
 
     private Map<String, UserInvitation> store;
     private UserInvitationDatastoreHelper datastoreHelper;
@@ -117,6 +145,24 @@ class DatabaseTenantInvitationServiceTest {
         service = new DatabaseTenantInvitationService(
                 datastoreHelper, tenantUserService, eventPublisher, invitationSender,
                 "https://app.example.com/accept-invite");
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    /** Collects every {@link TenantAccessChangeEvent} published so far, ignoring other events. */
+    private List<TenantAccessChangeEvent> accessEvents() {
+        ArgumentCaptor<ApplicationEvent> captor = ArgumentCaptor.forClass(ApplicationEvent.class);
+        verify(eventPublisher, atLeast(0)).publishEvent(captor.capture());
+        return captor.getAllValues().stream()
+                .filter(TenantAccessChangeEvent.class::isInstance)
+                .map(TenantAccessChangeEvent.class::cast)
+                .toList();
     }
 
     // ── invite() ──────────────────────────────────────────────────────────────
@@ -220,10 +266,14 @@ class DatabaseTenantInvitationServiceTest {
 
         service.accept(invitation.token(), "Sup3rSecret!");
 
-        org.mockito.ArgumentCaptor<InvitationAcceptedEvent> captor =
-                org.mockito.ArgumentCaptor.forClass(InvitationAcceptedEvent.class);
-        verify(eventPublisher).publishEvent(captor.capture());
-        assertThat(captor.getValue().getRawPassword()).isEqualTo("Sup3rSecret!");
+        ArgumentCaptor<ApplicationEvent> captor = ArgumentCaptor.forClass(ApplicationEvent.class);
+        verify(eventPublisher, atLeastOnce()).publishEvent(captor.capture());
+        InvitationAcceptedEvent accepted = captor.getAllValues().stream()
+                .filter(InvitationAcceptedEvent.class::isInstance)
+                .map(InvitationAcceptedEvent.class::cast)
+                .findFirst()
+                .orElseThrow();
+        assertThat(accepted.getRawPassword()).isEqualTo("Sup3rSecret!");
     }
 
     @Test
@@ -290,11 +340,14 @@ class DatabaseTenantInvitationServiceTest {
     }
 
     @Test
-    @DisplayName("revoke is a silent no-op for the wrong tenant")
+    @DisplayName("revoke is a silent no-op for a token belonging to another tenant")
     void revoke_wrongTenant_noOp() {
         UserInvitation invitation = service.invite(
                 InvitationRequest.builder("acme", "user@example.com").build());
 
+        // Bind the tenant the caller claims to act for, so the tenant guard passes and it is the
+        // service's own "this token is not ours" check that makes the call a no-op.
+        TenantContext.set(TenantDetails.builder("other-tenant").build());
         service.revoke("other-tenant", invitation.token());
 
         assertThat(service.findByToken(invitation.token())).get()
@@ -353,11 +406,16 @@ class DatabaseTenantInvitationServiceTest {
     @Test
     @DisplayName("findPendingByTenant and findByEmail respect tenant isolation")
     void queries_respectTenantIsolation() {
-        service.invite(InvitationRequest.builder("acme", "user@example.com").build());
-        service.invite(InvitationRequest.builder("globex", "user@example.com").build());
+        // Two workspaces driven from one thread with no tenant of its own — exactly what platform
+        // scope declares, and what the tenant guard now requires to be declared.
+        TenantContext.clear();
+        TenantContext.runInPlatformScope(() -> {
+            service.invite(InvitationRequest.builder("acme", "user@example.com").build());
+            service.invite(InvitationRequest.builder("globex", "user@example.com").build());
 
-        assertThat(service.findPendingByTenant("acme")).hasSize(1);
-        assertThat(service.findPendingByTenant("globex")).hasSize(1);
+            assertThat(service.findPendingByTenant("acme")).hasSize(1);
+            assertThat(service.findPendingByTenant("globex")).hasSize(1);
+        });
     }
 
     // ── cleanupExpired() ──────────────────────────────────────────────────────
@@ -402,16 +460,144 @@ class DatabaseTenantInvitationServiceTest {
     @Test
     @DisplayName("deleteAll removes only the target tenant's invitations")
     void deleteAll_removesOnlyTargetTenant() {
-        UserInvitation acmeInv = service.invite(
+        TenantContext.clear();
+        TenantContext.runInPlatformScope(() -> {
+            UserInvitation acmeInv = service.invite(
+                    InvitationRequest.builder("acme", "user@example.com").build());
+            UserInvitation globexInv = service.invite(
+                    InvitationRequest.builder("globex", "user@example.com").build());
+
+            service.deleteAll("acme");
+
+            assertThat(service.findByToken(acmeInv.token())).isEmpty();
+            assertThat(service.findByToken(globexInv.token())).isPresent();
+            assertThat(service.findByToken(globexInv.token()).get().tokenHash())
+                    .isEqualTo(InvitationTokens.hash(globexInv.token()));
+        });
+    }
+
+    // ── Access-change audit events ────────────────────────────────────────────
+
+    @Test
+    @DisplayName("invite publishes INVITATION_CREATED using the email as subject (no user exists yet)")
+    void invite_publishesInvitationCreatedEvent() {
+        service.invite(InvitationRequest.builder("acme", "user@example.com")
+                .platformRole(TenantRole.ADMIN).build());
+
+        assertThat(accessEvents()).singleElement().satisfies(event -> {
+            assertThat(event.getTenantId()).isEqualTo("acme");
+            assertThat(event.getType()).isEqualTo(TenantAccessChangeType.INVITATION_CREATED);
+            assertThat(event.getSubject()).isEqualTo("user@example.com");
+            assertThat(event.getActor()).isEqualTo("system");
+            assertThat(event.getDetail()).contains("ADMIN");
+        });
+    }
+
+    @Test
+    @DisplayName("invite records the authenticated inviter as the event actor")
+    void invite_publishesEventWithAuthenticatedActor() {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("admin@example.com", "n/a", List.of()));
+        when(tenantUserService.findByEmail("acme", "admin@example.com"))
+                .thenReturn(Optional.of(TenantUser.builder("admin-1", "acme", "admin@example.com")
+                        .role(TenantRole.ADMIN).status(com.holonplatform.multitenant.users.TenantUserStatus.ACTIVE)
+                        .build()));
+
+        service.invite(InvitationRequest.builder("acme", "user@example.com")
+                .platformRole(TenantRole.MEMBER).build());
+
+        assertThat(accessEvents()).singleElement()
+                .extracting(TenantAccessChangeEvent::getActor).isEqualTo("admin@example.com");
+    }
+
+    @Test
+    @DisplayName("revoke publishes INVITATION_REVOKED using the invitee email as subject")
+    void revoke_publishesInvitationRevokedEvent() {
+        UserInvitation invitation = service.invite(
                 InvitationRequest.builder("acme", "user@example.com").build());
-        UserInvitation globexInv = service.invite(
-                InvitationRequest.builder("globex", "user@example.com").build());
 
-        service.deleteAll("acme");
+        service.revoke("acme", invitation.token());
 
-        assertThat(service.findByToken(acmeInv.token())).isEmpty();
-        assertThat(service.findByToken(globexInv.token())).isPresent();
-        assertThat(service.findByToken(globexInv.token()).get().tokenHash())
-                .isEqualTo(InvitationTokens.hash(globexInv.token()));
+        assertThat(accessEvents()).filteredOn(e ->
+                        e.getType() == TenantAccessChangeType.INVITATION_REVOKED)
+                .singleElement().satisfies(event -> {
+                    assertThat(event.getTenantId()).isEqualTo("acme");
+                    assertThat(event.getSubject()).isEqualTo("user@example.com");
+                    assertThat(event.getDetail()).contains("revoked");
+                });
+    }
+
+    @Test
+    @DisplayName("revoke of a non-pending invitation publishes nothing")
+    void revoke_noOp_doesNotPublish() {
+        service.revoke("acme", "unknown-token");
+
+        assertThat(accessEvents()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("accept publishes INVITATION_ACCEPTED keyed by the invitee email")
+    void accept_publishesInvitationAcceptedEvent() {
+        UserInvitation invitation = service.invite(
+                InvitationRequest.builder("acme", "user@example.com")
+                        .platformRole(TenantRole.MEMBER).build());
+
+        service.accept(invitation.token(), "S3cret!");
+
+        // The membership this created is announced by tenantUserService.acceptInvitation(...)
+        // as USER_ADDED; this event records only that the invitation was consumed. Emitting
+        // USER_ADDED here as well produced two "user added" entries per acceptance.
+        assertThat(accessEvents())
+                .filteredOn(e -> e.getType() == TenantAccessChangeType.INVITATION_ACCEPTED)
+                .singleElement().satisfies(event -> {
+                    assertThat(event.getTenantId()).isEqualTo("acme");
+                    assertThat(event.getSubject()).isEqualTo("user@example.com");
+                    assertThat(event.getDetail()).contains("MEMBER");
+                });
+    }
+
+    @Test
+    @DisplayName("accept publishes its access-change event only after the transaction commits")
+    void accept_publishesAccessEventAfterCommitOnly() {
+        UserInvitation invitation = service.invite(
+                InvitationRequest.builder("acme", "user@example.com").build());
+        TransactionSynchronizationManager.initSynchronization();
+
+        service.accept(invitation.token(), "S3cret!");
+        // The InvitationAcceptedEvent is published immediately (existing contract); the
+        // access-change audit event for the consumed invitation waits for the commit.
+        assertThat(accessEvents())
+                .filteredOn(e -> e.getType() == TenantAccessChangeType.INVITATION_ACCEPTED)
+                .isEmpty();
+
+        List<TransactionSynchronization> syncs =
+                TransactionSynchronizationManager.getSynchronizations();
+        syncs.forEach(TransactionSynchronization::afterCommit);
+
+        assertThat(accessEvents())
+                .filteredOn(e -> e.getType() == TenantAccessChangeType.INVITATION_ACCEPTED)
+                .singleElement()
+                .extracting(TenantAccessChangeEvent::getSubject)
+                .isEqualTo("user@example.com");
+    }
+
+    @Test
+    @DisplayName("a rolled-back accept publishes no access-change event")
+    void accept_rollback_doesNotPublishAccessEvent() {
+        UserInvitation invitation = service.invite(
+                InvitationRequest.builder("acme", "user@example.com").build());
+        TransactionSynchronizationManager.initSynchronization();
+
+        service.accept(invitation.token(), "S3cret!");
+        List<TransactionSynchronization> syncs =
+                TransactionSynchronizationManager.getSynchronizations();
+        syncs.forEach(sync ->
+                sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
+
+        // The invite-time event (published before the transaction) is unaffected; the
+        // accept-time event must not be published when the transaction rolls back.
+        assertThat(accessEvents())
+                .filteredOn(e -> e.getType() == TenantAccessChangeType.INVITATION_ACCEPTED)
+                .isEmpty();
     }
 }

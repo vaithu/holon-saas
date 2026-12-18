@@ -162,19 +162,37 @@ public final class TenantContext {
 	 *   <li>A tenant is bound and the id matches — returns normally.</li>
 	 *   <li>A tenant is bound and the id differs (or is {@code null}) — throws
 	 *       {@link com.holonplatform.multitenant.exception.TenantMismatchException}.</li>
-	 *   <li>No tenant is bound — returns normally. Platform and background code binds the context
-	 *       explicitly with {@link TenantContextTemplate}; there is nothing to compare against,
-	 *       and failing here would break legitimate platform-scope callers.</li>
+	 *   <li>No tenant is bound and the thread is inside
+	 *       {@link #runInPlatformScope(Runnable)} / {@link #callInPlatformScope(java.util.function.Supplier)}
+	 *       — returns normally: platform-scope callers (tenant registry, onboarding, cross-tenant
+	 *       administration, jobs listing tenants) intentionally act on a caller-supplied id with
+	 *       no tenant of their own bound.</li>
+	 *   <li>No tenant is bound and the thread is <em>not</em> in platform scope — throws
+	 *       {@link com.holonplatform.multitenant.exception.TenantContextException}. The old
+	 *       behaviour of returning normally here made this guard a no-op for any caller that had
+	 *       lost (or never had) a tenant context: they silently trusted whatever {@code tenantId}
+	 *       they passed. Failing closed is the only safe answer — background or platform code that
+	 *       legitimately has no tenant must say so explicitly with a platform scope or bind the
+	 *       tenant with {@link TenantContextTemplate}.</li>
 	 * </ul>
 	 *
 	 * @param tenantId the tenant id supplied by the caller
+	 * @throws com.holonplatform.multitenant.exception.TenantContextException when no tenant is
+	 *         bound and the current thread is not in platform scope
 	 * @throws com.holonplatform.multitenant.exception.TenantMismatchException if a tenant is bound
 	 *         and {@code tenantId} does not match it
 	 */
 	public static void requireMatchingTenant(String tenantId) {
 		String bound = peekTenantId();
 		if (bound == null) {
-			return;
+			if (isPlatformScope()) {
+				return;
+			}
+			throw new com.holonplatform.multitenant.exception.TenantContextException(
+					"No TenantDetails bound to the current thread and no platform scope active — "
+						+ "refusing to trust caller-supplied tenantId '" + tenantId + "'. Bind the tenant "
+						+ "(TenantContextTemplate) or declare platform scope "
+						+ "(TenantContext.callInPlatformScope/runInPlatformScope).");
 		}
 		if (tenantId == null || !bound.equals(tenantId)) {
 			throw new com.holonplatform.multitenant.exception.TenantMismatchException(tenantId, bound);

@@ -33,11 +33,20 @@ public class DefaultAuditErasureService implements AuditErasureService {
 
     private final AuditEntryDatastoreHelper datastoreHelper;
     private final TenantAuditService auditService;
+    /** Optional: clears the chain head on a full erasure so the next entry does not chain to a deleted row. */
+    private final AuditChainHeadStore chainHeadStore;
 
     public DefaultAuditErasureService(AuditEntryDatastoreHelper datastoreHelper,
                                       TenantAuditService auditService) {
+        this(datastoreHelper, auditService, null);
+    }
+
+    public DefaultAuditErasureService(AuditEntryDatastoreHelper datastoreHelper,
+                                      TenantAuditService auditService,
+                                      AuditChainHeadStore chainHeadStore) {
         this.datastoreHelper = Objects.requireNonNull(datastoreHelper, "datastoreHelper must not be null");
         this.auditService = Objects.requireNonNull(auditService, "auditService must not be null");
+        this.chainHeadStore = chainHeadStore;
     }
 
     @Override
@@ -84,6 +93,11 @@ public class DefaultAuditErasureService implements AuditErasureService {
         TenantContext.requireMatchingTenant(tenantId);
 
         long deleted = datastoreHelper.deleteByTenantId(tenantId);
+        if (chainHeadStore != null) {
+            // The chain itself is gone; a surviving head would link the next entry to a hash of
+            // a row that no longer exists.
+            chainHeadStore.resetHead(tenantId);
+        }
         // No marker here: eraseAll promises an empty log for the tenant (for example when the
         // tenant itself is being deleted); an entry written afterwards would contradict that.
         log.info("Erased all {} audit entries of tenant '{}'", deleted, tenantId);

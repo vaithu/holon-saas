@@ -163,9 +163,13 @@ class DefaultSignupServiceTest {
 			TenantContext.set(tenant);
 			try {
 				String userId = UUID.randomUUID().toString();
-				harness.tenantUserService.invite(tenantId, userId,
-						email, com.holonplatform.multitenant.users.TenantRole.OWNER);
-				harness.tenantUserService.activate(tenantId, userId);
+				// Provisioning-style setup, not an interactive actor: activate() now enforces the
+				// actor-rank rule, so seed the owner through an explicit system scope.
+				com.holonplatform.multitenant.permissions.SystemPermissionContext.runAsSystem(() -> {
+					harness.tenantUserService.invite(tenantId, userId,
+							email, com.holonplatform.multitenant.users.TenantRole.OWNER);
+					harness.tenantUserService.activate(tenantId, userId);
+				});
 			} finally {
 				TenantContext.clear();
 			}

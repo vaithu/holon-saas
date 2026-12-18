@@ -2,7 +2,6 @@ package com.holonplatform.multitenant.demo;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.sql.Connection;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
@@ -205,7 +204,7 @@ class SaasDemoInternalsTest {
         RecordingRegistry registry = new RecordingRegistry();
         DataSource routed = new TenantAwareDataSource(TenantSchemaStrategy.SHARED, registry);
 
-        TenantContextTemplate.run(workspace, () -> getConnectionQuietly(routed));
+        TenantContextTemplate.run(workspace, () -> askForSomethingOn(routed));
 
         assertThat(registry.lastRequested.get()).isNull();
     }
@@ -220,7 +219,7 @@ class SaasDemoInternalsTest {
             RecordingRegistry registry = new RecordingRegistry();
             DataSource routed = new TenantAwareDataSource(strategy, registry);
 
-            TenantContextTemplate.run(workspace, () -> getConnectionQuietly(routed));
+            TenantContextTemplate.run(workspace, () -> askForSomethingOn(routed));
 
             assertThat(registry.lastRequested.get())
                     .as("%s must route by tenant", strategy)
@@ -228,9 +227,15 @@ class SaasDemoInternalsTest {
         }
     }
 
-    private static void getConnectionQuietly(DataSource dataSource) {
-        try (Connection ignored = dataSource.getConnection()) {
-            // The connection itself is a mock; only the routing decision is under test.
+    /**
+     * Asks the router for anything that makes it pick a pool. {@code getLoginTimeout()} is used
+     * rather than {@code getConnection()} so the test never touches JDBC: every method on the
+     * router delegates through the same routing decision, and the answer itself is irrelevant
+     * here — only which tenant the registry was asked for.
+     */
+    private static void askForSomethingOn(DataSource dataSource) {
+        try {
+            dataSource.getLoginTimeout();
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -244,13 +249,8 @@ class SaasDemoInternalsTest {
         @Override
         public DataSource getDataSource(String tenantId) {
             lastRequested.set(tenantId);
-            DataSource dataSource = Mockito.mock(DataSource.class);
-            try {
-                Mockito.when(dataSource.getConnection()).thenReturn(Mockito.mock(Connection.class));
-            } catch (Exception e) {
-                throw new IllegalStateException(e);
-            }
-            return dataSource;
+            // A mock is enough: only the routing decision is under test, never a real query.
+            return Mockito.mock(DataSource.class);
         }
 
         @Override

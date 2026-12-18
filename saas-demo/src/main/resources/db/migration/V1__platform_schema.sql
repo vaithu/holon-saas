@@ -52,3 +52,19 @@ CREATE TABLE IF NOT EXISTS demo_account (
     created_at       TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant_id, email)
 );
+
+-- ------------------------------------------------------------
+-- Cluster-wide scheduled-job exclusion.
+--
+-- The framework's own jobs (quota reconciliation, stale-provisioning reaper) run
+-- with no tenant bound — they iterate over tenants — so the lock they take lives
+-- in the platform schema, not in any tenant's. The table is only read when
+-- holon.tenant.job-lock.type is JDBC or JPA; the default NOOP lock never touches
+-- it. Column names mirror com.holonplatform.multitenant.job.JobLockEntity.
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS job_locks (
+    lock_name   VARCHAR(255) NOT NULL PRIMARY KEY,
+    owner_id    VARCHAR(255) NOT NULL,
+    acquired_at TIMESTAMP    NOT NULL,
+    expires_at  TIMESTAMP    NOT NULL
+);

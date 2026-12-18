@@ -31,6 +31,13 @@
             <groupId>com.holon-platform.multi-tenancy</groupId>
             <artifactId>holon-multi-tenant-users</artifactId>
         </dependency>
+        <!-- SystemPermissionContext: the anonymous signup path must run its owner-existence
+             guard in the framework's explicit system scope instead of tripping the
+             @RequiresPermission aspect on TenantUserService#findByRole. -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-permissions</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.holon-platform.multi-tenancy</groupId>
             <artifactId>holon-multi-tenant-data</artifactId>
@@ -84,6 +91,13 @@
         <dependency>
             <groupId>org.mockito</groupId>
             <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Test-only: lets DefaultSignupServiceOwnerGuardTest wire the real PermissionAspect
+             (AspectJ pointcut processing) and prove the signup guard is not permission-denied. -->
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
             <scope>test</scope>
         </dependency>
         <!--

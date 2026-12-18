@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
 import com.holonplatform.multitenant.onboarding.exception.TenantAlreadyExistsException;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.signup.AccountCredentialsStore;
 import com.holonplatform.multitenant.signup.SignupException;
 import com.holonplatform.multitenant.signup.SignupRequest;
@@ -19,7 +20,6 @@ import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserException;
 import com.holonplatform.multitenant.users.TenantUserService;
-import com.holonplatform.multitenant.users.TenantUserStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -64,10 +64,12 @@ import java.util.regex.Pattern;
  *
  * <h2>Resuming a partially-failed signup</h2>
  * <p>Resuming is deliberately narrow: it is only allowed for an existing ACTIVE workspace that
- * has <strong>no active OWNER yet</strong> (i.e. onboarding completed but owner creation never
- * did). If any active owner exists, signup fails with "workspace already exists" — otherwise
- * anyone could pass an existing workspace id and be created as a new OWNER, taking the
- * workspace over. Existing active workspaces are never reopened by signup.
+ * has <strong>no OWNER membership other than REMOVED ones</strong> (i.e. onboarding completed
+ * but owner creation never did). If any OWNER exists with any other status — ACTIVE, INVITED or
+ * SUSPENDED — signup fails with "workspace already exists" — otherwise anyone could pass an
+ * existing workspace id and be created as a new OWNER, taking the workspace over (or, for a
+ * merely suspended owner, resurrecting access to it). Existing active workspaces are never
+ * reopened by signup.
  */
 public class DefaultSignupService implements SignupService {
 
@@ -160,10 +162,10 @@ public class DefaultSignupService implements SignupService {
 
     /**
      * Provisions a new tenant, or — if one with this exact ID already exists and is
-     * {@link TenantStatus#ACTIVE} <em>and has no active OWNER</em> — resumes an earlier,
-     * partially-failed signup attempt. A workspace that already has an active owner is never
-     * resumed (that would be a workspace takeover); signup fails with "workspace already
-     * exists".
+     * {@link TenantStatus#ACTIVE} <em>and has no non-removed OWNER membership</em> — resumes an
+     * earlier, partially-failed signup attempt. A workspace that already has an owner (in any
+     * status other than REMOVED) is never resumed (that would be a workspace takeover); signup
+     * fails with "workspace already exists".
      */
     private TenantDetails onboardOrResumeTenant(SignupRequest request, String tenantId, String email) {
         try {
@@ -183,23 +185,36 @@ public class DefaultSignupService implements SignupService {
                     .orElseThrow(() -> new SignupException(
                             "Workspace '" + tenantId + "' already exists", alreadyExists));
 
-            if (hasActiveOwner(existing)) {
+            if (hasExistingOwner(existing)) {
                 throw new SignupException("Workspace '" + tenantId + "' already exists", alreadyExists);
             }
-            log.info("Resuming signup for existing workspace '{}' (no active owner yet)", tenantId);
+            log.info("Resuming signup for existing workspace '{}' (no owner yet)", tenantId);
             return existing;
         }
     }
 
     /**
-     * Returns {@code true} if the workspace already has any ACTIVE member with role OWNER.
+     * Returns {@code true} if the workspace has any OWNER membership that is not REMOVED (ACTIVE,
+     * SUSPENDED or INVITED). {@code findByRole} already excludes REMOVED memberships, so any
+     * returned OWNER means the workspace has an owner and must not be resumed — a suspended owner
+     * still owns the workspace, and treating it as ownerless would let a signup caller take it
+     * over and gain OWNER without any proof of ownership.
+     *
+     * <p>The lookup runs inside {@link SystemPermissionContext}: signup is by definition
+     * anonymous, while {@code findByRole} is {@code @RequiresPermission}-guarded. Without the
+     * system scope the permission aspect throws {@code PermissionDeniedException}, surfacing a
+     * workspace collision as an HTTP 500 instead of the domain-level "workspace already exists".
+     * This is the framework's designated bootstrap mechanism; adding an unguarded public query to
+     * {@code TenantUserService} for this single internal check would widen the API with a
+     * permission-bypass read instead.
      */
-    private boolean hasActiveOwner(TenantDetails tenant) {
-        return TenantContextTemplate.call(tenant, () -> {
-            List<TenantUser> owners = tenantUserService.findByRole(
-                    tenant.tenantId(), TenantRole.OWNER, 0, 1000);
-            return owners.stream().anyMatch(user -> user.getStatus() == TenantUserStatus.ACTIVE);
-        });
+    private boolean hasExistingOwner(TenantDetails tenant) {
+        return Boolean.TRUE.equals(TenantContextTemplate.call(tenant, () ->
+                SystemPermissionContext.callAsSystem(() -> {
+                    List<TenantUser> owners = tenantUserService.findByRole(
+                            tenant.tenantId(), TenantRole.OWNER, 0, 1);
+                    return !owners.isEmpty();
+                })));
     }
 
     /**

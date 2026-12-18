@@ -8,8 +8,11 @@ import com.holonplatform.multitenant.billing.internal.DatabaseTenantBillingServi
 import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.SubscriptionDatastoreHelper;
 import com.holonplatform.multitenant.event.TenantPlanChangedEvent;
+import com.holonplatform.multitenant.exception.TenantContextException;
 import com.holonplatform.multitenant.exception.TenantMismatchException;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
@@ -39,6 +42,14 @@ class DatabaseTenantBillingServiceTest {
     private final ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
     private final DatabaseTenantBillingService service =
             new DatabaseTenantBillingService(subscriptions, invoices, publisher);
+
+    @BeforeEach
+    void bindTenant() {
+        // The service is tenant-scoped; every test runs with its own tenant bound, as an HTTP
+        // request or a job would.
+        TenantContext.set(TenantDetails.builder("acme")
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
+    }
 
     @AfterEach
     void cleanup() {
@@ -274,6 +285,8 @@ class DatabaseTenantBillingServiceTest {
     @Test
     @DisplayName("all lifecycle methods require an existing subscription")
     void lifecycleMethods_requireExistingSubscription() {
+        TenantContext.set(TenantDetails.builder("ghost")
+                .plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build());
         when(subscriptions.findByTenantId("ghost")).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> service.changePlan("ghost", TenantPlan.STARTER))
@@ -517,5 +530,54 @@ class DatabaseTenantBillingServiceTest {
                 .isInstanceOf(TenantMismatchException.class);
 
         verifyNoInteractions(subscriptions, invoices);
+    }
+
+    @Test
+    @DisplayName("with no tenant bound and no platform scope the service fails closed")
+    void tenantScopedMethods_failClosedWithoutTenantContext() {
+        TenantContext.clear();
+
+        assertThatThrownBy(() -> service.findByTenant("acme"))
+                .isInstanceOf(TenantContextException.class);
+        assertThatThrownBy(() -> service.changePlan("acme", TenantPlan.STARTER))
+                .isInstanceOf(TenantContextException.class);
+        assertThatThrownBy(() -> service.markInvoicePaid("acme", "inv-1", Instant.now()))
+                .isInstanceOf(TenantContextException.class);
+        assertThatThrownBy(() -> service.deleteAll("acme"))
+                .isInstanceOf(TenantContextException.class);
+        verifyNoInteractions(subscriptions, invoices);
+    }
+
+    @Test
+    @DisplayName("platform-scope callers keep working with no tenant bound")
+    void tenantScopedMethods_workInsidePlatformScope() {
+        TenantContext.clear();
+        when(subscriptions.findByTenantId("acme")).thenReturn(Optional.empty());
+
+        assertThat(TenantContext.callInPlatformScope(() -> service.findByTenant("acme"))).isEmpty();
+    }
+
+    @Test
+    @DisplayName("every write method carries @RequiresPermission({BILLING_MANAGE, ADMIN})")
+    void writeMethods_arePermissionGated() throws NoSuchMethodException {
+        assertWriteGated("save", Subscription.class);
+        assertWriteGated("changePlan", String.class, TenantPlan.class);
+        assertWriteGated("cancel", String.class);
+        assertWriteGated("expire", String.class);
+        assertWriteGated("markPastDue", String.class);
+        assertWriteGated("reactivate", String.class);
+        assertWriteGated("renewPeriod", String.class, Instant.class, Instant.class);
+        assertWriteGated("saveInvoice", Invoice.class);
+        assertWriteGated("markInvoicePaid", String.class, String.class, Instant.class);
+        assertWriteGated("deleteAll", String.class);
+    }
+
+    private static void assertWriteGated(String name, Class<?>... parameters) throws NoSuchMethodException {
+        RequiresPermission annotation = DatabaseTenantBillingService.class
+                .getMethod(name, parameters).getAnnotation(RequiresPermission.class);
+        assertThat(annotation)
+                .as("write method '%s' must be @RequiresPermission-gated", name)
+                .isNotNull();
+        assertThat(annotation.value()).containsExactlyInAnyOrder("BILLING_MANAGE", "ADMIN");
     }
 }

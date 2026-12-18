@@ -29,10 +29,13 @@ import java.util.HexFormat;
  * every supported dialect.
  *
  * <h2>Concurrency</h2>
- * <p>The chain is per tenant. Two instances writing concurrently can both read the same head
- * and produce a branch; the verifier reports the second entry as a broken link (a fork is
- * indistinguishable from tampering, and fail-closed reporting is the safer interpretation).
- * Serialise audit writes in a multi-instance deployment if a single linear chain is required.
+ * <p>The chain is per tenant. Reading a head and inserting without coordination lets two
+ * concurrent writers read the same predecessor and fork the chain, which the verifier reports as
+ * a broken link (a fork is indistinguishable from tampering). {@code DatabaseTenantAuditService}
+ * therefore serialises writes through a per-tenant chain head row
+ * ({@code tenant_audit_chain_head}): the writer locks the head ({@code SELECT ... FOR UPDATE}),
+ * computes the entry hash from it, inserts the entry and advances the head, all in the same
+ * transaction.
  *
  * @since 1.1.0
  */

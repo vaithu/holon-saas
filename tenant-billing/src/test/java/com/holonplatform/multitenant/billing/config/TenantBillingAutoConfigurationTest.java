@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing.config;
 
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.billing.Invoice;
 import com.holonplatform.multitenant.billing.Subscription;
@@ -79,12 +81,19 @@ class TenantBillingAutoConfigurationTest {
     void autoConfig_service_isFunctional() {
         contextRunner.run(ctx -> {
             TenantBillingService service = ctx.getBean(TenantBillingService.class);
-            service.save(Subscription.builder("acme")
-                    .plan(TenantPlan.STARTER)
-                    .status(SubscriptionStatus.ACTIVE)
-                    .periodStart(Instant.now())
-                    .build());
-            assertThat(service.findByTenant("acme")).isPresent();
+            // Billing is tenant-scoped and fails closed without a bound tenant; bind one as a
+            // request (or job) would.
+            TenantContext.set(TenantDetails.builder("acme").plan(TenantPlan.STARTER).build());
+            try {
+                service.save(Subscription.builder("acme")
+                        .plan(TenantPlan.STARTER)
+                        .status(SubscriptionStatus.ACTIVE)
+                        .periodStart(Instant.now())
+                        .build());
+                assertThat(service.findByTenant("acme")).isPresent();
+            } finally {
+                TenantContext.clear();
+            }
         });
     }
 

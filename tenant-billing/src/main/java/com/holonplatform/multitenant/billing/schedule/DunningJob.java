@@ -7,6 +7,7 @@ import com.holonplatform.multitenant.billing.DunningRecord;
 import com.holonplatform.multitenant.billing.dunning.DunningService;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -104,8 +105,13 @@ public class DunningJob {
                 }
                 scanned++;
                 try {
+                    // The scheduled dunning run has no human principal; processDueForTenant (and
+                    // the billing/dunning writes it drives: retry charge, markPastDue, expire,
+                    // reactivate) is @RequiresPermission-guarded, so each tenant's work enters an
+                    // explicit system permission scope that exits with its transaction.
                     List<DunningRecord> changed = TenantContextTemplate.call(tenant,
-                            () -> inTransaction(() -> dunningService.processDueForTenant(tenant.tenantId(), now)));
+                            () -> SystemPermissionContext.callAsSystem(
+                                    () -> inTransaction(() -> dunningService.processDueForTenant(tenant.tenantId(), now))));
                     processed += changed.size();
                 } catch (RuntimeException ex) {
                     failures++;

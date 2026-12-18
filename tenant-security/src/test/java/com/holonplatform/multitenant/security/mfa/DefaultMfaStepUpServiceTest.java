@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.security.mfa;
 
 import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.security.testing.MutableClock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,7 +29,9 @@ class DefaultMfaStepUpServiceTest {
 
     @BeforeEach
     void setUp() {
-        TenantContext.clear();
+        // MFA enrolment is tenant-scoped and refuses a caller-supplied tenant id when nothing is
+        // bound, so the default state is the tenant the test enrols in.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
         clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
         InMemoryTenantMfaStore store = new InMemoryTenantMfaStore();
         mfaService = new DefaultTenantMfaService(store, clock, null,

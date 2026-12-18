@@ -5,7 +5,11 @@ import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditExportFormat;
 import com.holonplatform.multitenant.audit.AuditHashChain;
 import com.holonplatform.multitenant.audit.AuditSeverity;
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.audit.TenantAuditService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -24,6 +28,20 @@ class DefaultAuditExportServiceTest {
     private static final String TENANT = "acme";
 
     private final TenantAuditService auditService = mock(TenantAuditService.class);
+
+    /**
+     * The export path is tenant-scoped and refuses a caller-supplied tenant id when nothing is
+     * bound to the thread, so each test binds the tenant it exports.
+     */
+    @BeforeEach
+    void bindTenant() {
+        TenantContext.set(TenantDetails.builder(TENANT).build());
+    }
+
+    @AfterEach
+    void clearTenant() {
+        TenantContext.clear();
+    }
 
     private static AuditEntry entry(long id, String description) {
         AuditEntry entry = AuditEntry.builder(TENANT, AuditAction.DATA_EXPORTED)

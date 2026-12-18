@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.exception.TenantContextException;
 import com.holonplatform.multitenant.exception.TenantMismatchException;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import com.holonplatform.multitenant.settings.internal.DatabaseTenantSettingsService;
@@ -35,6 +36,11 @@ class DatabaseTenantSettingsServiceTest {
         overrideHelper = mock(TenantSettingOverrideDatastoreHelper.class);
         planDefaultHelper = mock(TenantPlanSettingDefaultDatastoreHelper.class);
         service = new DatabaseTenantSettingsService(overrideHelper, planDefaultHelper);
+        // Every tenant-scoped method now refuses a caller-supplied tenant id when nothing is
+        // bound, so the default state of a test is the tenant it acts on. Tests that need a
+        // different (or no) binding set it themselves.
+        TenantContext.set(TenantDetails.builder("acme").plan(TenantPlan.PROFESSIONAL)
+                .status(TenantStatus.ACTIVE).build());
     }
 
     @AfterEach
@@ -95,11 +101,16 @@ class DatabaseTenantSettingsServiceTest {
     }
 
     @Test
-    @DisplayName("two-argument get without a bound tenant falls back to the global default")
-    void twoArgGetWithoutContextUsesGlobalDefault() {
-        when(overrideHelper.findByTenantIdAndKey("acme", CUSTOM.key())).thenReturn(Optional.empty());
-        assertThat(service.get("acme", CUSTOM)).contains("USD");
+    @DisplayName("two-argument get without a bound tenant fails closed")
+    void twoArgGetWithoutContextFailsClosed() {
+        TenantContext.clear();
+        // It used to fall back to the global default here, which meant a caller that had lost its
+        // tenant context silently read settings through a caller-supplied id. The guard now
+        // refuses before any data is touched.
+        assertThatThrownBy(() -> service.get("acme", CUSTOM))
+                .isInstanceOf(TenantContextException.class);
         verifyNoInteractions(planDefaultHelper);
+        verifyNoInteractions(overrideHelper);
     }
 
     @Test

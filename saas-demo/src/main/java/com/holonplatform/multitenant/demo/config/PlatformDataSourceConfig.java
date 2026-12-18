@@ -6,29 +6,30 @@ import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 /**
- * Supplies a second, deliberately <strong>not</strong> tenant-aware {@link DataSource} that
- * always lands on the database's default schema.
+ * Supplies a second, deliberately <strong>not</strong> tenant-aware {@link DataSource} to Flyway
+ * so the platform schema is always migrated in the database's default schema.
  *
  * <h2>Why a separate DataSource is needed</h2>
  * <p>{@code tenant-data} registers {@code TenantAwareDataSource} as the {@code @Primary}
- * DataSource. It routes every connection to {@code tenant_<id>} whenever a tenant is bound to
- * the {@code TenantContext}, and only falls back to the default schema when no tenant is bound.
+ * DataSource. It routes every connection to {@code tenant_<id>} whenever a tenant is bound to the
+ * {@code TenantContext}, and only falls back to the default schema when no tenant is bound (or
+ * platform scope is active).
  *
- * <p>That is exactly right for tenant-owned data, but wrong for the two things that are
- * inherently tenant-less:
- * <ul>
- *   <li>the platform tables ({@code tenant}, {@code demo_account}, ...), and</li>
- *   <li>the Flyway migration that creates them.</li>
- * </ul>
+ * <p>That is exactly right for tenant-owned data, but wrong for the platform migration, which
+ * must run once against the default schema before anything can read or write a platform table.
+ * Pinning Flyway to its own DataSource removes that class of bug; Spring Boot's own Flyway
+ * auto-configuration is disabled ({@code spring.flyway.enabled=false}) because it would bind to
+ * the {@code @Primary} tenant-aware DataSource instead of this one.
  *
- * <p>Routing those through the primary DataSource would make their location depend on whatever
- * tenant happened to be bound on the calling thread &mdash; so, for example, reading credentials
- * while a tenant is bound would look for {@code demo_account} inside that tenant's schema and
- * fail. Pinning them to their own DataSource removes that entire class of bug.
+ * <h2>Platform-table access is JPA, not JDBC</h2>
+ * <p>{@code tenant}, {@code demo_account} and the other platform tables are read and written
+ * through JPA (see {@code PlatformAccountStore}, which wraps its repository calls in
+ * {@code TenantContext.callInPlatformScope} so the routing lands in the default schema). This
+ * class therefore only configures Flyway; it exposes no {@code JdbcTemplate} or other JDBC data
+ * access, and its DataSource is deliberately not a bean (see below).
  *
  * <h2>Why the platform DataSource is not a bean</h2>
  * <p>It is created as a plain object rather than being exposed as a {@code @Bean}. Holon's JPA
@@ -71,20 +72,5 @@ public class PlatformDataSourceConfig {
                 .locations("classpath:db/migration")
                 .baselineOnMigrate(true)
                 .load();
-    }
-
-    /**
-     * @param platformFlyway declared only to force the platform migration to complete before
-     *                       any component can execute a statement through this template
-     */
-    @Bean
-    public JdbcTemplate platformJdbcTemplate(
-            Flyway platformFlyway,
-            @Value("${spring.datasource.url}") String url,
-            @Value("${spring.datasource.username:sa}") String username,
-            @Value("${spring.datasource.password:}") String password,
-            @Value("${spring.datasource.driver-class-name:org.h2.Driver}") String driverClassName) {
-
-        return new JdbcTemplate(createPlatformDataSource(url, username, password, driverClassName));
     }
 }

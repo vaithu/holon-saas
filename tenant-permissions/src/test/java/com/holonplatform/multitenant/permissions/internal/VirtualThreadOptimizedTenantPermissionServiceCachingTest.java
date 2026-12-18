@@ -153,8 +153,11 @@ class VirtualThreadOptimizedTenantPermissionServiceCachingTest {
         authenticateAs("umbrella", "bob@umbrella.com");
         service.currentUserHasPermission("X");
 
-        TenantContext.clear();
+        // clearPermissions(tenantId) is tenant-scoped and refuses a caller-supplied id when
+        // nothing is bound, so bind the tenant being cleared for the duration of the call.
+        TenantContext.set(TenantDetails.builder("acme").build());
         service.clearPermissions("acme");
+        TenantContext.clear();
 
         authenticateAs("acme", "alice@acme.com");
         service.currentUserHasPermission("X");

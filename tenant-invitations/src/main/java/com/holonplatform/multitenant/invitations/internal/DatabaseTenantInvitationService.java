@@ -14,6 +14,9 @@ import com.holonplatform.multitenant.invitations.exception.InvitationExpiredExce
 import com.holonplatform.multitenant.invitations.exception.InvitationNotFoundException;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
+import com.holonplatform.multitenant.permissions.audit.AuditActors;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeEvent;
+import com.holonplatform.multitenant.permissions.audit.TenantAccessChangeType;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
 import com.holonplatform.multitenant.users.TenantUserService;
@@ -28,6 +31,8 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -134,6 +139,11 @@ public class DatabaseTenantInvitationService implements TenantInvitationService 
         log.info("Invitation created for '{}' in tenant '{}' (expires: {})",
                 request.email(), request.tenantId(), persisted.expiresAt());
 
+        // No TenantUser exists yet, so the invitee's email is the audit subject — and the event is
+        // an invitation event, not a membership change: nothing has been granted yet.
+        publishAccessChange(request.tenantId(), TenantAccessChangeType.INVITATION_CREATED, request.email(),
+                "Invited as " + request.platformRole() + " (invitation pending)");
+
         UserInvitation issued = persisted.withRawToken(rawToken);
         sendInvitation(issued, rawToken);
         return issued;
@@ -187,6 +197,11 @@ public class DatabaseTenantInvitationService implements TenantInvitationService 
                 invitation.tenantId(), userId, invitation.email(), invitation.platformRole(), userAttributes);
 
         log.info("Invitation accepted: user '{}' joined tenant '{}'", invitation.email(), invitation.tenantId());
+        // This records the invitation being consumed. The membership it created is announced
+        // separately by tenantUserService.acceptInvitation(...) as USER_ADDED; emitting USER_ADDED
+        // here as well produced two "user added" audit entries per acceptance.
+        publishAccessChange(invitation.tenantId(), TenantAccessChangeType.INVITATION_ACCEPTED,
+                invitation.email(), "Accepted invitation as " + invitation.platformRole());
         eventPublisher.publishEvent(new InvitationAcceptedEvent(this, acceptedInv, active, rawPassword));
         return active;
     }
@@ -207,6 +222,12 @@ public class DatabaseTenantInvitationService implements TenantInvitationService 
             if (inv.tenantId().equals(tenantId) && inv.status() == InvitationStatus.PENDING) {
                 datastoreHelper.save(inv.withStatus(InvitationStatus.REVOKED));
                 log.info("Invitation revoked for '{}' in tenant '{}'", inv.email(), tenantId);
+                // Revocation withdraws a pending invite; no TenantUser exists yet, so the
+                // subject is the invitee's email. It must not be USER_REMOVED: the session
+                // revocation listener reacts to that by revoking sessions for the subject, and
+                // there is no member — let alone a live session — behind an invitation.
+                publishAccessChange(tenantId, TenantAccessChangeType.INVITATION_REVOKED, inv.email(),
+                        "Invitation revoked");
             }
         }
     }
@@ -339,6 +360,40 @@ public class DatabaseTenantInvitationService implements TenantInvitationService 
         } else {
             log.warn("No InvitationSender bean found — invitation created for '{}' in tenant '{}' "
                     + "but no email was sent.", issued.email(), issued.tenantId());
+        }
+    }
+
+    /**
+     * Publishes a membership access-change event for audit listeners. When a transaction is
+     * active the event is registered for {@code afterCommit}, so a rolled-back mutation leaves no
+     * audit trail; otherwise it is published immediately. Best-effort: a listener failure must
+     * not roll back an operation that already succeeded.
+     */
+    private void publishAccessChange(String tenantId, TenantAccessChangeType type,
+                                     String subject, String detail) {
+        if (eventPublisher == null) {
+            return;
+        }
+        // Resolve the actor at mutation time: the after-commit callback can run after the
+        // request's authentication has already been cleared from the security context.
+        String actor = AuditActors.currentActor();
+        Runnable publish = () -> {
+            try {
+                eventPublisher.publishEvent(new TenantAccessChangeEvent(
+                        this, tenantId, type, subject, detail, actor));
+            } catch (RuntimeException e) {
+                log.warn("Failed to publish access-change event {} for tenant '{}'", type, tenantId, e);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    publish.run();
+                }
+            });
+        } else {
+            publish.run();
         }
     }
 

@@ -8,11 +8,13 @@ package com.holonplatform.multitenant.audit;
  * an on-call engineer, post to a chat channel or forward to a SIEM register their own bean of
  * this type and the default backs off.
  *
- * <h2>Failure isolation</h2>
- * <p>A notifier is called after the audit row has been saved, inside the caller's transaction.
- * An exception it throws is caught and logged by the audit service: the entry is the durable
- * record and must not be rolled back because a pager endpoint is unreachable. Implementations
- * that need retry semantics should enqueue and retry on their own side.
+ * <h2>When it is called</h2>
+ * <p>A notifier is called after the transaction that wrote the audit entry has committed (or
+ * immediately when no transaction is active), so an entry whose transaction rolls back never
+ * pages. An exception it throws is caught and logged by the audit service: the entry is already
+ * committed and is the durable record, and must not surface as a failure of the operation it was
+ * supposed to alert about. Implementations that need retry semantics should enqueue and retry on
+ * their own side.
  *
  * @since 1.1.0
  */

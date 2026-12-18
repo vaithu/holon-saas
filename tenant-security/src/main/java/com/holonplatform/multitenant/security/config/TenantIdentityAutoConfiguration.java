@@ -27,6 +27,7 @@ import com.holonplatform.multitenant.security.mfa.TenantMfaStore;
 import com.holonplatform.multitenant.security.mfa.internal.TenantMfaDatastoreHelper;
 import com.holonplatform.multitenant.security.session.DatastoreTenantSessionRegistry;
 import com.holonplatform.multitenant.security.session.InMemoryTenantSessionRegistry;
+import com.holonplatform.multitenant.security.session.TenantAccessChangeSessionRevocationListener;
 import com.holonplatform.multitenant.security.session.TenantSessionPolicy;
 import com.holonplatform.multitenant.security.session.internal.TenantSessionDatastoreHelper;
 import com.holonplatform.multitenant.security.session.TenantSessionRegistry;
@@ -68,8 +69,10 @@ import java.time.Clock;
  *       tenant-audit module is present.</li>
  *   <li>{@link TenantApiKeyStore}, {@link TenantApiKeyService} and the
  *       {@code tenantApiKeyAuthenticationFilterRegistration} filter (order {@code -80})</li>
- *   <li>{@link TenantSessionRegistry}, {@link TenantSessionRevocationHooks} and the
- *       {@code tenantSessionValidationFilterRegistration} filter (order {@code -70})</li>
+ *   <li>{@link TenantSessionRegistry}, {@link TenantSessionRevocationHooks}, the
+ *       {@link TenantAccessChangeSessionRevocationListener} (which wires membership-change
+ *       events to revocation) and the {@code tenantSessionValidationFilterRegistration} filter
+ *       (order {@code -70})</li>
  *   <li>{@link TenantMfaStore}, {@link TenantMfaService} and {@link MfaStepUpService} (all gated
  *       by {@code holon.tenant.identity.mfa.enabled}, default true)</li>
  *   <li>{@link TenantIdentityProviderRegistry} and {@link TenantIdentityProviderService} (SSO
@@ -187,6 +190,17 @@ public class TenantIdentityAutoConfiguration {
     public TenantSessionRevocationHooks tenantSessionRevocationHooks(
             TenantSessionRegistry registry, IdentityAuditPublisher auditPublisher) {
         return new TenantSessionRevocationHooks(registry, auditPublisher);
+    }
+
+    /**
+     * Closes the loop between tenant-users' {@code TenantAccessChangeEvent} and session
+     * revocation so suspending, removing or re-roling a user ends their live sessions.
+     */
+    @Bean
+    @ConditionalOnMissingBean(TenantAccessChangeSessionRevocationListener.class)
+    public TenantAccessChangeSessionRevocationListener tenantAccessChangeSessionRevocationListener(
+            TenantSessionRevocationHooks revocationHooks) {
+        return new TenantAccessChangeSessionRevocationListener(revocationHooks);
     }
 
     @Bean

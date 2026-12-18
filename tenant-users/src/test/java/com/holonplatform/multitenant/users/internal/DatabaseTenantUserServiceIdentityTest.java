@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.users.internal;
 
 import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.permissions.TenantPermissionService;
 import com.holonplatform.multitenant.users.TenantRole;
 import com.holonplatform.multitenant.users.TenantUser;
@@ -35,6 +36,7 @@ class DatabaseTenantUserServiceIdentityTest {
 
     @BeforeEach
     void setUp() {
+        TenantContext.set(TenantDetails.builder(TENANT).build());
         helper = mock(TenantUserDatastoreHelper.class);
 
         when(helper.save(any(TenantUser.class))).thenAnswer(inv -> {

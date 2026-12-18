@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,6 +22,7 @@ import com.holonplatform.multitenant.billing.InvoiceStatus;
 import com.holonplatform.multitenant.billing.Subscription;
 import com.holonplatform.multitenant.billing.SubscriptionStatus;
 import com.holonplatform.multitenant.billing.TenantBillingService;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 /**
  * The platform operator's view of every workspace — F13, F14 and F15.
@@ -40,6 +42,17 @@ import com.holonplatform.multitenant.billing.TenantBillingService;
  *       <strong>inside each tenant's own schema</strong>. Reaching them therefore requires
  *       binding the target tenant first, via {@link TenantBinding#asTenant}.</li>
  * </ul>
+ *
+ * <h2>Why the billing calls run as a system call</h2>
+ * <p>{@link TenantBillingService} is tenant-scoped and its mutators are gated on
+ * {@code BILLING_MANAGE}/{@code ADMIN}, which are resolved from the caller's <em>membership</em>
+ * in the tenant being written. A platform operator has no membership anywhere — they are
+ * authorized by {@code @RolesAllowed(PlatformAdmin.ROLE)} on the admin views instead — so every
+ * billing call made from this console would be denied. {@link #asOperator} therefore binds the
+ * target tenant <em>and</em> enters {@link SystemPermissionContext}, which is the framework's
+ * explicit "this is trusted platform code" marker. It is used nowhere else in the demo: a signed
+ * in member changing their own plan still goes through the tenant-scoped, permission-checked
+ * path, so the billing authorization added to the framework is not weakened by this console.
  *
  * <h2>Why nothing here is {@code @Audited}</h2>
  * <p>The audit trail is per-tenant: {@code audit_entries} lives in the tenant's schema and the
@@ -142,7 +155,7 @@ public class PlatformConsoleService {
      */
     public Subscription subscriptionOf(String tenantId) {
         TenantDetails tenant = requireTenant(tenantId);
-        return TenantBinding.asTenant(tenant, () ->
+        return asOperator(tenant, () ->
                 billingService.findByTenant(tenantId).orElseGet(() ->
                         billingService.save(Subscription.builder(tenantId)
                                 .plan(tenant.plan())
@@ -160,13 +173,13 @@ public class PlatformConsoleService {
      */
     public List<Invoice> invoicesOf(String tenantId, int offset, int limit) {
         TenantDetails tenant = requireTenant(tenantId);
-        return TenantBinding.asTenant(tenant, () -> billingService.findInvoices(tenantId, offset, limit));
+        return asOperator(tenant, () -> billingService.findInvoices(tenantId, offset, limit));
     }
 
     /** Counts the workspace's invoices. */
     public long countInvoices(String tenantId) {
         TenantDetails tenant = requireTenant(tenantId);
-        return TenantBinding.asTenant(tenant, () -> billingService.countInvoices(tenantId));
+        return asOperator(tenant, () -> billingService.countInvoices(tenantId));
     }
 
     /**
@@ -197,7 +210,7 @@ public class PlatformConsoleService {
         // changePlan throws TenantBillingException when there is nothing to change.
         subscriptionOf(tenantId);
 
-        Subscription updated = TenantBinding.asTenant(tenant, () -> {
+        Subscription updated = asOperator(tenant, () -> {
             Subscription subscription = billingService.changePlan(tenantId, newPlan);
             billingService.saveInvoice(Invoice.builder(UUID.randomUUID().toString(), tenantId)
                     .amountDue(priceOf(newPlan))
@@ -225,7 +238,7 @@ public class PlatformConsoleService {
     public Subscription cancelSubscription(String tenantId) {
         TenantDetails tenant = requireTenant(tenantId);
         subscriptionOf(tenantId);
-        return TenantBinding.asTenant(tenant, () -> billingService.cancel(tenantId));
+        return asOperator(tenant, () -> billingService.cancel(tenantId));
     }
 
     // ── Internals ─────────────────────────────────────────────────────────────────────
@@ -243,6 +256,19 @@ public class PlatformConsoleService {
             case PROFESSIONAL -> new BigDecimal("99.00");
             case ENTERPRISE   -> new BigDecimal("499.00");
         };
+    }
+
+    /**
+     * Runs tenant-scoped billing work as the platform operator: the target tenant is bound (so
+     * the queries reach its schema) and the call is marked as a system call (so the tenant-scoped
+     * permission gate does not deny an operator who holds no membership in that tenant).
+     *
+     * @param tenant the workspace whose schema the work must reach; must not be null
+     * @param action the billing work to perform; must not be null
+     * @return whatever the action returns
+     */
+    private <T> T asOperator(TenantDetails tenant, Supplier<T> action) {
+        return TenantBinding.asTenant(tenant, () -> SystemPermissionContext.callAsSystem(action));
     }
 
     private TenantDetails requireTenant(String tenantId) {

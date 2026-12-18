@@ -133,6 +133,45 @@
             <artifactId>spring-boot-starter-web</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+            Test-only: JpaJobLockTest runs the real job lock against a real Hibernate entity
+            manager on in-memory H2 (no Docker), proving the insert / conditional take-over
+            statements and their transaction boundaries behave as documented. Main code only
+            compiles against the optional spring-data-jpa dependency declared above.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.jpa</groupId>
+            <artifactId>holon-starter-jpa-hibernate</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Test-only: Hibernate's bean-validation integration needs a jakarta.el-namespaced
+             EL implementation on the classpath at EntityManagerFactory bootstrap, even when
+             no entity actually uses Bean Validation annotations. -->
+        <dependency>
+            <groupId>org.glassfish</groupId>
+            <artifactId>jakarta.el</artifactId>
+            <version>4.0.2</version>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            Test-only: holon-starter-jpa-hibernate (above) pulls holon-datastore-jpa-spring-boot,
+            which bundles a logback-spring.xml that unconditionally declares JSON appenders using
+            net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder. With the starter on the
+            test classpath and this library absent, Logback configuration fails and every
+            tenant-core test that boots a Spring application context fails at startup. The root pom
+            manages the version for exactly this reason; it is test-scoped here because the
+            starter that needs it is test-scoped, so nothing leaks to consumers of the module.
+        -->
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

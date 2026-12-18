@@ -35,7 +35,9 @@ class DefaultTenantMfaServiceTest {
 
     @BeforeEach
     void setUp() {
-        TenantContext.clear();
+        // MFA enrolment is tenant-scoped and refuses a caller-supplied tenant id when nothing is
+        // bound, so the default state is the tenant the test enrols in.
+        TenantContext.set(TenantDetails.builder(TENANT).build());
         clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
         store = new InMemoryTenantMfaStore();
         auditEvents = new ArrayList<>();

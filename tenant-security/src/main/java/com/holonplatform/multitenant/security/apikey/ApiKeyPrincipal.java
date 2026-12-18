@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.security.apikey;
 
+import com.holonplatform.multitenant.PermissionBearingPrincipal;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.security.TenantAwareUserDetails;
 import org.springframework.security.core.GrantedAuthority;
@@ -19,8 +20,12 @@ import java.util.Set;
  * <p>It implements {@link TenantAwareUserDetails} so the existing tenant isolation filter and
  * principal-based tenant resolution work unchanged. The granted authorities are exactly the key's
  * configured permission scopes — no role authorities are synthesised.
+ *
+ * <p>It also implements {@link PermissionBearingPrincipal}: a service principal has no
+ * {@code tenant_users} membership, so permission checks must authorize it from these scopes
+ * rather than from a tenant role.
  */
-public final class ApiKeyPrincipal implements TenantAwareUserDetails {
+public final class ApiKeyPrincipal implements TenantAwareUserDetails, PermissionBearingPrincipal {
 
     private static final long serialVersionUID = 1L;
 
@@ -68,4 +73,12 @@ public final class ApiKeyPrincipal implements TenantAwareUserDetails {
     public String getKeyName() { return keyName; }
 
     public Set<String> getScopes() { return scopes; }
+
+    /**
+     * Returns the key's configured scopes as directly granted permissions.
+     */
+    @Override
+    public Set<String> grantedPermissions() {
+        return scopes;
+    }
 }

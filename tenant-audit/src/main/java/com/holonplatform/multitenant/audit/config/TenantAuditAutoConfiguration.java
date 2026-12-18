@@ -5,6 +5,7 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.TenantDetailsRepository;
 import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
+import com.holonplatform.multitenant.HolonSaasRepositoryFactory;
 import com.holonplatform.multitenant.audit.ActorResolver;
 import com.holonplatform.multitenant.audit.AuditErasureService;
 import com.holonplatform.multitenant.audit.AuditExportService;
@@ -32,6 +33,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.Duration;
 import java.util.List;
@@ -64,6 +66,11 @@ import java.util.function.Supplier;
  *       otherwise the audit service falls back to the no-op recorder</li>
  *   <li>{@link AuditIntegrityService}, {@link AuditExportService}, {@link AuditErasureService},
  *       {@link AuditRetentionService} — the audit hardening services</li>
+ *   <li>{@link AuditChainHeadStore} — {@link JpaAuditChainHeadStore} when JPA locking
+ *       infrastructure is present (an {@code EntityManagerFactory} plus a
+ *       {@code PlatformTransactionManager}), otherwise {@link LatestEntryHashAuditChainHeadStore}.
+ *       The chain head row is locked with a pessimistic write lock to serialise audit writes per
+ *       tenant and keep the hash chain linear across instances.</li>
  *   <li>{@link AuditRetentionJob} — only when a {@link JobLock} bean exists (the default
  *       {@code JobLockAutoConfiguration} always contributes one), because purging must be
  *       cluster-safe. Its schedule is opt-in: see {@link #auditRetentionScheduler}.</li>
@@ -114,14 +121,44 @@ public class TenantAuditAutoConfiguration {
         return new AuditEntryDatastoreHelper(datastore);
     }
 
+    /**
+     * Per-tenant audit chain head coordination.
+     *
+     * <p>The locking implementation needs a JPA {@code EntityManagerFactory} (for the Spring Data
+     * JPA repository proxy, built programmatically through {@link HolonSaasRepositoryFactory} so
+     * no repository scan is required) and a {@code PlatformTransactionManager} (to seed a missing
+     * head row in its own transaction without poisoning the caller's). When either is absent —
+     * contexts exercising the audit service without JPA — the fallback derives the previous hash
+     * from the newest hashed entry on each write, i.e. the previous behaviour.
+     */
+    @Bean
+    @ConditionalOnMissingBean(AuditChainHeadStore.class)
+    public AuditChainHeadStore auditChainHeadStore(
+            AuditEntryDatastoreHelper datastoreHelper,
+            ObjectProvider<EntityManagerFactory> entityManagerFactory,
+            ObjectProvider<PlatformTransactionManager> transactionManager,
+            BeanFactory beanFactory) {
+        EntityManagerFactory emf = entityManagerFactory.getIfAvailable();
+        PlatformTransactionManager txManager = transactionManager.getIfAvailable();
+        if (emf == null || txManager == null) {
+            return new LatestEntryHashAuditChainHeadStore(datastoreHelper);
+        }
+        TenantAuditChainHeadRepository repository = HolonSaasRepositoryFactory.create(
+                TenantAuditChainHeadRepository.class, emf, beanFactory);
+        return new JpaAuditChainHeadStore(repository, datastoreHelper, txManager);
+    }
+
     @Bean
     @ConditionalOnMissingBean(TenantAuditService.class)
     public TenantAuditService databaseTenantAuditService(AuditEntryDatastoreHelper datastoreHelper,
                                                         ObjectProvider<CriticalAuditNotifier> notifier,
-                                                        ObjectProvider<AuditMetricsRecorder> metricsRecorder) {
+                                                        ObjectProvider<AuditMetricsRecorder> metricsRecorder,
+                                                        ObjectProvider<AuditChainHeadStore> chainHeadStore) {
         return new DatabaseTenantAuditService(datastoreHelper,
                 notifier.getIfAvailable(LoggingCriticalAuditNotifier::new),
-                metricsRecorder.getIfAvailable(AuditMetricsRecorder::noop));
+                metricsRecorder.getIfAvailable(AuditMetricsRecorder::noop),
+                chainHeadStore.getIfAvailable(
+                        () -> new LatestEntryHashAuditChainHeadStore(datastoreHelper)));
     }
 
     /**
@@ -131,8 +168,9 @@ public class TenantAuditAutoConfiguration {
      *
      * <p>The default is deliberately a local one: an unreachable alert channel must not be able
      * to roll back the audit write it is alerting about, so
-     * {@link DatabaseTenantAuditService} invokes the notifier <em>after</em> the row is
-     * persisted and swallows any exception it throws (logging it).
+     * {@link DatabaseTenantAuditService} invokes the notifier after the writing transaction
+     * commits (immediately when none is active) and swallows any exception it throws (logging
+     * it).
      */
     @Bean
     @ConditionalOnMissingBean(CriticalAuditNotifier.class)
@@ -187,8 +225,10 @@ public class TenantAuditAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(AuditErasureService.class)
     public AuditErasureService auditErasureService(AuditEntryDatastoreHelper datastoreHelper,
-                                                   TenantAuditService auditService) {
-        return new DefaultAuditErasureService(datastoreHelper, auditService);
+                                                   TenantAuditService auditService,
+                                                   ObjectProvider<AuditChainHeadStore> chainHeadStore) {
+        return new DefaultAuditErasureService(datastoreHelper, auditService,
+                chainHeadStore.getIfAvailable());
     }
 
     @Bean

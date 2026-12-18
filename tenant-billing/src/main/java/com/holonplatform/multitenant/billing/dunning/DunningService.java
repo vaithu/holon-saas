@@ -11,6 +11,7 @@ import com.holonplatform.multitenant.billing.internal.DunningRecordDatastoreHelp
 import com.holonplatform.multitenant.billing.payment.PaymentAttemptOutcome;
 import com.holonplatform.multitenant.billing.payment.PaymentAttemptResult;
 import com.holonplatform.multitenant.billing.payment.PaymentCollectionService;
+import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import com.holonplatform.multitenant.TenantPlan;
 
 import org.slf4j.Logger;
@@ -49,6 +50,14 @@ import java.util.function.Supplier;
  * resolves a case. {@code DECLINED}, {@code PENDING}, {@code UNKNOWN}, {@code NOT_CONFIGURED} and
  * {@code VERIFICATION_FAILED} all advance the schedule towards suspension — an unknown provider
  * response is never treated as payment.
+ *
+ * <h2>Authorization</h2>
+ * <p>The mutating operations ({@link #onPaymentFailed}, {@link #onPaymentSucceeded},
+ * {@link #processDueForTenant}) carry {@code @RequiresPermission({"BILLING_MANAGE", "ADMIN"})}:
+ * opening/advancing a dunning case changes the subscription's billing state and can suspend the
+ * tenant, so a plain member must not be able to trigger or resolve it. The webhook handler and the
+ * scheduled dunning job have no human principal and therefore call these methods inside
+ * {@link com.holonplatform.multitenant.permissions.SystemPermissionContext}.</p>
  *
  * <h2>Transactions</h2>
  * <p>When a {@link TransactionTemplate} is supplied every public operation runs inside it. The
@@ -96,6 +105,7 @@ public class DunningService {
      * @param failedAt  when the failure occurred; must not be null
      * @return the dunning record; never null
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public DunningRecord onPaymentFailed(String tenantId, String invoiceId, Instant failedAt) {
         requireTenant(tenantId);
         Objects.requireNonNull(failedAt, "failedAt must not be null");
@@ -162,6 +172,7 @@ public class DunningService {
      * @param paidAt    when payment succeeded; must not be null
      * @return the resolved record, or empty when the tenant had no dunning case
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Optional<DunningRecord> onPaymentSucceeded(String tenantId, String invoiceId, Instant paidAt) {
         requireTenant(tenantId);
         Objects.requireNonNull(paidAt, "paidAt must not be null");
@@ -201,6 +212,7 @@ public class DunningService {
      * @param now      logical time; must not be null
      * @return changed dunning records; never null
      */
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public List<DunningRecord> processDueForTenant(String tenantId, Instant now) {
         requireTenant(tenantId);
         Objects.requireNonNull(now, "now must not be null");

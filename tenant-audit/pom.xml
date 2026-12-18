@@ -88,6 +88,21 @@
             <artifactId>mockito-core</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- Test-only: lets the chain-head integration tests exercise the real audit service,
+             Datastore and locking chain-head repository against a real H2 database. -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Test-only: Hibernate's bean-validation integration needs an EL implementation on
+             the classpath at bootstrap time, even when no entity uses Bean Validation. -->
+        <dependency>
+            <groupId>org.glassfish</groupId>
+            <artifactId>jakarta.el</artifactId>
+            <version>4.0.2</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>com.holon-platform.multi-tenancy</groupId>
             <artifactId>holon-multi-tenant-permissions</artifactId>

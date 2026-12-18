@@ -60,6 +60,10 @@ class DatabaseTenantWhatsAppServiceTest {
         objectMapper = JsonMapper.builder().build();
         client = mock(WhatsAppCloudApiClient.class);
         when(helper.save(any(WhatsAppMessage.class))).thenAnswer(inv -> inv.getArgument(0));
+        // Every operation is tenant-scoped and refuses a caller-supplied tenant id when nothing is
+        // bound (the webhook controller binds the resolved tenant before calling in), so a test
+        // starts with the tenant it acts on.
+        TenantContext.set(TenantDetails.builder("acme").build());
     }
 
     @AfterEach

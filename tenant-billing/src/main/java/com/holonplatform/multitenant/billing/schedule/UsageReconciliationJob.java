@@ -12,6 +12,7 @@ import com.holonplatform.multitenant.billing.internal.UsageRecordDatastoreHelper
 import com.holonplatform.multitenant.billing.metering.UsageInvoiceService;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -133,8 +134,13 @@ public class UsageReconciliationJob {
                 }
                 scanned++;
                 try {
+                    // The scheduled reconciliation has no authenticated principal, while issuing
+                    // the usage invoice it drives (issueInvoice → saveInvoice, invoice numbering)
+                    // is @RequiresPermission-guarded. Each tenant's work enters an explicit
+                    // system permission scope that exits with its transaction.
                     TenantResult result = TenantContextTemplate.call(tenant,
-                            () -> inTransaction(() -> reconcileTenant(tenant.tenantId(), now)));
+                            () -> SystemPermissionContext.callAsSystem(
+                                    () -> inTransaction(() -> reconcileTenant(tenant.tenantId(), now))));
                     if (result.invoiceIssued()) {
                         invoicesIssued++;
                     }
