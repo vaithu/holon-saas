@@ -22,6 +22,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -65,12 +66,15 @@ import java.util.function.Supplier;
  *   <li>{@link #delete(String)} requires the tenant to already be in
  *       {@link TenantStatus#DELETED} state. Erasure participants run <strong>before</strong> the
  *       tenant registry row is deleted, inside the same platform-scope transaction: every
- *       {@link TenantDataPurger} bean, then a {@link TenantSchemaCleanup} bean if present (which
- *       drops a schema-per-tenant schema and evicts its connection pool). A participant failure
- *       propagates and rolls the transaction back, so the row survives and the delete can be
- *       retried. Cache invalidation and the status event are still published only after commit.</li>
- *   <li>Deleting is refused (fail closed) when neither a {@link TenantDataPurger} nor a
- *       {@link TenantSchemaCleanup} is registered, because the tenant's data could not be erased
+ *       {@link TenantDataPurger} that reports {@link TenantDataPurger#canPurge(String)} for the
+ *       tenant (a bean that reports {@code false} is skipped, never invoked), then a
+ *       {@link TenantSchemaCleanup} bean if present (which drops a schema-per-tenant schema and
+ *       evicts its connection pool). A participant failure propagates and rolls the transaction
+ *       back, so the row survives and the delete can be retried. Cache invalidation and the
+ *       status event are still published only after commit.</li>
+ *   <li>Deleting is refused (fail closed) when no capable {@link TenantDataPurger} and no
+ *       {@link TenantSchemaCleanup} that can drop is available, because the tenant's data could
+ *       not be erased
  *       and a tenant re-created with the same id would inherit it. The operator can either
  *       register a participant, use
  *       {@link com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService#terminate}
@@ -275,8 +279,26 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                 throw new IllegalStateException("Tenant '" + tenantId
                         + "' is tombstoned by a completed termination and its record must be retained");
             }
-            if (deleteRequiresErasureParticipant && purgers.isEmpty() && !canDropSchema()) {
-                throw new IllegalStateException("Tenant '" + tenantId + "' cannot be deleted: no "
+            List<TenantDataPurger> participants = new ArrayList<>();
+            List<String> skippedPurgers = new ArrayList<>();
+            for (TenantDataPurger purger : purgers) {
+                if (purger == null) {
+                    continue;
+                }
+                // A registered bean is not a participant that can erase this tenant's data: a
+                // purger that reports canPurge(tenantId) == false must not be counted (nor
+                // invoked), or the delete would succeed while rows remain.
+                if (purger.canPurge(tenantId)) {
+                    participants.add(purger);
+                } else {
+                    skippedPurgers.add(purger.getClass().getName());
+                    log.warn("TenantDataPurger '{}' reports canPurge(tenantId) == false for tenant "
+                            + "'{}' — skipping it as an erasure non-participant",
+                            purger.getClass().getName(), tenantId);
+                }
+            }
+            if (deleteRequiresErasureParticipant && participants.isEmpty() && !canDropSchema()) {
+                String message = "Tenant '" + tenantId + "' cannot be deleted: no "
                         + "TenantDataPurger bean is registered and no TenantSchemaCleanup bean that can "
                         + "drop a schema is available to erase its "
                         + "data, and holon.tenant.admin.delete-requires-erasure-participant is true "
@@ -284,12 +306,17 @@ public class DatabaseTenantAdminService implements TenantAdminService {
                         + "TenantOffboardingService.terminate(...) for a tracked offboarding with "
                         + "retention, or explicitly opt out by setting "
                         + "holon.tenant.admin.delete-requires-erasure-participant=false (unsafe: the "
-                        + "tenant's data would be left behind with no signal).");
+                        + "tenant's data would be left behind with no signal).";
+                if (!skippedPurgers.isEmpty()) {
+                    message += " Skipped purger(s) that report canPurge(tenantId) == false for tenant '"
+                            + tenantId + "': " + String.join(", ", skippedPurgers) + ".";
+                }
+                throw new IllegalStateException(message);
             }
             // Erase tenant-owned data before the registry row is removed, inside this transaction:
             // a participant failure propagates and rolls the delete back so the row survives and
             // the operator can retry, instead of leaving data behind with no signal.
-            eraseTenantData(tenantId);
+            eraseTenantData(tenantId, participants);
             datastoreHelper.delete(tenantId);
             afterCommit(() -> {
                 invalidateCache(tenantId);
@@ -435,11 +462,11 @@ public class DatabaseTenantAdminService implements TenantAdminService {
      * {@link #delete(String)}'s platform-scope transaction; failures propagate so the transaction
      * rolls back and the registry row survives for a retry.
      */
-    private void eraseTenantData(String tenantId) {
+    private void eraseTenantData(String tenantId, List<TenantDataPurger> participants) {
         // Re-enter platform scope so purgers and schema cleanup share the same explicit guarantee
         // even if this helper is ever called from another path.
         TenantContext.runInPlatformScope(() -> {
-            for (TenantDataPurger purger : purgers) {
+            for (TenantDataPurger purger : participants) {
                 purger.purge(tenantId);
             }
             if (schemaCleanup != null) {

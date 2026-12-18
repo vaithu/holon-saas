@@ -67,14 +67,29 @@ public class TenantLifecycleStore {
 	}
 
 	/**
-	 * Persists the lifecycle record, preserving the tenant's other fields and attributes.
-	 * Maps the offboarding state onto {@link TenantStatus} so the request path blocks the tenant
-	 * as soon as the state becomes {@code SUSPENDING}/{@code TERMINATING}/{@code TERMINATED}.
+	 * Persists the lifecycle record, preserving the tenant's other fields and attributes and any
+	 * previously recorded evidence. Maps the offboarding state onto {@link TenantStatus} so the
+	 * request path blocks the tenant as soon as the state becomes
+	 * {@code SUSPENDING}/{@code TERMINATING}/{@code TERMINATED}.
 	 */
 	public TenantLifecycleSnapshot saveSnapshot(TenantLifecycleSnapshot snapshot) {
+		return saveSnapshot(snapshot, null);
+	}
+
+	/**
+	 * Persists the lifecycle record and appends {@code evidenceEntry} in the same datastore write,
+	 * so a checkpoint can never be stored without its evidence (or evidence without its
+	 * checkpoint). Callers must already be inside the platform-scope transaction — the same one
+	 * that wraps the snapshot save — because both live on the one platform tenant record.
+	 *
+	 * @param snapshot      the lifecycle record to persist; never null
+	 * @param evidenceEntry compact {@code PHASE|timestamp|details} entry, or {@code null} to
+	 *                      preserve existing evidence only
+	 */
+	public TenantLifecycleSnapshot saveSnapshot(TenantLifecycleSnapshot snapshot, String evidenceEntry) {
 		Objects.requireNonNull(snapshot, "snapshot must not be null");
 		TenantDetails existing = requireTenant(snapshot.tenantId());
-		datastoreHelper.save(toTenantDetails(existing, snapshot, false));
+		datastoreHelper.save(toTenantDetails(existing, snapshot, false, evidenceEntry));
 		return snapshot;
 	}
 
@@ -82,12 +97,25 @@ public class TenantLifecycleStore {
 	 * Persists the lifecycle record <em>and</em> reduces the platform tenant record to an
 	 * anonymised tombstone: name/locale/timezone/theme cleared, features cleared, application
 	 * attributes cleared. Used at the end of offboarding so re-creating the tenant id cannot
-	 * inherit old metadata and the id remains reserved.
+	 * inherit old metadata and the id remains reserved. Recorded evidence is preserved (and
+	 * {@code evidenceEntry} appended in the same write), because it is the durable record of what
+	 * offboarding did and contains no personal data.
 	 */
 	public TenantLifecycleSnapshot saveScrubbedSnapshot(TenantLifecycleSnapshot snapshot) {
+		return saveScrubbedSnapshot(snapshot, null);
+	}
+
+	/**
+	 * Scrubbed tombstone save that also appends one evidence entry in the same write.
+	 *
+	 * @param snapshot      the lifecycle record to persist; never null
+	 * @param evidenceEntry compact {@code PHASE|timestamp|details} entry, or {@code null} to
+	 *                      preserve existing evidence only
+	 */
+	public TenantLifecycleSnapshot saveScrubbedSnapshot(TenantLifecycleSnapshot snapshot, String evidenceEntry) {
 		Objects.requireNonNull(snapshot, "snapshot must not be null");
 		TenantDetails existing = requireTenant(snapshot.tenantId());
-		datastoreHelper.save(toTenantDetails(existing, snapshot, true));
+		datastoreHelper.save(toTenantDetails(existing, snapshot, true, evidenceEntry));
 		return snapshot;
 	}
 
@@ -114,7 +142,7 @@ public class TenantLifecycleStore {
 	}
 
 	private static TenantDetails toTenantDetails(TenantDetails existing, TenantLifecycleSnapshot snapshot,
-			boolean scrub) {
+			boolean scrub, String evidenceEntry) {
 		Map<String, String> attributes = new LinkedHashMap<>();
 		if (!scrub) {
 			existing.attributes().forEach((key, value) -> {
@@ -123,7 +151,12 @@ public class TenantLifecycleStore {
 				}
 			});
 		}
-		putLifecycleAttributes(attributes, snapshot, scrub);
+		// Evidence is the durable record of what offboarding did; the scrub clears identifying
+		// metadata but must never erase it, otherwise the only evidence of the erasure disappears
+		// with the tenant schema.
+		List<String> evidence = TenantLifecycleAttributes.appendEvidence(
+				TenantLifecycleAttributes.evidenceOf(existing), evidenceEntry);
+		putLifecycleAttributes(attributes, snapshot, scrub, evidence);
 
 		TenantDetails.Builder builder = TenantDetails.builder(existing.tenantId())
 				.plan(existing.plan())
@@ -140,7 +173,7 @@ public class TenantLifecycleStore {
 	}
 
 	private static void putLifecycleAttributes(Map<String, String> attributes,
-			TenantLifecycleSnapshot snapshot, boolean scrub) {
+			TenantLifecycleSnapshot snapshot, boolean scrub, List<String> evidence) {
 		attributes.put(TenantLifecycleAttributes.STATE, snapshot.state().name());
 		attributes.put(TenantLifecycleAttributes.STAGE, snapshot.stage().name());
 		attributes.put(TenantLifecycleAttributes.DISPOSITION, snapshot.disposition().name());
@@ -164,6 +197,7 @@ public class TenantLifecycleStore {
 		if (snapshot.failure() != null) {
 			attributes.put(TenantLifecycleAttributes.FAILURE, snapshot.failure());
 		}
+		TenantLifecycleAttributes.evidenceAttributes(evidence).forEach(attributes::put);
 	}
 
 	private static void putInstant(Map<String, String> attributes, String key, Instant value) {

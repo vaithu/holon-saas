@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.admin.lifecycle;
 
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -76,4 +77,22 @@ public interface TenantOffboardingService {
 	 * @param tenantId the tenant identifier; must not be null
 	 */
 	boolean isTombstoned(String tenantId);
+
+	/**
+	 * Returns the durable evidence recorded for the tenant's offboarding, oldest first.
+	 *
+	 * <p>The per-tenant {@code tenant_lifecycle_event} table is dropped together with the tenant
+	 * schema, so what offboarding actually did (which checkpoints ran, how many participants
+	 * erased data, which tables were left uncovered) is recorded on the platform tenant record
+	 * and survives the tombstone scrub. Each entry is a compact {@code PHASE|timestamp|details}
+	 * string with no personal data.
+	 *
+	 * <p>Defaults to an empty list so existing custom implementations keep compiling.
+	 *
+	 * @param tenantId the tenant identifier; must not be null
+	 * @return the recorded entries oldest-first; never null
+	 */
+	default List<String> evidence(String tenantId) {
+		return List.of();
+	}
 }

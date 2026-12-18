@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -153,6 +154,59 @@ class TenantLifecycleStoreTest {
 		assertThat(decoded.state()).isEqualTo(OffboardingState.TERMINATED);
 		assertThat(decoded.stage()).isEqualTo(OffboardingStage.COMPLETED);
 		assertThat(decoded.tombstoned()).isTrue();
+	}
+
+	@Test
+	@DisplayName("evidence is appended, preserved through the scrubbed tombstone save and capped at the newest entries")
+	void evidencePreservedThroughScrubAndCapped() {
+		store.put("acme", tenant("acme"));
+		Instant at = Instant.parse("2026-01-01T00:00:00Z");
+		TenantLifecycleSnapshot snapshot = TenantLifecycleSnapshot.builder("acme", OffboardingState.TERMINATED)
+				.stage(OffboardingStage.COMPLETED)
+				.tombstoned(true)
+				.build();
+
+		lifecycleStore.saveSnapshot(snapshot,
+				TenantLifecycleAttributes.evidenceEntry("TERMINATING", at, "disposition=DELETE"));
+		assertThat(TenantLifecycleAttributes.evidenceOf(store.get("acme")))
+				.containsExactly("TERMINATING|2026-01-01T00:00:00Z|disposition=DELETE");
+
+		lifecycleStore.saveScrubbedSnapshot(snapshot,
+				TenantLifecycleAttributes.evidenceEntry("COMPLETED", at.plusSeconds(10),
+						"disposition=DELETE"));
+
+		TenantDetails scrubbed = store.get("acme");
+		assertThat(scrubbed.name()).isNull();
+		assertThat(scrubbed.attributes()).doesNotContainKey("appKey");
+		List<String> evidence = TenantLifecycleAttributes.evidenceOf(scrubbed);
+		assertThat(evidence).hasSize(2);
+		assertThat(evidence.get(0)).startsWith("TERMINATING|");
+		assertThat(evidence.get(1)).startsWith("COMPLETED|");
+		assertThat(scrubbed.attributes())
+				.containsEntry(TenantLifecycleAttributes.evidenceKey(1), evidence.get(0))
+				.containsEntry(TenantLifecycleAttributes.evidenceKey(2), evidence.get(1));
+
+		for (int i = 0; i < 30; i++) {
+			lifecycleStore.saveSnapshot(snapshot,
+					TenantLifecycleAttributes.evidenceEntry("STEP_" + i, at.plusSeconds(20 + i), "n=" + i));
+		}
+
+		List<String> capped = TenantLifecycleAttributes.evidenceOf(store.get("acme"));
+		assertThat(capped).hasSize(TenantLifecycleAttributes.MAX_EVIDENCE_ENTRIES);
+		assertThat(capped.get(0)).startsWith("STEP_10|");
+		assertThat(capped.get(capped.size() - 1)).startsWith("STEP_29|");
+		assertThat(store.get("acme").attributes()).doesNotContainKey(
+				TenantLifecycleAttributes.evidenceKey(TenantLifecycleAttributes.MAX_EVIDENCE_ENTRIES + 1));
+	}
+
+	@Test
+	@DisplayName("evidence entries keep the three-field shape and strip line breaks and pipes")
+	void evidenceEntrySanitisesFields() {
+		String entry = TenantLifecycleAttributes.evidenceEntry("EXPORTED",
+				Instant.parse("2026-01-01T00:00:00Z"), "a|b\nc\r\n");
+
+		assertThat(entry).isEqualTo("EXPORTED|2026-01-01T00:00:00Z|a/b c");
+		assertThat(entry.split("\\|", -1)).hasSize(3);
 	}
 
 	@Test

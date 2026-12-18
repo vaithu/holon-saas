@@ -8,10 +8,16 @@ import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingReaper;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingReconciler;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
+import com.holonplatform.multitenant.admin.internal.TenantTableDataPurger;
+import com.holonplatform.multitenant.admin.lifecycle.export.CsvTenantDataExporter;
+import com.holonplatform.multitenant.admin.lifecycle.export.JsonlTenantDataExporter;
 import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExporter;
 import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
+import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
+import com.holonplatform.multitenant.lifecycle.TenantTableDescriptor;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -19,6 +25,8 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,6 +57,29 @@ class TenantLifecycleAutoConfigurationTest {
 			assertThat(context).hasSingleBean(TenantCacheInvalidationPublisher.class);
 			assertThat(context).hasSingleBean(
 					com.holonplatform.multitenant.admin.internal.TenantCacheInvalidationListener.class);
+		});
+	}
+
+	@Test
+	@DisplayName("no TenantTableDataPurger bridge is registered when no TenantTableDataAccess bean exists")
+	void noBridgeWithoutDataAccess() {
+		contextRunner.run(context -> {
+			assertThat(context).hasNotFailed();
+			assertThat(context).doesNotHaveBean(TenantTableDataPurger.class);
+			assertThat(context.getBean(JsonlTenantDataExporter.class).exportsTenantData()).isFalse();
+			assertThat(context.getBean(CsvTenantDataExporter.class).exportsTenantData()).isFalse();
+		});
+	}
+
+	@Test
+	@DisplayName("a TenantTableDataAccess bean registers the bridge purger and feeds the built-in exporters")
+	void bridgeRegisteredWithDataAccess() {
+		contextRunner.withUserConfiguration(TableDataAccessConfig.class).run(context -> {
+			assertThat(context).hasNotFailed();
+			assertThat(context).hasSingleBean(TenantTableDataPurger.class);
+			assertThat(context).hasSingleBean(TenantDataPurger.class);
+			assertThat(context.getBean(JsonlTenantDataExporter.class).exportsTenantData()).isTrue();
+			assertThat(context.getBean(CsvTenantDataExporter.class).exportsTenantData()).isTrue();
 		});
 	}
 
@@ -118,6 +149,41 @@ class TenantLifecycleAutoConfigurationTest {
 		@Bean
 		TenantDataExporter customExporter() {
 			return mock(TenantDataExporter.class);
+		}
+	}
+
+	@Configuration(proxyBeanMethods = false)
+	static class TableDataAccessConfig {
+
+		@Bean
+		TenantTableDataAccess tenantTableDataAccess() {
+			return new TenantTableDataAccess() {
+				@Override
+				public List<TenantTableDescriptor> tables() {
+					return List.of(TenantTableDescriptor.of(
+							"tenant_users", "tenant_id", "tenant-users"));
+				}
+
+				@Override
+				public boolean canErase(String tenantId) {
+					return false;
+				}
+
+				@Override
+				public List<String> uncoveredTables(String tenantId) {
+					return List.of("tenant_users");
+				}
+
+				@Override
+				public int erase(String tenantId) {
+					return 0;
+				}
+
+				@Override
+				public Map<String, List<Map<String, Object>>> readDatasets(String tenantId) {
+					return Map.of();
+				}
+			};
 		}
 	}
 }

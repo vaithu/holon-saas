@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.admin.lifecycle.export;
 
 import com.holonplatform.multitenant.lifecycle.ExportFormat;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -24,13 +25,21 @@ import java.util.Set;
 public class CsvTenantDataExporter implements TenantDataExporter {
 
 	private final List<TenantDataExportSource> sources;
+	/** Nullable: when present, the framework's own tenant tables are exported as datasets too. */
+	private final TenantTableDataAccess tenantTableDataAccess;
 
 	public CsvTenantDataExporter() {
-		this(List.of());
+		this(List.of(), null);
 	}
 
 	public CsvTenantDataExporter(List<TenantDataExportSource> sources) {
+		this(sources, null);
+	}
+
+	public CsvTenantDataExporter(List<TenantDataExportSource> sources,
+			TenantTableDataAccess tenantTableDataAccess) {
 		this.sources = sources == null ? List.of() : List.copyOf(sources);
+		this.tenantTableDataAccess = tenantTableDataAccess;
 	}
 
 	@Override
@@ -39,12 +48,13 @@ public class CsvTenantDataExporter implements TenantDataExporter {
 	}
 
 	/**
-	 * {@code false} without sources: the output would contain only the platform tenant registry
-	 * row, which is not the tenant's data.
+	 * The framework's own tenant tables are tenant data: with a {@link TenantTableDataAccess} the
+	 * exporter writes them even when no application source is registered. Without either, the
+	 * output would contain only the platform tenant registry row, which is not the tenant's data.
 	 */
 	@Override
 	public boolean exportsTenantData() {
-		return !sources.isEmpty();
+		return !sources.isEmpty() || tenantTableDataAccess != null;
 	}
 
 	@Override
@@ -53,7 +63,8 @@ public class CsvTenantDataExporter implements TenantDataExporter {
 		Path directory = context.targetDirectory()
 				.resolve(ExportSupport.safeFileName(context.tenantId()) + "-csv");
 		Files.createDirectories(directory);
-		Map<String, List<Map<String, Object>>> datasets = ExportSupport.collectDatasets(context, sources);
+		Map<String, List<Map<String, Object>>> datasets =
+				ExportSupport.collectDatasets(context, sources, tenantTableDataAccess);
 		Set<String> usedNames = new HashSet<>();
 		long rowsWritten = 0;
 		for (Map.Entry<String, List<Map<String, Object>>> entry : datasets.entrySet()) {

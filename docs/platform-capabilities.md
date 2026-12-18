@@ -104,12 +104,44 @@ under a cluster-wide `JobLock`.
 
 Every irreversible step needs a participant and fails closed without one: export
 (`holon.tenant.lifecycle.export-required`), `ANONYMISE` (at least one `TenantDataAnonymizer`;
-`holon.tenant.lifecycle.anonymise-required`) and `DELETE` (a `TenantDataPurger`, or a
-`TenantSchemaCleanup` that reports `canDropSchema()`; `holon.tenant.lifecycle.purge-required`).
-A missing participant records the failure on the lifecycle snapshot and leaves the stage for the
-next reconciliation run — a tenant is never recorded as purged or anonymised when nothing was.
-Each opt-out property exists for a deliberate, unsafe exception. A `SCHEMA_DROPPED` lifecycle
-event is published only when a schema was really dropped.
+`holon.tenant.lifecycle.anonymise-required`) and `DELETE` (a `TenantDataPurger` that reports
+`canPurge(tenantId)`, or a `TenantSchemaCleanup` that reports `canDropSchema()`;
+`holon.tenant.lifecycle.purge-required`). A registered purger that reports `canPurge == false` is
+skipped with a warning and does not count: a bean's presence says nothing about whether it can
+erase this tenant's data. A missing participant records the failure on the lifecycle snapshot and
+leaves the stage for the next reconciliation run — a tenant is never recorded as purged or
+anonymised when nothing was. Each opt-out property exists for a deliberate, unsafe exception. A
+`SCHEMA_DROPPED` lifecycle event is published only when a schema was really dropped.
+
+### Row-level erasure and export of the framework's own tables
+
+`TenantTableRegistry` (`tenant-core`) declares the tables whose rows belong to a tenant;
+`FrameworkTenantTables` is the framework's own contribution, guarded by tests that parse the real
+`V1*.sql` migrations, so a new framework table cannot be added without deciding how it is erased.
+Reserved tables that hold no single tenant's data — the cluster-wide `job_locks`, plan-level
+defaults, the unused V1 baseline tables — are excluded explicitly, with the reason.
+
+`TenantTableDataAccess` (`tenant-core`, implemented by `SqlTenantTableDataAccess` in
+`tenant-data`) reads and erases those rows per strategy. In a shared schema only
+tenant-discriminated tables are read or deleted, always with a `WHERE tenant_id = ?` predicate; an
+existing table with no tenant column is reported by `uncoveredTables(...)` and makes
+`canErase(...)` false instead of being touched unfiltered. In schema-per-tenant and
+database-per-tenant deployments the tenant connection is already scoped, so every existing table is
+covered. Tables of modules the deployment does not use do not exist and are skipped; an
+implementation that finds no table at all reports `canErase == false`, because a participant that
+would erase nothing is not an erasure participant. Erasure runs in one transaction and is
+idempotent. `tenant-admin` bridges this to `TenantDataPurger` (`canPurge` → `canErase`) and
+to the built-in exporters, which write one dataset per framework table and therefore count as
+exporting tenant data.
+
+### Durable lifecycle evidence
+
+`tenant_lifecycle_event` lives in the tenant schema and dies with it, so every offboarding
+checkpoint also appends a compact `PHASE|timestamp|details` entry to the platform tenant record
+(`_lifecycle.evidence.N`, most recent 20 kept, no personal data) **in the same transaction** as
+the snapshot save: a stage is never recorded without the evidence of what happened, and the
+evidence survives the tombstone scrub and the schema drop.
+`TenantOffboardingService.evidence(tenantId)` returns the entries oldest-first.
 
 The plain `TenantAdminService.delete(tenantId)` path is fail-closed too: purgers and the schema
 cleanup run **before** the registry row is removed, inside the same platform-scope transaction, so

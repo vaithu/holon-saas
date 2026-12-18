@@ -294,6 +294,38 @@ class DatabaseTenantAdminServiceTest {
     }
 
     @Test
+    @DisplayName("a purger that reports canPurge == false does not satisfy the fail-closed delete check")
+    void deleteFailsClosedWhenOnlyPurgerIsIncapable() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        IncapablePurger incapable = new IncapablePurger();
+        DatabaseTenantAdminService svc = serviceWith(List.of(incapable), null, true);
+
+        assertThatThrownBy(() -> svc.delete("acme"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("no TenantDataPurger bean is registered")
+                .hasMessageContaining("holon.tenant.admin.delete-requires-erasure-participant")
+                .hasMessageContaining(IncapablePurger.class.getName());
+        assertThat(incapable.purged).isEmpty();
+        verify(helper, never()).delete("acme");
+    }
+
+    @Test
+    @DisplayName("an incapable purger is skipped while a capable participant still erases and deletes")
+    void deleteSkipsIncapablePurgerAndRunsCapableOne() {
+        when(helper.findById("acme")).thenReturn(Optional.of(tenant("acme", TenantStatus.DELETED)));
+        IncapablePurger incapable = new IncapablePurger();
+        TenantDataPurger capable = mock(TenantDataPurger.class);
+        when(capable.canPurge("acme")).thenReturn(true);
+        DatabaseTenantAdminService svc = serviceWith(List.of(incapable, capable), null, true);
+
+        svc.delete("acme");
+
+        assertThat(incapable.purged).isEmpty();
+        verify(capable).purge("acme");
+        verify(helper).delete("acme");
+    }
+
+    @Test
     @DisplayName("delete of a missing tenant is a no-op")
     void deleteMissingTenantIsNoOp() {
         when(helper.findById("ghost")).thenReturn(Optional.empty());
@@ -327,6 +359,22 @@ class DatabaseTenantAdminServiceTest {
         assertThat(service.search("   ")).hasSize(1);
         verify(helper).findAll();
         verify(helper, never()).search(anyString());
+    }
+
+    /** Purger that explicitly reports it cannot erase this tenant's data. */
+    private static final class IncapablePurger implements TenantDataPurger {
+
+        private final List<String> purged = new ArrayList<>();
+
+        @Override
+        public boolean canPurge(String tenantId) {
+            return false;
+        }
+
+        @Override
+        public void purge(String tenantId) {
+            purged.add(tenantId);
+        }
     }
 
     @Test

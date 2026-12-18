@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.admin.lifecycle.export;
 
 import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -26,6 +27,16 @@ final class ExportSupport {
 	 */
 	static Map<String, List<Map<String, Object>>> collectDatasets(TenantDataExportContext context,
 			List<TenantDataExportSource> sources) {
+		return collectDatasets(context, sources, null);
+	}
+
+	/**
+	 * Collects the framework's tenant registry dataset, every registered source and — when a
+	 * {@link TenantTableDataAccess} was supplied — the framework's own tenant tables, one dataset
+	 * per table name.
+	 */
+	static Map<String, List<Map<String, Object>>> collectDatasets(TenantDataExportContext context,
+			List<TenantDataExportSource> sources, TenantTableDataAccess tenantTableDataAccess) {
 		Map<String, List<Map<String, Object>>> datasets = new LinkedHashMap<>();
 		List<Map<String, Object>> registryRows = new ArrayList<>();
 		registryRows.add(tenantRegistryRow(context.tenant()));
@@ -47,7 +58,38 @@ final class ExportSupport {
 				datasets.computeIfAbsent(name, k -> new ArrayList<>()).addAll(rows);
 			}
 		}
+		if (tenantTableDataAccess != null) {
+			mergeFrameworkDatasets(datasets, context.tenantId(), tenantTableDataAccess);
+		}
 		return datasets;
+	}
+
+	private static void mergeFrameworkDatasets(Map<String, List<Map<String, Object>>> datasets,
+			String tenantId, TenantTableDataAccess tenantTableDataAccess) {
+		Map<String, List<Map<String, Object>>> frameworkDatasets;
+		try {
+			frameworkDatasets = tenantTableDataAccess.readDatasets(tenantId);
+		} catch (Exception e) {
+			// A read failure must abort the export: silently dropping the framework tables would
+			// produce a file that looks complete while the tenant's rows are about to be erased.
+			throw new IllegalStateException(
+					"Failed to read framework tenant data for tenant '" + tenantId + "'", e);
+		}
+		if (frameworkDatasets == null || frameworkDatasets.isEmpty()) {
+			return;
+		}
+		for (Map.Entry<String, List<Map<String, Object>>> entry : frameworkDatasets.entrySet()) {
+			String name = entry.getKey();
+			if (name == null || name.isBlank()) {
+				throw new IllegalStateException("TenantTableDataAccess "
+						+ tenantTableDataAccess.getClass().getName() + " returned a blank dataset name");
+			}
+			List<Map<String, Object>> rows = entry.getValue();
+			if (rows == null || rows.isEmpty()) {
+				continue;
+			}
+			datasets.computeIfAbsent(name, k -> new ArrayList<>()).addAll(rows);
+		}
 	}
 
 	static Map<String, Object> tenantRegistryRow(TenantDetails tenant) {

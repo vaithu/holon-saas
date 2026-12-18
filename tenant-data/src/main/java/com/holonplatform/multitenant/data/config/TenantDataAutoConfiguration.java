@@ -8,7 +8,11 @@ import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import com.holonplatform.multitenant.data.datasource.BoundedTenantDataSourceRegistry;
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
+import com.holonplatform.multitenant.data.lifecycle.SqlTenantTableDataAccess;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
+import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
+import com.holonplatform.multitenant.lifecycle.TenantTableRegistry;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.flywaydb.core.Flyway;
@@ -25,6 +29,8 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+
+import java.util.List;
 
 /**
  * Spring Boot auto-configuration for the multi-tenant data layer.
@@ -220,6 +226,36 @@ public class TenantDataAutoConfiguration {
 	public TenantDataSourceRegistry tenantDataSourceRegistry(TenantDataSourceProvider provider,
 			TenantDataProperties properties) {
 		return new BoundedTenantDataSourceRegistry(provider, properties.getMaxPools());
+	}
+
+	// -------------------------------------------------------------------------
+	// TenantTableDataAccess — row-level erasure/export over tenant-schema tables
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Registers the {@link TenantTableDataAccess} bean used by tenant offboarding to export
+	 * and erase a tenant's rows in its tenant-schema tables.
+	 *
+	 * <p>Descriptors come from every {@link TenantTableRegistry} bean. When the application
+	 * declares no registry bean, {@link FrameworkTenantTables#registry()} supplies the framework's
+	 * own tables; an application that declares its own registries controls the full list (and can
+	 * include {@link FrameworkTenantTables#registry()} to extend rather than replace the
+	 * framework's tables). {@code @ConditionalOnBean(TenantDataSourceRegistry.class)} is checked
+	 * here (method declaration order matters: the registry bean above is already registered when
+	 * this condition is evaluated).
+	 */
+	@Bean
+	@ConditionalOnBean(TenantDataSourceRegistry.class)
+	@ConditionalOnMissingBean(TenantTableDataAccess.class)
+	public TenantTableDataAccess tenantTableDataAccess(
+			TenantDataSourceRegistry registry,
+			TenantDataProperties properties,
+			ObjectProvider<TenantTableRegistry> registries) {
+		List<TenantTableRegistry> tableRegistries = registries.orderedStream().toList();
+		if (tableRegistries.isEmpty()) {
+			tableRegistries = List.of(FrameworkTenantTables.registry());
+		}
+		return new SqlTenantTableDataAccess(registry, properties.getSchemaStrategy(), tableRegistries);
 	}
 
 	// -------------------------------------------------------------------------

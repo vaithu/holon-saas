@@ -11,6 +11,10 @@ import com.holonplatform.multitenant.data.datasource.BoundedTenantDataSourceRegi
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
+import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
+import com.holonplatform.multitenant.lifecycle.TenantTableDescriptor;
+import com.holonplatform.multitenant.lifecycle.TenantTableRegistry;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
@@ -114,6 +118,36 @@ class TenantDataAutoConfigurationTest {
 					// Registry is created with the configured max size
 					assertThat(ctx).hasSingleBean(TenantDataSourceRegistry.class);
 				});
+	}
+
+	// -------------------------------------------------------------------------
+	// TenantTableDataAccess
+	// -------------------------------------------------------------------------
+
+	@Test
+	void autoConfig_doesNotRegisterTenantTableDataAccess_withoutRegistry() {
+		contextRunner.run(ctx ->
+				assertThat(ctx).doesNotHaveBean(TenantTableDataAccess.class));
+	}
+
+	@Test
+	void autoConfig_registersTenantTableDataAccess_withFrameworkTablesByDefault() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.run(ctx -> {
+					assertThat(ctx).hasSingleBean(TenantTableDataAccess.class);
+					assertThat(ctx.getBean(TenantTableDataAccess.class).tables())
+							.isEqualTo(FrameworkTenantTables.ALL);
+				});
+	}
+
+	@Test
+	void autoConfig_tenantTableDataAccess_usesApplicationRegistryBeansWhenPresent() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class, CustomTenantTableRegistryConfig.class)
+				.run(ctx -> assertThat(ctx.getBean(TenantTableDataAccess.class).tables())
+						.extracting(TenantTableDescriptor::tableName)
+						.containsExactly("crm_account"));
 	}
 
 	// -------------------------------------------------------------------------
@@ -408,6 +442,15 @@ class TenantDataAutoConfigurationTest {
 					.setType(EmbeddedDatabaseType.H2)
 					.setName("tenant_" + id + "_" + System.nanoTime())
 					.build();
+		}
+	}
+
+	@Configuration
+	static class CustomTenantTableRegistryConfig {
+		@Bean
+		TenantTableRegistry tenantTableRegistry() {
+			return () -> List.of(
+					TenantTableDescriptor.of("crm_account", "tenant_id", "test"));
 		}
 	}
 }

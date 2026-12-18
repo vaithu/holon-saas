@@ -9,6 +9,7 @@ import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.internal.DefaultTenantOffboardingService;
 import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper;
 import com.holonplatform.multitenant.admin.internal.TenantLifecycleStore;
+import com.holonplatform.multitenant.admin.internal.TenantTableDataPurger;
 import com.holonplatform.multitenant.admin.lifecycle.TenantDataAnonymizer;
 import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingException;
@@ -30,6 +31,8 @@ import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleEvent;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
+import com.holonplatform.multitenant.lifecycle.TenantTableDescriptor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -261,6 +264,7 @@ class DefaultTenantOffboardingServiceTest {
 		assertThatThrownBy(() -> service.resume("acme")).isInstanceOf(SecurityException.class);
 		assertThatThrownBy(() -> service.status("acme")).isInstanceOf(SecurityException.class);
 		assertThatThrownBy(() -> service.isTombstoned("acme")).isInstanceOf(SecurityException.class);
+		assertThatThrownBy(() -> service.evidence("acme")).isInstanceOf(SecurityException.class);
 	}
 
 	// ── Termination + export ──────────────────────────────────────────────────
@@ -363,6 +367,8 @@ class DefaultTenantOffboardingServiceTest {
 		assertThat(snapshot.state()).isEqualTo(OffboardingState.TERMINATED);
 		assertThat(snapshot.stage()).isEqualTo(OffboardingStage.TERMINATED);
 		assertThat(snapshot.exportPath()).isNull();
+		assertThat(service.evidence("acme"))
+				.anyMatch(entry -> entry.startsWith("EXPORTED|") && entry.endsWith("exportPathRecorded=false"));
 	}
 
 	@Test
@@ -571,6 +577,10 @@ class DefaultTenantOffboardingServiceTest {
 		assertThat(eventsOf(events, TenantLifecycleEvent.class))
 				.extracting(TenantLifecycleEvent::getPhase)
 				.contains(TenantLifecycleEvent.Phase.ANONYMISED, TenantLifecycleEvent.Phase.COMPLETED);
+		assertThat(service.evidence("acme"))
+				.anyMatch(entry -> entry.startsWith("ANONYMISED|")
+						&& entry.contains("participants=1")
+						&& entry.contains(anonymizer.getClass().getName()));
 	}
 
 	@Test
@@ -722,6 +732,8 @@ class DefaultTenantOffboardingServiceTest {
 		assertThat(eventsOf(events, TenantLifecycleEvent.class))
 				.extracting(TenantLifecycleEvent::getPhase)
 				.doesNotContain(TenantLifecycleEvent.Phase.SCHEMA_DROPPED);
+		assertThat(service.evidence("acme"))
+				.anyMatch(entry -> entry.startsWith("SCHEMA_DROPPED|") && entry.endsWith("schemaDropped=false"));
 	}
 
 	@Test
@@ -799,6 +811,128 @@ class DefaultTenantOffboardingServiceTest {
 		assertThat(service.isTombstoned("acme")).isFalse();
 	}
 
+	// ── Purger capability and durable evidence ────────────────────────────────
+
+	@Test
+	@DisplayName("a purger that reports canPurge == false is skipped and does not count as a participant")
+	void incapablePurgerIsSkippedAndFailsClosed() {
+		RecordingPurger incapable = new RecordingPurger(false);
+		DefaultTenantOffboardingService service = service(
+				List.of(exporterWithSource()), List.of(incapable), List.of(), properties, null);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isZero();
+		assertThat(incapable.purged).isEmpty();
+		TenantLifecycleSnapshot failed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(failed.stage()).isEqualTo(OffboardingStage.TERMINATED);
+		assertThat(failed.failure())
+				.contains("No TenantDataPurger")
+				.contains("holon.tenant.lifecycle.purge-required")
+				.contains(RecordingPurger.class.getName());
+		assertThat(service.evidence("acme")).noneMatch(entry -> entry.startsWith("PURGED|"));
+	}
+
+	@Test
+	@DisplayName("Mockito purgers count only when canPurge is stubbed true")
+	void mockPurgerCapabilityMustBeStubbed() {
+		TenantDataPurger unstubbed = mock(TenantDataPurger.class);
+		TenantDataPurger capable = mock(TenantDataPurger.class);
+		when(capable.canPurge("acme")).thenReturn(true);
+		DefaultTenantOffboardingService service = service(
+				List.of(exporterWithSource()), List.of(unstubbed, capable), List.of(), properties, null);
+
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+
+		assertThat(service.reconcile()).isEqualTo(1);
+		verify(capable).purge("acme");
+		verify(unstubbed, never()).purge(anyString());
+		TenantLifecycleSnapshot completed = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(completed.stage()).isEqualTo(OffboardingStage.COMPLETED);
+		assertThat(service.evidence("acme"))
+				.anyMatch(entry -> entry.startsWith("PURGED|") && entry.contains("participants=1"));
+	}
+
+	@Test
+	@DisplayName("offboarding records one durable evidence entry per checkpoint without personal data")
+	void offboardingRecordsEvidencePerCheckpoint() {
+		List<String> erased = new ArrayList<>();
+		TenantTableDataAccess access = new TenantTableDataAccess() {
+			@Override
+			public List<TenantTableDescriptor> tables() {
+				return List.of(TenantTableDescriptor.of("tenant_users", "tenant_id", "tenant-users"));
+			}
+
+			@Override
+			public boolean canErase(String tenantId) {
+				return true;
+			}
+
+			@Override
+			public List<String> uncoveredTables(String tenantId) {
+				return List.of("tenant_billing_invoice_sequence");
+			}
+
+			@Override
+			public int erase(String tenantId) {
+				erased.add(tenantId);
+				return 2;
+			}
+
+			@Override
+			public Map<String, List<Map<String, Object>>> readDatasets(String tenantId) {
+				return Map.of();
+			}
+		};
+		TenantTableDataPurger bridge = new TenantTableDataPurger(access);
+		DefaultTenantOffboardingService service = service(
+				List.of(exporterWithSource()), List.of(bridge), List.of());
+
+		service.suspend("acme", "customer PII secret reason");
+		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
+				.reason("customer PII secret reason")
+				.disposition(DataDisposition.DELETE)
+				.retention(Duration.ZERO)
+				.build());
+		clock.set(terminated.purgeAfter().plusSeconds(1));
+		assertThat(service.reconcile()).isEqualTo(1);
+
+		List<String> evidence = service.evidence("acme");
+		assertThat(evidence).hasSize(7);
+		assertThat(evidence)
+				.extracting(entry -> entry.substring(0, entry.indexOf('|')))
+				.containsExactly("SUSPENDING", "TERMINATING", "EXPORTED", "TERMINATED",
+						"PURGED", "SCHEMA_DROPPED", "COMPLETED");
+		for (String entry : evidence) {
+			assertThat(entry.split("\\|", -1)).hasSize(3);
+		}
+		assertThat(evidence).noneMatch(entry -> entry.contains("customer PII secret reason"));
+		assertThat(evidence).noneMatch(entry -> entry.contains("Acme Corporation"));
+		assertThat(evidence).noneMatch(entry -> entry.contains("en-AU"));
+		assertThat(evidence).noneMatch(entry -> entry.contains("keep-me"));
+		assertThat(evidence.get(2)).contains("format=JSONL").contains("exportPathRecorded=true");
+		assertThat(evidence.get(4))
+				.contains("participants=1")
+				.contains(TenantTableDataPurger.class.getName())
+				.contains("uncovered=tenant_billing_invoice_sequence");
+		assertThat(evidence.get(5)).contains("schemaDropped=true");
+		assertThat(evidence.get(6)).contains("disposition=DELETE");
+		assertThat(erased).containsExactly("acme");
+
+		// The scrubbed tombstone keeps the evidence even though every identifying field is gone.
+		TenantDetails stored = tenantStore.get("acme");
+		assertThat(stored.name()).isNull();
+		assertThat(TenantLifecycleAttributes.evidenceOf(stored)).isEqualTo(evidence);
+	}
+
 	// ── Test clock ────────────────────────────────────────────────────────────
 
 	static final class MutableClock extends Clock {
@@ -826,6 +960,27 @@ class DefaultTenantOffboardingServiceTest {
 		@Override
 		public Instant instant() {
 			return instant;
+		}
+	}
+
+	/** A purger with an explicit capability and a record of the calls it received. */
+	private static final class RecordingPurger implements TenantDataPurger {
+
+		private final List<String> purged = new ArrayList<>();
+		private final boolean capable;
+
+		RecordingPurger(boolean capable) {
+			this.capable = capable;
+		}
+
+		@Override
+		public boolean canPurge(String tenantId) {
+			return capable;
+		}
+
+		@Override
+		public void purge(String tenantId) {
+			purged.add(tenantId);
 		}
 	}
 }

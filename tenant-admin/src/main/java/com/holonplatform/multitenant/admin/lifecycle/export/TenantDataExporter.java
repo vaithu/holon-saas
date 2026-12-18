@@ -31,7 +31,9 @@ public interface TenantDataExporter {
 	 * would produce nothing but the registry row must say so: the framework then fails closed
 	 * (when {@code holon.tenant.lifecycle.export-required} is true) instead of recording the
 	 * tenant as {@code EXPORTED} after writing no tenant data at all. The built-in JSONL/CSV
-	 * exporters return {@code false} when no {@link TenantDataExportSource} bean is registered.
+	 * exporters return {@code false} when neither a {@link TenantDataExportSource} bean nor a
+	 * {@link com.holonplatform.multitenant.lifecycle.TenantTableDataAccess} bean is registered;
+	 * the framework's own tenant tables are tenant data.
 	 *
 	 * <p>Defaults to {@code true}, so a custom exporter is assumed to export the tenant's data
 	 * unless it declares otherwise.

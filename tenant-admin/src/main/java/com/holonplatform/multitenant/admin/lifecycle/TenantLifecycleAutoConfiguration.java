@@ -5,6 +5,7 @@ import com.holonplatform.multitenant.admin.internal.DefaultTenantOffboardingServ
 import com.holonplatform.multitenant.admin.internal.TenantCacheInvalidationListener;
 import com.holonplatform.multitenant.admin.internal.TenantDetailsDatastoreHelper;
 import com.holonplatform.multitenant.admin.internal.TenantLifecycleStore;
+import com.holonplatform.multitenant.admin.internal.TenantTableDataPurger;
 import com.holonplatform.multitenant.admin.lifecycle.export.CsvTenantDataExporter;
 import com.holonplatform.multitenant.admin.lifecycle.export.JsonlTenantDataExporter;
 import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExportSource;
@@ -16,10 +17,12 @@ import com.holonplatform.multitenant.job.NoOpJobLock;
 import com.holonplatform.multitenant.lifecycle.ApplicationEventTenantCacheInvalidationPublisher;
 import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
 import com.holonplatform.multitenant.lifecycle.TenantSchemaCleanup;
+import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -69,7 +72,9 @@ import java.util.Optional;
 @org.springframework.boot.autoconfigure.AutoConfigureAfter(name = {
 		"com.holonplatform.multitenant.admin.TenantAdminAutoConfiguration",
 		"com.holonplatform.multitenant.onboarding.config.TenantOnboardingAutoConfiguration",
-		"com.holonplatform.multitenant.job.JobLockAutoConfiguration" })
+		"com.holonplatform.multitenant.job.JobLockAutoConfiguration",
+		// So @ConditionalOnBean(TenantTableDataAccess.class) sees the row-level data access bean
+		"com.holonplatform.multitenant.data.config.TenantDataAutoConfiguration" })
 @EnableConfigurationProperties(TenantLifecycleProperties.class)
 @EnableScheduling
 public class TenantLifecycleAutoConfiguration {
@@ -124,15 +129,36 @@ public class TenantLifecycleAutoConfiguration {
 
 		@Bean
 		public JsonlTenantDataExporter jsonlTenantDataExporter(
-				ObjectProvider<TenantDataExportSource> sources) {
-			return new JsonlTenantDataExporter(sources.orderedStream().toList());
+				ObjectProvider<TenantDataExportSource> sources,
+				ObjectProvider<TenantTableDataAccess> tenantTableDataAccess) {
+			return new JsonlTenantDataExporter(sources.orderedStream().toList(),
+					tenantTableDataAccess.getIfAvailable());
 		}
 
 		@Bean
 		public CsvTenantDataExporter csvTenantDataExporter(
-				ObjectProvider<TenantDataExportSource> sources) {
-			return new CsvTenantDataExporter(sources.orderedStream().toList());
+				ObjectProvider<TenantDataExportSource> sources,
+				ObjectProvider<TenantTableDataAccess> tenantTableDataAccess) {
+			return new CsvTenantDataExporter(sources.orderedStream().toList(),
+					tenantTableDataAccess.getIfAvailable());
 		}
+	}
+
+	/**
+	 * Row-level erasure participant backed by the framework's {@link TenantTableDataAccess}.
+	 *
+	 * <p>Registered only when a {@code TenantTableDataAccess} bean exists: in a deployment
+	 * without one there is no row-level erasure path, and registering a bridge that erases
+	 * nothing would satisfy the fail-closed participant check while leaving rows behind. The
+	 * bridge still asks the data access whether it can erase this tenant
+	 * ({@link com.holonplatform.multitenant.admin.service.TenantDataPurger#canPurge(String)}), so
+	 * an access that cannot isolate every existing table is skipped as a non-participant.
+	 */
+	@Bean
+	@ConditionalOnBean(TenantTableDataAccess.class)
+	@ConditionalOnMissingBean(TenantTableDataPurger.class)
+	public TenantTableDataPurger tenantTableDataPurger(TenantTableDataAccess tenantTableDataAccess) {
+		return new TenantTableDataPurger(tenantTableDataAccess);
 	}
 
 	@Bean

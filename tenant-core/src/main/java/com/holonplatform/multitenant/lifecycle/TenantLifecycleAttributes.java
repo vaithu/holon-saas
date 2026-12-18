@@ -5,6 +5,11 @@ import com.holonplatform.multitenant.TenantDetails;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -50,6 +55,21 @@ public final class TenantLifecycleAttributes {
 
 	/** JSON array of provisioning history entries, owned by the onboarding module. */
 	public static final String PROVISIONING_HISTORY = "_provisioning.history";
+
+	/**
+	 * Prefix of the numbered durable evidence keys ({@code _lifecycle.evidence.1} ...
+	 * {@code _lifecycle.evidence.N}).
+	 *
+	 * <p>The per-tenant {@code tenant_lifecycle_event} table is dropped with the tenant schema,
+	 * so what offboarding actually did is recorded on the platform tenant record instead. Each
+	 * value is a compact {@code PHASE|timestamp|details} string and must never contain personal
+	 * data (no termination reason, no tenant name/locale/attributes): the entry survives the
+	 * tombstone scrub and stays readable after the tenant's own data is gone.
+	 */
+	public static final String EVIDENCE_PREFIX = PREFIX + "evidence.";
+
+	/** Cap on retained evidence entries; the oldest entries are dropped first. */
+	public static final int MAX_EVIDENCE_ENTRIES = 20;
 
 	private TenantLifecycleAttributes() {
 	}
@@ -140,6 +160,111 @@ public final class TenantLifecycleAttributes {
 	/** Formats a duration for storage; {@code null} stays {@code null}. */
 	public static String formatDuration(Duration duration) {
 		return duration == null ? null : duration.toString();
+	}
+
+	/**
+	 * Returns the attribute key of the evidence entry at {@code index} ({@link #EVIDENCE_PREFIX}
+	 * followed by a 1-based, bounded position).
+	 *
+	 * @throws IllegalArgumentException when {@code index} is less than 1
+	 */
+	public static String evidenceKey(int index) {
+		if (index < 1) {
+			throw new IllegalArgumentException("Evidence index must be >= 1");
+		}
+		return EVIDENCE_PREFIX + index;
+	}
+
+	/**
+	 * Formats one evidence entry as {@code PHASE|timestamp|details}. Details are sanitised so a
+	 * value can never break the three-field shape or inject line breaks; callers must pass only
+	 * non-personal facts (phases, dispositions, counts, class and table names).
+	 */
+	public static String evidenceEntry(String phase, Instant at, String details) {
+		if (phase == null || phase.isBlank()) {
+			throw new IllegalArgumentException("Evidence phase must not be blank");
+		}
+		Instant timestamp = at != null ? at : Instant.now();
+		return sanitizeEvidenceField(phase.trim()) + "|" + timestamp + "|" + sanitizeEvidenceField(details);
+	}
+
+	/**
+	 * Returns the persisted evidence entries for a tenant, oldest first.
+	 *
+	 * <p>Malformed numbered keys are ignored rather than failing closed: unlike the lifecycle
+	 * state, corrupt evidence must not make the tenant registry unreadable.
+	 */
+	public static List<String> evidenceOf(TenantDetails tenant) {
+		if (tenant == null) {
+			return List.of();
+		}
+		List<Map.Entry<Integer, String>> indexed = new ArrayList<>();
+		tenant.attributes().forEach((key, value) -> {
+			if (key == null || value == null || !key.startsWith(EVIDENCE_PREFIX)) {
+				return;
+			}
+			String suffix = key.substring(EVIDENCE_PREFIX.length());
+			try {
+				int index = Integer.parseInt(suffix);
+				if (index > 0) {
+					indexed.add(Map.entry(index, value));
+				}
+			} catch (NumberFormatException ignored) {
+				// Not a numbered evidence key; leave it untouched.
+			}
+		});
+		if (indexed.isEmpty()) {
+			return List.of();
+		}
+		indexed.sort(Comparator.comparingInt(entry -> entry.getKey()));
+		return List.copyOf(indexed.stream().map(Map.Entry::getValue).toList());
+	}
+
+	/**
+	 * Appends one evidence entry, keeping only the most recent {@link #MAX_EVIDENCE_ENTRIES}
+	 * entries so the tenant record cannot grow without bound.
+	 */
+	public static List<String> appendEvidence(List<String> existing, String entry) {
+		List<String> next = new ArrayList<>();
+		if (existing != null) {
+			for (String value : existing) {
+				if (value != null && !value.isBlank()) {
+					next.add(value);
+				}
+			}
+		}
+		if (entry != null && !entry.isBlank()) {
+			next.add(entry);
+		}
+		if (next.size() > MAX_EVIDENCE_ENTRIES) {
+			next = new ArrayList<>(next.subList(next.size() - MAX_EVIDENCE_ENTRIES, next.size()));
+		}
+		return List.copyOf(next);
+	}
+
+	/**
+	 * Maps evidence entries to their numbered storage attributes ({@code _lifecycle.evidence.1..N}),
+	 * preserving order.
+	 */
+	public static Map<String, String> evidenceAttributes(List<String> entries) {
+		Map<String, String> attributes = new LinkedHashMap<>();
+		if (entries != null) {
+			int index = 1;
+			for (String entry : entries) {
+				if (entry != null && !entry.isBlank()) {
+					attributes.put(evidenceKey(index++), entry);
+				}
+			}
+		}
+		return attributes;
+	}
+
+	private static String sanitizeEvidenceField(String value) {
+		if (value == null) {
+			return "";
+		}
+		String cleaned = value.replace('|', '/').replace('\r', ' ').replace('\n', ' ').trim();
+		return cleaned;
 	}
 
 	private static <E extends Enum<E>> Optional<E> parseEnum(TenantDetails tenant, String key, Class<E> type) {

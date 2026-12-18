@@ -42,10 +42,12 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -80,14 +82,23 @@ import java.util.function.Supplier;
  * <h2>Fail-closed disposition</h2>
  * <p>A disposition step never records success without a participant. ANONYMISE requires at
  * least one {@link TenantDataAnonymizer} bean. DELETE requires at least one erasure participant:
- * a {@link TenantDataPurger} bean, or a {@link TenantSchemaCleanup} bean that reports
+ * a {@link TenantDataPurger} that reports {@link TenantDataPurger#canPurge(String)} for the
+ * tenant, or a {@link TenantSchemaCleanup} bean that reports
  * {@link TenantSchemaCleanup#canDropSchema()} — dropping the tenant schema and evicting its pool
  * erases a schema-per-tenant deployment's data, but a cleanup wired for a shared-schema or
- * database-per-tenant deployment cannot and must not be counted. When the required participant is
+ * database-per-tenant deployment cannot and must not be counted. A registered purger that reports
+ * {@code canPurge == false} is skipped with a warning and does not count: presence of a bean says
+ * nothing about whether it can erase this tenant's data. When the required participant is
  * missing the step throws {@link TenantOffboardingException} naming the unsafe opt-out property
  * ({@code holon.tenant.lifecycle.anonymise-required=false} or
  * {@code holon.tenant.lifecycle.purge-required=false}); the failure is recorded on the lifecycle
  * snapshot and the stage is left for the next reconciliation retry.
+ *
+ * <h2>Durable evidence</h2>
+ * <p>The per-tenant {@code tenant_lifecycle_event} table is dropped with the tenant schema, so
+ * each checkpoint also appends a compact {@code PHASE|timestamp|details} entry to the platform
+ * tenant record ({@code _lifecycle.evidence.N}, capped and free of personal data) in the same
+ * transaction as the snapshot save; {@link #evidence(String)} returns them oldest-first.
  *
  * <h2>Fail-closed export</h2>
  * <p>The export step applies the same rule to exporters: a matching
@@ -186,7 +197,8 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 					.failure(null)
 					.build();
 			TenantStatus previousStatus = tenant.status();
-			TenantLifecycleSnapshot saved = store.saveSnapshot(next);
+			TenantLifecycleSnapshot saved = store.saveSnapshot(next,
+					evidenceEntry(TenantLifecycleEvent.Phase.SUSPENDING, now, "state=SUSPENDING"));
 			afterCommit(() -> {
 				invalidateCaches(tenantId, "offboard-suspending");
 				publishLifecycleEvent(saved, previousStatus, TenantStatus.SUSPENDED,
@@ -234,6 +246,15 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 		return inPlatform(() -> store.findTenant(tenantId)
 				.map(TenantLifecycleAttributes::isTombstoned)
 				.orElse(false));
+	}
+
+	@Override
+	public List<String> evidence(String tenantId) {
+		Objects.requireNonNull(tenantId, "tenantId must not be null");
+		authorizer.authorize("offboard.evidence");
+		return inPlatform(() -> store.findTenant(tenantId)
+				.map(TenantLifecycleAttributes::evidenceOf)
+				.orElse(List.of()));
 	}
 
 	// -------------------------------------------------------------------------
@@ -322,7 +343,10 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 					.failure(null)
 					.build();
 			TenantStatus previousStatus = tenant.status();
-			TenantLifecycleSnapshot saved = store.saveSnapshot(next);
+			TenantLifecycleSnapshot saved = store.saveSnapshot(next,
+					evidenceEntry(TenantLifecycleEvent.Phase.TERMINATING, now,
+							"disposition=" + next.disposition().name()
+									+ ";exportFormat=" + next.exportFormat().name()));
 			afterCommit(() -> {
 				invalidateCaches(tenantId, "offboard-terminating");
 				publishLifecycleEvent(saved, previousStatus, TenantStatus.SUSPENDED,
@@ -396,9 +420,14 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 					.exportPath(exportPath)
 					.failure(null)
 					.build();
-			current = saveSnapshotInTransaction(exported, saved -> publishLifecycleEvent(saved,
-					TenantStatus.SUSPENDED, TenantStatus.SUSPENDED, TenantLifecycleEvent.Phase.EXPORTED,
-					detail("exportPath", saved.exportPath())));
+			current = saveSnapshotInTransaction(exported,
+					evidenceEntry(TenantLifecycleEvent.Phase.EXPORTED, clock.instant(),
+							"format=" + exported.exportFormat().name()
+									+ ";exportPathRecorded=" + (exported.exportPath() != null)),
+					saved -> publishLifecycleEvent(saved,
+							TenantStatus.SUSPENDED, TenantStatus.SUSPENDED,
+							TenantLifecycleEvent.Phase.EXPORTED,
+							detail("exportPath", saved.exportPath())));
 		}
 
 		if (!lockHeld.getAsBoolean()) {
@@ -417,13 +446,16 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 				.failure(null)
 				.build();
 		TenantStatus previousStatus = tenant.status();
-		return saveSnapshotInTransaction(finalized, saved -> {
-			invalidateCaches(tenantId, "offboard-terminated");
-			publishLifecycleEvent(saved, previousStatus, TenantStatus.DELETED,
-					TenantLifecycleEvent.Phase.TERMINATED,
-					detail("disposition", saved.disposition().name()));
-			notifyStatusChanged(tenantId, previousStatus, TenantStatus.DELETED);
-		});
+		return saveSnapshotInTransaction(finalized,
+				evidenceEntry(TenantLifecycleEvent.Phase.TERMINATED, now,
+						"disposition=" + finalized.disposition().name()),
+				saved -> {
+					invalidateCaches(tenantId, "offboard-terminated");
+					publishLifecycleEvent(saved, previousStatus, TenantStatus.DELETED,
+							TenantLifecycleEvent.Phase.TERMINATED,
+							detail("disposition", saved.disposition().name()));
+					notifyStatusChanged(tenantId, previousStatus, TenantStatus.DELETED);
+				});
 	}
 
 	private TenantLifecycleSnapshot applyDisposition(TenantLifecycleSnapshot snapshot, BooleanSupplier lockHeld) {
@@ -436,24 +468,36 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 							"Job lock lease lost before data disposition — deferring");
 				}
 				if (current.disposition() == DataDisposition.DELETE) {
-					runPurgers(tenantId);
+					PurgeSummary purge = runPurgers(tenantId);
 					TenantLifecycleSnapshot applied = current.toBuilder()
 							.stage(OffboardingStage.DISPOSITION_APPLIED)
 							.failure(null)
 							.build();
-					current = saveSnapshotInTransaction(applied, saved -> publishLifecycleEvent(saved,
-							TenantStatus.DELETED, TenantStatus.DELETED, TenantLifecycleEvent.Phase.PURGED,
-							detail("disposition", "DELETE")));
+					String evidenceDetails = "participants=" + purge.participants()
+							+ ";classes=" + joinOrNone(purge.participantClasses())
+							+ ";uncovered=" + joinOrNone(purge.uncoveredTables());
+					current = saveSnapshotInTransaction(applied,
+							evidenceEntry(TenantLifecycleEvent.Phase.PURGED, clock.instant(), evidenceDetails),
+							saved -> publishLifecycleEvent(saved,
+									TenantStatus.DELETED, TenantStatus.DELETED,
+									TenantLifecycleEvent.Phase.PURGED,
+									detail("disposition", "DELETE")));
 				} else {
 					TenantDetails tenant = inPlatform(() -> store.requireTenant(tenantId));
-					runAnonymisers(tenantId, tenant);
+					List<String> anonymiserClasses = runAnonymisers(tenantId, tenant);
 					TenantLifecycleSnapshot applied = current.toBuilder()
 							.stage(OffboardingStage.DISPOSITION_APPLIED)
 							.failure(null)
 							.build();
-					current = saveSnapshotInTransaction(applied, saved -> publishLifecycleEvent(saved,
-							TenantStatus.DELETED, TenantStatus.DELETED, TenantLifecycleEvent.Phase.ANONYMISED,
-							detail("disposition", "ANONYMISE")));
+					String evidenceDetails = "participants=" + anonymiserClasses.size()
+							+ ";classes=" + joinOrNone(anonymiserClasses);
+					current = saveSnapshotInTransaction(applied,
+							evidenceEntry(TenantLifecycleEvent.Phase.ANONYMISED, clock.instant(),
+									evidenceDetails),
+							saved -> publishLifecycleEvent(saved,
+									TenantStatus.DELETED, TenantStatus.DELETED,
+									TenantLifecycleEvent.Phase.ANONYMISED,
+									detail("disposition", "ANONYMISE")));
 				}
 			}
 
@@ -471,12 +515,15 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 						.stage(OffboardingStage.SCHEMA_DROPPED)
 						.failure(null)
 						.build();
-				current = saveSnapshotInTransaction(dropped, saved -> {
-					if (schemaDropped) {
-						publishLifecycleEvent(saved, TenantStatus.DELETED, TenantStatus.DELETED,
-								TenantLifecycleEvent.Phase.SCHEMA_DROPPED, Map.of());
-					}
-				});
+				current = saveSnapshotInTransaction(dropped,
+						evidenceEntry(TenantLifecycleEvent.Phase.SCHEMA_DROPPED, clock.instant(),
+								"schemaDropped=" + schemaDropped),
+						saved -> {
+							if (schemaDropped) {
+								publishLifecycleEvent(saved, TenantStatus.DELETED, TenantStatus.DELETED,
+										TenantLifecycleEvent.Phase.SCHEMA_DROPPED, Map.of());
+							}
+						});
 			}
 
 			// Clearing cached pools is required for both dispositions; deletion's schema drop
@@ -489,12 +536,15 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 					.tombstoned(true)
 					.failure(null)
 					.build();
-			return saveScrubbedSnapshotInTransaction(completed, saved -> {
-				invalidateCaches(tenantId, "offboard-completed");
-				publishLifecycleEvent(saved, TenantStatus.DELETED, TenantStatus.DELETED,
-						TenantLifecycleEvent.Phase.COMPLETED,
-						detail("disposition", saved.disposition().name()));
-			});
+			return saveScrubbedSnapshotInTransaction(completed,
+					evidenceEntry(TenantLifecycleEvent.Phase.COMPLETED, clock.instant(),
+							"disposition=" + completed.disposition().name()),
+					saved -> {
+						invalidateCaches(tenantId, "offboard-completed");
+						publishLifecycleEvent(saved, TenantStatus.DELETED, TenantStatus.DELETED,
+								TenantLifecycleEvent.Phase.COMPLETED,
+								detail("disposition", saved.disposition().name()));
+					});
 		} catch (RuntimeException e) {
 			recordFailure(current, e);
 			throw e;
@@ -560,8 +610,24 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 		return targetDirectory.toString();
 	}
 
-	private void runPurgers(String tenantId) {
-		List<TenantDataPurger> participants = purgers.stream().filter(Objects::nonNull).toList();
+	private PurgeSummary runPurgers(String tenantId) {
+		List<TenantDataPurger> registered = purgers.stream().filter(Objects::nonNull).toList();
+		List<TenantDataPurger> participants = new ArrayList<>();
+		List<String> skipped = new ArrayList<>();
+		for (TenantDataPurger purger : registered) {
+			// A registered bean is not a participant that can erase this tenant's data: a bridge to
+			// a data access that cannot isolate every existing tenant table (or a purger whose
+			// backing store is absent for this tenant) must be skipped, not counted, or the step
+			// would record PURGED while rows remain.
+			boolean capable = TenantContext.callInPlatformScope(() -> purger.canPurge(tenantId));
+			if (capable) {
+				participants.add(purger);
+			} else {
+				skipped.add(purger.getClass().getName());
+				log.warn("TenantDataPurger '{}' reports canPurge(tenantId) == false for tenant '{}' — "
+						+ "skipping it as an erasure non-participant", purger.getClass().getName(), tenantId);
+			}
+		}
 		if (participants.isEmpty() && !canDropSchema()) {
 			// A TenantSchemaCleanup that can actually drop a schema counts as a participant: the
 			// later SCHEMA_DROPPED stage drops the schema and evicts the pool, which erases a
@@ -569,13 +635,17 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 			// (wired without its delegate, e.g. a shared-schema deployment) does not: with no
 			// participant at all nothing can be erased.
 			if (properties.isPurgeRequired()) {
-				throw new TenantOffboardingException(tenantId,
-						"No TenantDataPurger bean and no TenantSchemaCleanup bean that can drop a schema "
-								+ "for the DELETE disposition, and holon.tenant.lifecycle.purge-required is true "
-								+ "(fail closed). Register a purger (or a schema cleanup for a schema-per-tenant "
-								+ "deployment) or explicitly opt out by setting "
-								+ "holon.tenant.lifecycle.purge-required=false (unsafe: tenant data is "
-								+ "recorded as purged without being erased).");
+				String message = "No TenantDataPurger bean and no TenantSchemaCleanup bean that can drop a schema "
+						+ "for the DELETE disposition, and holon.tenant.lifecycle.purge-required is true "
+						+ "(fail closed). Register a purger (or a schema cleanup for a schema-per-tenant "
+						+ "deployment) or explicitly opt out by setting "
+						+ "holon.tenant.lifecycle.purge-required=false (unsafe: tenant data is "
+						+ "recorded as purged without being erased).";
+				if (!skipped.isEmpty()) {
+					message += " Skipped purger(s) that report canPurge(tenantId) == false for tenant '"
+							+ tenantId + "': " + String.join(", ", skipped) + ".";
+				}
+				throw new TenantOffboardingException(tenantId, message);
 			}
 			log.warn("No TenantDataPurger or TenantSchemaCleanup registered for the DELETE disposition "
 					+ "and purge-required=false — marking tenant '{}' as purged without erasing its data",
@@ -599,9 +669,37 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 			}
 			throw failure;
 		}
+		List<String> classes = participants.stream().map(purger -> purger.getClass().getName()).toList();
+		return new PurgeSummary(participants.size(), classes, uncoveredTablesFor(tenantId, participants));
 	}
 
-	private void runAnonymisers(String tenantId, TenantDetails tenant) {
+	/**
+	 * Reports the tables a bridge participant's data access left untouched, for durable evidence.
+	 * Best effort: evidence must never fail an otherwise successful purge.
+	 */
+	private List<String> uncoveredTablesFor(String tenantId, List<TenantDataPurger> participants) {
+		try {
+			return TenantContext.callInPlatformScope(() -> {
+				Set<String> uncovered = new LinkedHashSet<>();
+				for (TenantDataPurger purger : participants) {
+					if (purger instanceof TenantTableDataPurger bridge) {
+						try {
+							uncovered.addAll(bridge.uncoveredTables(tenantId));
+						} catch (RuntimeException e) {
+							log.warn("Could not read uncovered tenant tables from '{}' for evidence on "
+									+ "tenant '{}'", purger.getClass().getName(), tenantId, e);
+						}
+					}
+				}
+				return List.copyOf(uncovered);
+			});
+		} catch (RuntimeException e) {
+			log.warn("Could not collect uncovered tenant tables for evidence on tenant '{}'", tenantId, e);
+			return List.of();
+		}
+	}
+
+	private List<String> runAnonymisers(String tenantId, TenantDetails tenant) {
 		List<TenantDataAnonymizer> participants = anonymizers.stream().filter(Objects::nonNull).toList();
 		if (participants.isEmpty()) {
 			// The schema is kept for ANONYMISE (see DataDisposition), so TenantSchemaCleanup is not
@@ -636,6 +734,7 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 			}
 			throw failure;
 		}
+		return participants.stream().map(anonymizer -> anonymizer.getClass().getName()).toList();
 	}
 
 	/**
@@ -690,8 +789,17 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 
 	private TenantLifecycleSnapshot saveSnapshotInTransaction(TenantLifecycleSnapshot snapshot,
 			Consumer<TenantLifecycleSnapshot> afterCommitAction) {
+		return saveSnapshotInTransaction(snapshot, null, afterCommitAction);
+	}
+
+	/**
+	 * Saves the snapshot and its evidence entry in one platform-scope transaction: a checkpoint
+	 * (and its stage) must never be recorded without the evidence of what happened.
+	 */
+	private TenantLifecycleSnapshot saveSnapshotInTransaction(TenantLifecycleSnapshot snapshot,
+			String evidenceEntry, Consumer<TenantLifecycleSnapshot> afterCommitAction) {
 		return inPlatformTransaction(() -> {
-			TenantLifecycleSnapshot saved = store.saveSnapshot(snapshot);
+			TenantLifecycleSnapshot saved = store.saveSnapshot(snapshot, evidenceEntry);
 			if (afterCommitAction != null) {
 				afterCommit(() -> afterCommitAction.accept(saved));
 			}
@@ -700,9 +808,9 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 	}
 
 	private TenantLifecycleSnapshot saveScrubbedSnapshotInTransaction(TenantLifecycleSnapshot snapshot,
-			Consumer<TenantLifecycleSnapshot> afterCommitAction) {
+			String evidenceEntry, Consumer<TenantLifecycleSnapshot> afterCommitAction) {
 		return inPlatformTransaction(() -> {
-			TenantLifecycleSnapshot saved = store.saveScrubbedSnapshot(snapshot);
+			TenantLifecycleSnapshot saved = store.saveScrubbedSnapshot(snapshot, evidenceEntry);
 			if (afterCommitAction != null) {
 				afterCommit(() -> afterCommitAction.accept(saved));
 			}
@@ -758,6 +866,18 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 		return value == null ? Map.of() : Map.of(key, value);
 	}
 
+	/**
+	 * Builds a durable evidence entry. Details must never carry personal data (no reason, no
+	 * tenant name/locale/attributes) — the entry survives the tombstone scrub.
+	 */
+	private static String evidenceEntry(TenantLifecycleEvent.Phase phase, Instant at, String details) {
+		return TenantLifecycleAttributes.evidenceEntry(phase.name(), at, details);
+	}
+
+	private static String joinOrNone(List<String> values) {
+		return values == null || values.isEmpty() ? "none" : String.join(",", values);
+	}
+
 	private static void validateTenantId(String tenantId) {
 		if (!TenantIdentifiers.isValid(tenantId)) {
 			throw new IllegalArgumentException("Invalid tenant identifier '" + tenantId + "' — must be "
@@ -794,5 +914,10 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 		} else {
 			action.run();
 		}
+	}
+
+	/** What a successful purge step did, recorded as durable evidence on the tenant record. */
+	private record PurgeSummary(int participants, List<String> participantClasses,
+			List<String> uncoveredTables) {
 	}
 }
