@@ -179,6 +179,53 @@ class TenantSchemaInitializerTest {
 		assertThat(schemaExists(platformDb, "tenant_acme")).isTrue();
 	}
 
+	// -------------------------------------------------------------------------
+	// SHARED
+	// -------------------------------------------------------------------------
+
+	@Test
+	void dropSchema_shared_evictsOnly_andNeverRunsDdl() throws Exception {
+		DataSource platformDb = h2InMemoryDataSource();
+		try (Connection connection = platformDb.getConnection();
+				Statement statement = connection.createStatement()) {
+			statement.execute("CREATE SCHEMA \"tenant_acme\"");
+		}
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(platformDb);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setStrategy(TenantSchemaStrategy.SHARED);
+		initializer.setDialect(DatabaseDialect.H2);
+
+		initializer.dropSchema("acme");
+
+		verify(registry).evict("acme");
+		// No connection at all: under SHARED a DROP SCHEMA would erase nothing the tenant owns,
+		// while a schema that merely carries a tenant name would be destroyed for everyone.
+		verify(registry, never()).getDataSource(any());
+		assertThat(schemaExists(platformDb, "tenant_acme")).isTrue();
+	}
+
+	@Test
+	void canDropSchema_isTrueOnlyForSchemaPerTenant() {
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+
+		// Hand-constructed instances keep the historical default strategy.
+		assertThat(initializer.canDropSchema()).isTrue();
+
+		initializer.setStrategy(TenantSchemaStrategy.DATABASE_PER_TENANT);
+		assertThat(initializer.canDropSchema()).isFalse();
+
+		initializer.setStrategy(TenantSchemaStrategy.SHARED);
+		assertThat(initializer.canDropSchema()).isFalse();
+
+		initializer.setStrategy(TenantSchemaStrategy.SCHEMA_PER_TENANT);
+		assertThat(initializer.canDropSchema()).isTrue();
+	}
+
 	@Test
 	void migrateAll_withoutProvider_isNoOp_andDoesNotUsePoolRegistry() {
 		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);

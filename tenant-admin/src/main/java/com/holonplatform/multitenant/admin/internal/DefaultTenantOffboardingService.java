@@ -80,12 +80,24 @@ import java.util.function.Supplier;
  * <h2>Fail-closed disposition</h2>
  * <p>A disposition step never records success without a participant. ANONYMISE requires at
  * least one {@link TenantDataAnonymizer} bean. DELETE requires at least one erasure participant:
- * a {@link TenantDataPurger} bean or a {@link TenantSchemaCleanup} bean — dropping the tenant
- * schema and evicting its pool erases a schema-per-tenant deployment's data. When the required
- * participant is missing the step throws {@link TenantOffboardingException} naming the unsafe
- * opt-out property ({@code holon.tenant.lifecycle.anonymise-required=false} or
+ * a {@link TenantDataPurger} bean, or a {@link TenantSchemaCleanup} bean that reports
+ * {@link TenantSchemaCleanup#canDropSchema()} — dropping the tenant schema and evicting its pool
+ * erases a schema-per-tenant deployment's data, but a cleanup wired for a shared-schema or
+ * database-per-tenant deployment cannot and must not be counted. When the required participant is
+ * missing the step throws {@link TenantOffboardingException} naming the unsafe opt-out property
+ * ({@code holon.tenant.lifecycle.anonymise-required=false} or
  * {@code holon.tenant.lifecycle.purge-required=false}); the failure is recorded on the lifecycle
  * snapshot and the stage is left for the next reconciliation retry.
+ *
+ * <h2>Fail-closed export</h2>
+ * <p>The export step applies the same rule to exporters: a matching
+ * {@link TenantDataExporter} only counts when it reports
+ * {@link TenantDataExporter#exportsTenantData()}. The built-in JSONL/CSV exporters answer
+ * {@code false} without a {@code TenantDataExportSource} bean, because they would write nothing
+ * but the platform tenant registry row — recording such a run as {@code EXPORTED} would claim a
+ * copy of the tenant's data that does not exist. With
+ * {@code holon.tenant.lifecycle.export-required=true} (the default) the termination stays
+ * {@code TERMINATING} for a retry; the opt-out skips the export and warns.
  */
 public class DefaultTenantOffboardingService implements TenantOffboardingService, TenantOffboardingReconciler {
 
@@ -343,6 +355,12 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 			List<TenantDataExporter> matching = exporters.stream()
 					.filter(exporter -> exporter != null && exporter.format() == exportTarget.exportFormat())
 					.toList();
+			// A registered exporter is not the same as an export. The built-in JSONL/CSV exporters write
+			// only the platform tenant registry row when no TenantDataExportSource bean exists, and a
+			// custom exporter may do the same. Ask the capability — as the erasure participants are asked —
+			// so a tenant is never recorded as EXPORTED while none of its own data was written and its
+			// only copy is about to be erased.
+			boolean exportsTenantData = matching.stream().anyMatch(TenantDataExporter::exportsTenantData);
 			String exportPath = current.exportPath();
 			if (matching.isEmpty()) {
 				if (properties.isExportRequired()) {
@@ -354,6 +372,22 @@ public class DefaultTenantOffboardingService implements TenantOffboardingService
 				}
 				log.warn("No TenantDataExporter registered for format {} and export-required=false — "
 						+ "terminating tenant '{}' without exporting its data", current.exportFormat(), tenantId);
+			} else if (!exportsTenantData) {
+				if (properties.isExportRequired()) {
+					throw new TenantOffboardingException(tenantId,
+							"No TenantDataExporter for format " + current.exportFormat()
+									+ " exports tenant data: every registered exporter reports "
+									+ "exportsTenantData() == false, so the export would contain only the "
+									+ "platform tenant registry row, and holon.tenant.lifecycle.export-required "
+									+ "is true (fail closed). Register a TenantDataExportSource bean (the built-in "
+									+ "JSONL/CSV exporters export no tenant data without one) or an exporter that "
+									+ "writes the tenant's data, or explicitly opt out by setting "
+									+ "holon.tenant.lifecycle.export-required=false (unsafe: the tenant is "
+									+ "terminated with no copy of its data).");
+				}
+				log.warn("Every TenantDataExporter for format {} reports exportsTenantData() == false "
+						+ "and export-required=false — terminating tenant '{}' without exporting its data",
+						current.exportFormat(), tenantId);
 			} else {
 				exportPath = runExport(tenant, current, matching);
 			}

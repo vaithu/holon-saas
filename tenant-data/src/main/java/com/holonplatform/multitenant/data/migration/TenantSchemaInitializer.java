@@ -51,7 +51,9 @@ import java.util.function.Supplier;
  * on the platform/bootstrap connection, ignores {@code auto-create-schema}, and runs Flyway
  * against the tenant DataSource's default schema. {@link #dropSchema(String)} then only evicts
  * the cached tenant DataSource — the application owns the database lifecycle. {@code SHARED}
- * has no per-tenant schema, so there is nothing for this initializer to provision per tenant.
+ * has no per-tenant schema, so there is nothing for this initializer to provision per tenant and
+ * {@code dropSchema} only evicts the cached DataSource as well. {@link #canDropSchema()} answers
+ * that question for callers that treat a schema drop as an erasure participant.
  *
  * <h2>Migration SQL location</h2>
  * <p>Default: {@code classpath:db/tenant-migration}. Override via
@@ -193,17 +195,19 @@ public class TenantSchemaInitializer {
 	/**
 	 * Whether {@link #dropSchema(String)} actually erases a tenant's data.
 	 *
-	 * <p>{@code false} under {@link TenantSchemaStrategy#DATABASE_PER_TENANT}: there the
-	 * tenant's database belongs to the application, so this initializer only evicts the cached
-	 * DataSource and runs no DDL. Callers that treat a schema drop as an erasure participant —
-	 * tenant deletion and offboarding — must ask this instead of assuming that a registered
-	 * initializer can erase data, otherwise a tenant would be recorded as purged while its
-	 * database is untouched.
+	 * <p>{@code true} only for {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}, the one strategy
+	 * where a tenant's data lives in a schema this initializer can drop. It is {@code false}
+	 * under {@link TenantSchemaStrategy#DATABASE_PER_TENANT} (the tenant's database belongs to
+	 * the application) and under {@link TenantSchemaStrategy#SHARED} (there is no per-tenant
+	 * schema at all — a {@code DROP SCHEMA tenant_<id>} would be a no-op). Callers that treat a
+	 * schema drop as an erasure participant — tenant deletion and offboarding — must ask this
+	 * instead of assuming that a registered initializer can erase data, otherwise a tenant would
+	 * be recorded as purged while its rows are untouched.
 	 *
 	 * @return {@code true} when {@code dropSchema} drops a schema that holds tenant data
 	 */
 	public boolean canDropSchema() {
-		return strategy != TenantSchemaStrategy.DATABASE_PER_TENANT;
+		return strategy == TenantSchemaStrategy.SCHEMA_PER_TENANT;
 	}
 
 	/**
@@ -344,6 +348,18 @@ public class TenantSchemaInitializer {
 			evictPoolQuietly(tenantId, "while dropping schema");
 			log.warn("Strategy is DATABASE_PER_TENANT — evicted the tenant DataSource for '{}' but "
 					+ "executed no DDL: tenant databases are provisioned and dropped by the application",
+					tenantId);
+			return;
+		}
+
+		if (strategy == TenantSchemaStrategy.SHARED) {
+			// No per-tenant schema exists, so there is nothing to drop: running DROP SCHEMA here
+			// would be a no-op that still reads as "the tenant's data was erased". Evicting the
+			// pool is all this initializer can honestly do; erasing shared rows is the
+			// application's (see canDropSchema()).
+			evictPoolQuietly(tenantId, "while dropping schema");
+			log.warn("Strategy is SHARED — evicted the cached DataSource for '{}' but executed no "
+					+ "DDL: tenants share one schema, so their rows must be erased by a purger",
 					tenantId);
 			return;
 		}

@@ -14,8 +14,12 @@ import java.util.Objects;
  *
  * <h2>Fail-closed defaults and opt-outs</h2>
  * <ul>
- *   <li>{@link #isExportRequired()} defaults to {@code true}: termination refuses to proceed if
- *       no exporter for the requested format can produce data. Set
+ *   <li>{@link #isExportRequired()} defaults to {@code true}: termination refuses to proceed
+ *       unless an exporter for the requested format reports
+ *       {@link com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExporter#exportsTenantData()}.
+ *       A registered exporter that would write only the platform tenant registry row — the
+ *       built-in JSONL/CSV exporters without a {@code TenantDataExportSource} bean — does not
+ *       count, because no copy of the tenant's own data would exist. Set
  *       {@code holon.tenant.lifecycle.export-required=false} to opt out and allow data to be
  *       purged without an export — documented as unsafe, because the data is lost irreversibly.</li>
  *   <li>{@link #isAnonymiseRequired()} defaults to {@code true}: the
@@ -26,8 +30,9 @@ import java.util.Objects;
  *       unsafe, because tenant data is then recorded as anonymised without being touched.</li>
  *   <li>{@link #isPurgeRequired()} defaults to {@code true}: the {@link DataDisposition#DELETE}
  *       disposition refuses to advance if no erasure participant exists — that is, neither a
- *       {@code TenantDataPurger} bean nor a {@code TenantSchemaCleanup} bean (dropping the
- *       tenant schema erases the tenant's data). Set
+ *       {@code TenantDataPurger} bean nor a {@code TenantSchemaCleanup} bean that reports
+ *       {@code canDropSchema()} (dropping the tenant schema erases the tenant's data; a cleanup
+ *       that can only evict the pool does not). Set
  *       {@code holon.tenant.lifecycle.purge-required=false} to opt out — documented as unsafe,
  *       because tenant data is then recorded as purged without being erased.</li>
  *   <li>{@link #getDefaultDisposition()} defaults to {@link DataDisposition#DELETE} (erasure).
@@ -59,7 +64,9 @@ public class TenantLifecycleProperties {
 	/**
 	 * Whether the data-export step is mandatory before termination. Default: {@code true}.
 	 * Setting this to {@code false} is an explicit opt-out from fail-closed behaviour: a
-	 * termination with no matching exporter will proceed without an export.
+	 * termination with no matching exporter — or with only exporters that report
+	 * {@code exportsTenantData() == false}, i.e. that would write nothing but the platform tenant
+	 * registry row — will proceed without an export.
 	 */
 	private boolean exportRequired = true;
 
@@ -73,9 +80,10 @@ public class TenantLifecycleProperties {
 
 	/**
 	 * Whether the DELETE disposition requires at least one erasure participant — a
-	 * {@code TenantDataPurger} or a {@code TenantSchemaCleanup} bean. Default: {@code true}.
-	 * Setting this to {@code false} is an explicit, <strong>unsafe</strong> opt-out: the tenant
-	 * is recorded as purged even though no data was erased.
+	 * {@code TenantDataPurger}, or a {@code TenantSchemaCleanup} bean that reports
+	 * {@code canDropSchema()}. Default: {@code true}. Setting this to {@code false} is an
+	 * explicit, <strong>unsafe</strong> opt-out: the tenant is recorded as purged even though no
+	 * data was erased.
 	 */
 	private boolean purgeRequired = true;
 

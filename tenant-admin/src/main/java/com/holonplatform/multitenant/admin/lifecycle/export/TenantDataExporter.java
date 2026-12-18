@@ -25,6 +25,24 @@ public interface TenantDataExporter {
 	ExportFormat format();
 
 	/**
+	 * Whether this exporter writes anything beyond the platform tenant registry row.
+	 *
+	 * <p>Termination treats an export as the tenant's only copy of its data, so an exporter that
+	 * would produce nothing but the registry row must say so: the framework then fails closed
+	 * (when {@code holon.tenant.lifecycle.export-required} is true) instead of recording the
+	 * tenant as {@code EXPORTED} after writing no tenant data at all. The built-in JSONL/CSV
+	 * exporters return {@code false} when no {@link TenantDataExportSource} bean is registered.
+	 *
+	 * <p>Defaults to {@code true}, so a custom exporter is assumed to export the tenant's data
+	 * unless it declares otherwise.
+	 *
+	 * @return {@code true} when {@link #export(TenantDataExportContext)} writes tenant data
+	 */
+	default boolean exportsTenantData() {
+		return true;
+	}
+
+	/**
 	 * Exports the tenant's data.
 	 *
 	 * @param context export context; never null

@@ -38,6 +38,15 @@ public class JsonlTenantDataExporter implements TenantDataExporter {
 		return ExportFormat.JSONL;
 	}
 
+	/**
+	 * {@code false} without sources: the file would contain only the platform tenant registry
+	 * row, which is not the tenant's data.
+	 */
+	@Override
+	public boolean exportsTenantData() {
+		return !sources.isEmpty();
+	}
+
 	@Override
 	public ExportResult export(TenantDataExportContext context) throws IOException {
 		ExportSupport.requireContext(context);

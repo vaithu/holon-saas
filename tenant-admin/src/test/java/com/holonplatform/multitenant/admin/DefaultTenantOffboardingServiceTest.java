@@ -17,6 +17,7 @@ import com.holonplatform.multitenant.admin.lifecycle.export.ExportResult;
 import com.holonplatform.multitenant.admin.lifecycle.export.JsonlTenantDataExporter;
 import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExportContext;
 import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExporter;
+import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExportSource;
 import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.event.TenantStatusChangedEvent;
@@ -151,6 +152,25 @@ class DefaultTenantOffboardingServiceTest {
 		return service(exporters, purgers, anonymizers, properties);
 	}
 
+	/**
+	 * A JSONL exporter backed by one source, so it reports that it exports tenant data. The
+	 * built-in exporters without sources write only the platform tenant registry row and are
+	 * now refused by the fail-closed export step.
+	 */
+	private static TenantDataExporter exporterWithSource() {
+		return new JsonlTenantDataExporter(List.of(new TenantDataExportSource() {
+			@Override
+			public String datasetName() {
+				return "demo_rows";
+			}
+
+			@Override
+			public List<Map<String, Object>> rows(TenantDataExportContext context) {
+				return List.of(Map.of("id", 1));
+			}
+		}));
+	}
+
 	private static <T> List<T> eventsOf(List<Object> events, Class<T> type) {
 		return events.stream().filter(type::isInstance).map(type::cast).toList();
 	}
@@ -249,7 +269,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("terminate exports tenant data, tombstones the id and records the retention deadline")
 	void terminateExportsAndTombstones() throws Exception {
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+				List.of(exporterWithSource()), List.of(), List.of());
 
 		TenantLifecycleSnapshot snapshot = service.terminate(
 				TenantOffboardingRequest.builder("acme").reason("contract ended").build());
@@ -322,7 +342,7 @@ class DefaultTenantOffboardingServiceTest {
 		assertThat(stuck.stage()).isEqualTo(OffboardingStage.REQUESTED);
 
 		DefaultTenantOffboardingService withExport = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+				List.of(exporterWithSource()), List.of(), List.of());
 		TenantLifecycleSnapshot resumed = withExport.resume("acme");
 
 		assertThat(resumed.state()).isEqualTo(OffboardingState.TERMINATED);
@@ -346,11 +366,88 @@ class DefaultTenantOffboardingServiceTest {
 	}
 
 	@Test
+	@DisplayName("an exporter that would write only the registry row fails closed; resume with a real source finishes it")
+	void exporterWithoutSourceFailsClosedThenResumes() {
+		DefaultTenantOffboardingService registryOnly = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+
+		assertThatThrownBy(() -> registryOnly.terminate(TenantOffboardingRequest.builder("acme").build()))
+				.isInstanceOf(TenantOffboardingException.class)
+				.hasMessageContaining("exports tenant data")
+				.hasMessageContaining("TenantDataExportSource")
+				.hasMessageContaining("holon.tenant.lifecycle.export-required");
+
+		TenantLifecycleSnapshot stuck = lifecycleStore.findSnapshot("acme").orElseThrow();
+		assertThat(stuck.state()).isEqualTo(OffboardingState.TERMINATING);
+		assertThat(stuck.stage()).isEqualTo(OffboardingStage.REQUESTED);
+		assertThat(stuck.exportPath()).isNull();
+		// Nothing was written at all: the export step refuses before creating the tenant directory.
+		assertThat(tempDir.resolve("acme")).doesNotExist();
+
+		DefaultTenantOffboardingService withSource = service(List.of(exporterWithSource()), List.of(), List.of());
+		TenantLifecycleSnapshot resumed = withSource.resume("acme");
+
+		assertThat(resumed.state()).isEqualTo(OffboardingState.TERMINATED);
+		assertThat(resumed.exportPath()).isNotNull();
+	}
+
+	@Test
+	@DisplayName("export-required=false skips the export even when no exporter would export tenant data")
+	void exportOptOutSkipsRegistryOnlyExporter() {
+		TenantLifecycleProperties props = new TenantLifecycleProperties();
+		props.setExportDirectory(tempDir.toString());
+		props.setDefaultRetention(Duration.ofDays(1));
+		props.setExportRequired(false);
+		DefaultTenantOffboardingService service = service(
+				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), props);
+
+		TenantLifecycleSnapshot snapshot = service.terminate(TenantOffboardingRequest.builder("acme").build());
+
+		assertThat(snapshot.state()).isEqualTo(OffboardingState.TERMINATED);
+		assertThat(snapshot.exportPath()).isNull();
+		assertThat(tempDir.resolve("acme")).doesNotExist();
+	}
+
+	@Test
+	@DisplayName("one exporter that exports tenant data is enough; a registry-only exporter alongside it still runs")
+	void oneCoveringExporterIsEnough() throws Exception {
+		AtomicInteger registryOnlyCalls = new AtomicInteger();
+		TenantDataExporter registryOnly = new TenantDataExporter() {
+			@Override
+			public ExportFormat format() {
+				return ExportFormat.JSONL;
+			}
+
+			@Override
+			public boolean exportsTenantData() {
+				return false;
+			}
+
+			@Override
+			public ExportResult export(TenantDataExportContext context) {
+				registryOnlyCalls.incrementAndGet();
+				return new ExportResult(ExportFormat.JSONL,
+						context.targetDirectory().resolve("registry.jsonl"), 0);
+			}
+		};
+		DefaultTenantOffboardingService service = service(
+				List.of(registryOnly, exporterWithSource()), List.of(), List.of());
+
+		TenantLifecycleSnapshot snapshot = service.terminate(TenantOffboardingRequest.builder("acme").build());
+
+		assertThat(snapshot.state()).isEqualTo(OffboardingState.TERMINATED);
+		assertThat(snapshot.exportPath()).isNotNull();
+		assertThat(registryOnlyCalls).hasValue(1);
+		Path exportedFile = Path.of(snapshot.exportPath()).resolve("acme.jsonl");
+		assertThat(Files.readString(exportedFile)).contains("\"dataset\":\"demo_rows\"");
+	}
+
+	@Test
 	@DisplayName("termination cache invalidation and events wait for commit")
 	void terminateEventsWaitForCommit() {
 		TransactionSynchronizationManager.initSynchronization();
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+				List.of(exporterWithSource()), List.of(), List.of());
 
 		service.terminate(TenantOffboardingRequest.builder("acme").build());
 
@@ -406,7 +503,7 @@ class DefaultTenantOffboardingServiceTest {
 	void purgeDeleteWaitsForRetentionThenErases() {
 		List<String> purged = new ArrayList<>();
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(purged::add), List.of());
+				List.of(exporterWithSource()), List.of(purged::add), List.of());
 
 		TenantLifecycleSnapshot terminated = service.terminate(
 				TenantOffboardingRequest.builder("acme").retention(Duration.ofDays(1)).build());
@@ -454,7 +551,7 @@ class DefaultTenantOffboardingServiceTest {
 			tenantInScope.set(TenantContext.currentTenantId().orElse(null));
 		};
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(anonymizer));
+				List.of(exporterWithSource()), List.of(), List.of(anonymizer));
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
 				.disposition(DataDisposition.ANONYMISE)
@@ -480,7 +577,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("a failing purger leaves the stage for retry and records the failure")
 	void purgeFailureIsRecordedAndRetried() {
 		DefaultTenantOffboardingService failing = service(
-				List.of(new JsonlTenantDataExporter(List.of())),
+				List.of(exporterWithSource()),
 				List.of(tenantId -> {
 					throw new RuntimeException("purge database unreachable");
 				}),
@@ -499,7 +596,7 @@ class DefaultTenantOffboardingServiceTest {
 
 		List<String> purged = new ArrayList<>();
 		DefaultTenantOffboardingService working = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(purged::add), List.of());
+				List.of(exporterWithSource()), List.of(purged::add), List.of());
 		assertThat(working.reconcile()).isEqualTo(1);
 		assertThat(purged).containsExactly("acme");
 		assertThat(lifecycleStore.findSnapshot("acme").orElseThrow().stage())
@@ -510,7 +607,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("ANONYMISE with no anonymiser fails closed, records the failure and can be retried")
 	void anonymiseWithoutAnonymiserFailsClosed() {
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+				List.of(exporterWithSource()), List.of(), List.of());
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
 				.disposition(DataDisposition.ANONYMISE)
@@ -530,7 +627,7 @@ class DefaultTenantOffboardingServiceTest {
 
 		List<String> anonymised = new ArrayList<>();
 		DefaultTenantOffboardingService working = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(),
+				List.of(exporterWithSource()), List.of(),
 				List.of(anonymised::add));
 		assertThat(working.reconcile()).isEqualTo(1);
 		assertThat(anonymised).containsExactly("acme");
@@ -542,7 +639,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("DELETE with no purger and no schema cleanup fails closed and records the failure")
 	void deleteWithoutErasureParticipantFailsClosed() {
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(),
+				List.of(exporterWithSource()), List.of(), List.of(),
 				properties, null);
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
@@ -564,7 +661,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("a registered TenantSchemaCleanup counts as a DELETE erasure participant")
 	void schemaCleanupCountsAsPurgeParticipant() {
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+				List.of(exporterWithSource()), List.of(), List.of());
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
 				.disposition(DataDisposition.DELETE)
@@ -585,7 +682,7 @@ class DefaultTenantOffboardingServiceTest {
 		TenantSchemaCleanup incapable = mock(TenantSchemaCleanup.class);
 		when(incapable.canDropSchema()).thenReturn(false);
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), properties, incapable);
+				List.of(exporterWithSource()), List.of(), List.of(), properties, incapable);
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
 				.disposition(DataDisposition.DELETE)
@@ -608,7 +705,7 @@ class DefaultTenantOffboardingServiceTest {
 		when(incapable.canDropSchema()).thenReturn(false);
 		List<String> purged = new ArrayList<>();
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(purged::add), List.of(),
+				List.of(exporterWithSource()), List.of(purged::add), List.of(),
 				properties, incapable);
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
@@ -634,7 +731,7 @@ class DefaultTenantOffboardingServiceTest {
 		props.setExportDirectory(tempDir.toString());
 		props.setPurgeRequired(false);
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), props, null);
+				List.of(exporterWithSource()), List.of(), List.of(), props, null);
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
 				.disposition(DataDisposition.DELETE)
@@ -655,7 +752,7 @@ class DefaultTenantOffboardingServiceTest {
 		props.setExportDirectory(tempDir.toString());
 		props.setAnonymiseRequired(false);
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of(), props);
+				List.of(exporterWithSource()), List.of(), List.of(), props);
 
 		TenantLifecycleSnapshot terminated = service.terminate(TenantOffboardingRequest.builder("acme")
 				.disposition(DataDisposition.ANONYMISE)
@@ -673,6 +770,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("disposition participant requirements default to fail closed")
 	void dispositionDefaultsAreFailClosed() {
 		TenantLifecycleProperties defaults = new TenantLifecycleProperties();
+		assertThat(defaults.isExportRequired()).isTrue();
 		assertThat(defaults.isAnonymiseRequired()).isTrue();
 		assertThat(defaults.isPurgeRequired()).isTrue();
 	}
@@ -681,7 +779,7 @@ class DefaultTenantOffboardingServiceTest {
 	@DisplayName("tombstoned tenants cannot be suspended again and repeated terminate is a no-op")
 	void tombstonedTenantGuards() {
 		DefaultTenantOffboardingService service = service(
-				List.of(new JsonlTenantDataExporter(List.of())), List.of(), List.of());
+				List.of(exporterWithSource()), List.of(), List.of());
 
 		service.terminate(TenantOffboardingRequest.builder("acme").build());
 

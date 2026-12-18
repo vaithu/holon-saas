@@ -95,7 +95,10 @@ empty — never to "unlimited".**
 (`TenantDataExporter` SPI, JSONL and CSV implementations), disposition
 (`DataDisposition.DELETE` — purge, schema drop, pool eviction, tombstone — or `ANONYMISE`),
 retention window and tombstoning, so a re-created tenant id can never inherit old data. Export is
-fail-closed unless `holon.tenant.lifecycle.export-required=false`. Cache invalidation and status
+fail-closed unless `holon.tenant.lifecycle.export-required=false`, and an exporter only counts when it
+reports `exportsTenantData()` — the built-in JSONL/CSV exporters answer `false` without a
+`TenantDataExportSource` bean, so an export containing only the platform tenant registry row can no
+longer be recorded as `EXPORTED`. Cache invalidation and status
 events are published **after commit** only. `TenantOffboardingReaper` resumes interrupted runs
 under a cluster-wide `JobLock`.
 
