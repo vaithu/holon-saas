@@ -19,6 +19,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -54,6 +55,11 @@ import java.util.function.Supplier;
  * has no per-tenant schema, so there is nothing for this initializer to provision per tenant and
  * {@code dropSchema} only evicts the cached DataSource as well. {@link #canDropSchema()} answers
  * that question for callers that treat a schema drop as an erasure participant.
+ *
+ * <p>Under {@link TenantSchemaStrategy#SHARED} {@link #migrate(String)} provisions nothing at all:
+ * no schema, no per-tenant pool, no Flyway run. Creating a per-tenant schema there would produce
+ * tables the shared connection never reads and that nothing drops at offboarding, so the tenant
+ * would keep unreachable, unerased data.
  *
  * <h2>Migration SQL location</h2>
  * <p>Default: {@code classpath:db/tenant-migration}. Override via
@@ -125,6 +131,12 @@ public class TenantSchemaInitializer {
 	private ApplicationEventPublisher eventPublisher;
 
 	/**
+	 * Whether the "SHARED provisions nothing" warning has already been logged. A startup
+	 * {@link #migrateAll()} over thousands of tenants would otherwise repeat it per tenant.
+	 */
+	private final AtomicBoolean sharedWarningLogged = new AtomicBoolean();
+
+	/**
 	 * Creates a new initializer.
 	 *
 	 * @param registry          tenant DataSource registry; must not be null
@@ -181,7 +193,8 @@ public class TenantSchemaInitializer {
 	 * <p>Under {@link TenantSchemaStrategy#DATABASE_PER_TENANT} the tenant database is
 	 * provisioned by the application: auto-create-schema is not applied, Flyway migrates the
 	 * tenant connection's default schema, and {@link #dropSchema(String)} only evicts the
-	 * tenant's cached DataSource.
+	 * tenant's cached DataSource. Under {@link TenantSchemaStrategy#SHARED} {@link #migrate(String)}
+	 * provisions nothing — see the class Javadoc.
 	 */
 	public void setStrategy(TenantSchemaStrategy strategy) {
 		this.strategy = Objects.requireNonNull(strategy, "strategy must not be null");
@@ -243,6 +256,23 @@ public class TenantSchemaInitializer {
 	 */
 	public void migrate(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
+
+		if (strategy == TenantSchemaStrategy.SHARED) {
+			// Nothing to provision: every tenant shares one schema, and the runtime router never
+			// asks for a per-tenant connection. Creating a tenant_<id> schema here would build
+			// tables no query ever reads and that nothing drops at offboarding (canDropSchema()
+			// is false under SHARED), so a tenant would be left with unreachable, unerased data.
+			if (sharedWarningLogged.compareAndSet(false, true)) {
+				log.warn("Strategy is SHARED — no tenant schema was created and no tenant migration was "
+						+ "run for tenant '{}'. Tenants share one schema, so the framework's tenant tables "
+						+ "are not provisioned per tenant; an application that uses them under SHARED must "
+						+ "migrate them into the shared schema itself and scope every query by tenant_id "
+						+ "(the framework adds no discriminator).", tenantId);
+			} else {
+				log.debug("Strategy is SHARED — skipping tenant migration for '{}'", tenantId);
+			}
+			return;
+		}
 
 		boolean databasePerTenant = strategy == TenantSchemaStrategy.DATABASE_PER_TENANT;
 		// Migration target for SCHEMA_PER_TENANT, and the log/event/exception label for both

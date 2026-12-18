@@ -208,6 +208,27 @@ class TenantSchemaInitializerTest {
 	}
 
 	@Test
+	void migrate_shared_provisionsNothing_andNeverTouchesTheRegistry() throws Exception {
+		DataSource platformDb = h2InMemoryDataSource();
+		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
+		when(registry.getDataSource(null)).thenReturn(platformDb);
+
+		TenantSchemaInitializer initializer =
+				new TenantSchemaInitializer(registry, tenantId -> "tenant_" + tenantId);
+		initializer.setStrategy(TenantSchemaStrategy.SHARED);
+		initializer.setDialect(DatabaseDialect.H2);
+		// Both left at their defaults on purpose: under SHARED neither may cause DDL, a tenant
+		// pool or a Flyway run.
+		initializer.setAutoCreateSchema(true);
+
+		initializer.migrate("acme");
+
+		// No bootstrap connection, no per-tenant pool, no eviction: nothing was provisioned.
+		verifyNoInteractions(registry);
+		assertThat(schemaExists(platformDb, "tenant_acme")).isFalse();
+	}
+
+	@Test
 	void canDropSchema_isTrueOnlyForSchemaPerTenant() {
 		TenantDataSourceRegistry registry = mock(TenantDataSourceRegistry.class);
 		TenantSchemaInitializer initializer =
