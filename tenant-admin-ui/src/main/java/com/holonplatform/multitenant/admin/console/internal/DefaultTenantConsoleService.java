@@ -1,0 +1,493 @@
+package com.holonplatform.multitenant.admin.console.internal;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
+
+import com.holonplatform.core.query.QueryFilter;
+import com.holonplatform.core.query.QuerySort;
+import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantContextTemplate;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
+import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
+import com.holonplatform.multitenant.admin.console.PlanChangePreview;
+import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
+import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
+import com.holonplatform.multitenant.admin.console.TenantConsoleExportHandler;
+import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
+import com.holonplatform.multitenant.admin.console.TenantConsoleService;
+import com.holonplatform.multitenant.admin.console.TenantProvisioningForm;
+import com.holonplatform.multitenant.admin.console.TenantSuspensionAttributes;
+import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
+import com.holonplatform.multitenant.admin.service.TenantAdminService;
+import com.holonplatform.multitenant.lifecycle.ExportFormat;
+import com.holonplatform.multitenant.lifecycle.OffboardingState;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
+import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
+import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
+import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
+import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
+import com.vaadin.flow.server.streams.DownloadHandler;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.TypedQuery;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * The console service over the platform's own services and the tenant registry.
+ *
+ * <h2>Translate, do not re-plumb</h2>
+ * <p>{@code TenantDetails} stays on its Spring Data repository - the entity is deliberately not
+ * read through Holon's reflective datastore helper, see {@code TenantDetailsRepository}. What this
+ * class adds is the list contract the framework asks for ({@code fetch}, {@code count},
+ * {@code positionOf}) expressed as registry queries, plus the authorization and the platform scope
+ * every console call needs.
+ *
+ * <h2>Closed filters, no sorts</h2>
+ * <p>Only {@link TenantConsoleFilter} is translated, and a sort is refused: a Holon
+ * {@link QuerySort} exposes no getters, so the property and direction behind a sort the console
+ * did not declare cannot be read - and a sort that is ignored is a list that lies about its order.
+ * The registry is therefore always read in one declared order (display name, then tenant id), and
+ * the screens declare no sortable column.
+ *
+ * <h2>Who authorizes</h2>
+ * <p>Every method asks the {@link TenantConsoleAuthorizer} first. The platform services ask their
+ * own authorizer again; that is intentional, not redundant - an application may replace the
+ * console authorizer without replacing the platform one.
+ */
+public class DefaultTenantConsoleService implements TenantConsoleService {
+
+	private static final Logger log = LoggerFactory.getLogger(DefaultTenantConsoleService.class);
+
+	/** Operation names handed to the authorizer. They are also what the access policy derives from a permission. */
+	static final String READ = "console.read";
+	static final String CREATE = "console.create";
+	static final String UPDATE = "console.update";
+	static final String SUSPEND = "console.suspend";
+	static final String ACTIVATE = "console.activate";
+	static final String OFFBOARD = "console.offboard";
+	static final String TERMINATE = "console.terminate";
+	static final String RESUME = "console.resume";
+	static final String EXPORT = "console.export";
+	static final String PLAN_CHANGE = "console.planchange";
+
+	private static final String SELECT = "select t from tenantdetails t";
+	private static final String COUNT = "select count(t) from tenantdetails t";
+	/** What an operator reads as the tenant's name: the display name, falling back to the id. */
+	private static final String DISPLAY = "case when t.name is null or t.name = '' then t.tenantId else t.name end";
+	private static final String ORDER = " order by " + DISPLAY + " asc, t.tenantId asc";
+
+	private final EntityManager entityManager;
+	private final TenantAdminService adminService;
+	private final TenantOnboardingService onboardingService;
+	private final TenantOffboardingService offboardingService;
+	private final TenantLifecycleProperties lifecycleProperties;
+	private final TenantConsoleAuthorizer authorizer;
+	/** Null when the application registered no export hand-off. */
+	private final TenantConsoleExportHandler exportHandler;
+	/** Null when billing is absent or plan changes are switched off. */
+	private final PlanChangeSupport planChange;
+
+	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
+			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
+			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
+			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange) {
+		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
+		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
+		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
+		this.offboardingService = Objects.requireNonNull(offboardingService, "offboardingService must not be null");
+		this.lifecycleProperties = Objects.requireNonNull(lifecycleProperties,
+				"lifecycleProperties must not be null");
+		this.authorizer = Objects.requireNonNull(authorizer, "authorizer must not be null");
+		this.exportHandler = exportHandler;
+		this.planChange = planChange;
+	}
+
+	// ── reading the registry ─────────────────────────────────────────────────────────────
+
+	@Override
+	public Stream<TenantDetails> fetch(int offset, int limit, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		Criteria criteria = criteria(text, filter);
+		return platform(() -> {
+			TypedQuery<TenantDetails> query = entityManager.createQuery(SELECT + criteria.where() + ORDER,
+					TenantDetails.class);
+			criteria.apply(query);
+			// The rows are materialised inside the scope, so the stream the caller consumes holds
+			// detached instances and no database access escapes the platform scope.
+			return query.setFirstResult(offset).setMaxResults(limit).getResultList().stream();
+		});
+	}
+
+	@Override
+	public long count(QueryFilter filter) {
+		authorizer.authorize(READ);
+		Criteria criteria = criteria(null, filter);
+		return platform(() -> {
+			TypedQuery<Long> query = entityManager.createQuery(COUNT + criteria.where(), Long.class);
+			criteria.apply(query);
+			return query.getSingleResult();
+		});
+	}
+
+	@Override
+	public Integer positionOf(TenantDetails item, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		if (item == null) {
+			return null;
+		}
+		Criteria criteria = criteria(text, filter);
+		// "Strictly before this row in the console's order": fewer rows than the row itself, and
+		// the tenant id breaks the tie between two tenants with the same display name.
+		String before = "(" + DISPLAY + " < :display or (" + DISPLAY + " = :display and t.tenantId < :tenantId))";
+		long position = platform(() -> {
+			TypedQuery<Long> query = entityManager.createQuery(COUNT + criteria.where() + criteria.and(before),
+					Long.class);
+			criteria.apply(query);
+			query.setParameter("display", displayOf(item));
+			query.setParameter("tenantId", item.getTenantId());
+			return query.getSingleResult();
+		});
+		return position > Integer.MAX_VALUE ? null : (int) position;
+	}
+
+	@Override
+	public Optional<TenantDetails> findById(String tenantId) {
+		authorizer.authorize(READ);
+		return adminService.findById(tenantId);
+	}
+
+	@Override
+	public Optional<TenantDetails> findFirst() {
+		authorizer.authorize(READ);
+		return platform(() -> entityManager.createQuery(SELECT + ORDER, TenantDetails.class)
+				.setMaxResults(1)
+				.getResultList()
+				.stream()
+				.findFirst());
+	}
+
+	@Override
+	public long countByStatus(TenantStatus status) {
+		authorizer.authorize(READ);
+		return adminService.countByStatus(status);
+	}
+
+	@Override
+	public long countByPlan(TenantPlan plan) {
+		authorizer.authorize(READ);
+		return adminService.countByPlan(plan);
+	}
+
+	// ── provisioning and registry edits ──────────────────────────────────────────────────
+
+	@Override
+	public TenantOnboardingResult provision(TenantProvisioningForm form) {
+		authorizer.authorize(CREATE);
+		Objects.requireNonNull(form, "form must not be null");
+		TenantOnboardingRequest request = TenantOnboardingRequest
+				.builder(requireText(form.getTenantId(), "A tenant ID is required"))
+				.name(trimToNull(form.getName()))
+				.plan(Objects.requireNonNull(form.getPlan(), "A plan is required"))
+				.adminEmail(trimToNull(form.getAdminEmail()))
+				.locale(trimToNull(form.getLocale()))
+				.timezone(trimToNull(form.getTimezone()))
+				.build();
+		return onboardingService.onboard(request);
+	}
+
+	@Override
+	public List<ProvisioningHistoryEntry> provisioningHistory(String tenantId) {
+		authorizer.authorize(READ);
+		return onboardingService.provisioningHistory(tenantId);
+	}
+
+	@Override
+	public TenantOnboardingResult resumeProvisioning(String tenantId) {
+		authorizer.authorize(CREATE);
+		return onboardingService.resumeProvisioning(tenantId);
+	}
+
+	@Override
+	public TenantDetails update(TenantDetails tenant) {
+		authorizer.authorize(UPDATE);
+		Objects.requireNonNull(tenant, "tenant must not be null");
+		TenantDetails stored = adminService.findById(tenant.getTenantId())
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenant.getTenantId()));
+		// The plan and the status are lifecycle state: they change through suspend, activate,
+		// change plan and terminate, each of which also publishes the events and invalidates the
+		// caches that keep the rest of the platform in step. An edit form must never write them.
+		if (stored.getPlan() != tenant.getPlan() || stored.getStatus() != tenant.getStatus()) {
+			throw new IllegalStateException("The plan and the status of a tenant are changed with the lifecycle "
+					+ "actions (suspend, activate, change plan, terminate), not by editing its record");
+		}
+		return adminService.save(tenant);
+	}
+
+	// ── suspension ───────────────────────────────────────────────────────────────────────
+
+	@Override
+	public TenantDetails suspend(String tenantId, String reason) {
+		authorizer.authorize(SUSPEND);
+		String text = requireText(reason, "A reason is required to suspend a tenant");
+		requireNoOffboarding(tenantId, "suspended again");
+		TenantDetails suspended = adminService.suspend(tenantId);
+		TenantDetails marked = suspended.toBuilder()
+				.attribute(TenantSuspensionAttributes.REASON, text)
+				.attribute(TenantSuspensionAttributes.AT, Instant.now().toString())
+				.build();
+		// Two writes, not one: the status change goes through suspend(), which publishes the status
+		// event and evicts the cached tenant details; the reason is then recorded next to it. If
+		// the second write fails the tenant is suspended without a recorded reason, which the
+		// console shows as "no reason recorded" rather than losing the suspension.
+		adminService.save(marked);
+		return marked;
+	}
+
+	@Override
+	public TenantDetails activate(String tenantId) {
+		authorizer.authorize(ACTIVATE);
+		requireNoOffboarding(tenantId, "reactivated");
+		TenantDetails activated = adminService.activate(tenantId);
+		Map<String, String> attributes = new LinkedHashMap<>(activated.getAttributes());
+		// Both keys are removed before the result is inspected: a short-circuited && would leave
+		// the timestamp behind whenever the reason was there.
+		boolean removedAny = attributes.remove(TenantSuspensionAttributes.REASON) != null;
+		removedAny |= attributes.remove(TenantSuspensionAttributes.AT) != null;
+		if (!removedAny) {
+			return activated;
+		}
+		// The builder merges attributes, so the copy is rebuilt and the map replaced: only a
+		// replacement actually takes the two keys out.
+		TenantDetails withoutSuspension = activated.toBuilder().build();
+		withoutSuspension.setAttributes(attributes);
+		return adminService.save(withoutSuspension);
+	}
+
+	// ── offboarding ──────────────────────────────────────────────────────────────────────
+
+	@Override
+	public TenantLifecycleSnapshot beginOffboarding(String tenantId, String reason) {
+		authorizer.authorize(OFFBOARD);
+		return offboardingService.suspend(tenantId, requireText(reason, "A reason is required to begin offboarding"));
+	}
+
+	@Override
+	public TenantLifecycleSnapshot terminate(TenantOffboardingRequest request) {
+		authorizer.authorize(TERMINATE);
+		Objects.requireNonNull(request, "request must not be null");
+		if (request.reason() == null || request.reason().isBlank()) {
+			throw new IllegalArgumentException("A reason is required to terminate a tenant");
+		}
+		if (exportHandler == null) {
+			log.warn("Terminating tenant '{}' with no TenantConsoleExportHandler: the export is written to '{}' on "
+					+ "the server and has to be collected there.", request.tenantId(),
+					lifecycleProperties.getExportDirectory());
+		}
+		return offboardingService.terminate(request);
+	}
+
+	@Override
+	public TenantLifecycleSnapshot resumeTermination(String tenantId) {
+		authorizer.authorize(RESUME);
+		return offboardingService.resume(tenantId);
+	}
+
+	@Override
+	public Optional<TenantLifecycleSnapshot> lifecycle(String tenantId) {
+		authorizer.authorize(READ);
+		return offboardingService.status(tenantId);
+	}
+
+	@Override
+	public List<String> evidence(String tenantId) {
+		authorizer.authorize(READ);
+		return offboardingService.evidence(tenantId);
+	}
+
+	@Override
+	public LifecycleDefaults lifecycleDefaults() {
+		authorizer.authorize(READ);
+		return new LifecycleDefaults(lifecycleProperties.getDefaultRetention(),
+				lifecycleProperties.getDefaultDisposition(), lifecycleProperties.getDefaultExportFormat(),
+				lifecycleProperties.isExportRequired(), lifecycleProperties.getExportDirectory());
+	}
+
+	@Override
+	public boolean exportHandOffAvailable() {
+		return exportHandler != null;
+	}
+
+	@Override
+	public Optional<DownloadHandler> exportResource(String tenantId, ExportFormat format, Path exportPath) {
+		authorizer.authorize(EXPORT);
+		if (exportHandler == null || exportPath == null) {
+			return Optional.empty();
+		}
+		return exportHandler.resource(tenantId, format, exportPath);
+	}
+
+	// ── plan change ──────────────────────────────────────────────────────────────────────
+
+	@Override
+	public boolean planChangeSupported() {
+		return planChange != null && planChange.available();
+	}
+
+	@Override
+	public Optional<SubscriptionSummary> subscription(String tenantId) {
+		authorizer.authorize(READ);
+		if (!planChangeSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, planChange::subscription);
+	}
+
+	@Override
+	public Optional<PlanChangePreview> previewPlanChange(String tenantId, TenantPlan newPlan) {
+		authorizer.authorize(READ);
+		Objects.requireNonNull(newPlan, "newPlan must not be null");
+		if (!planChangeSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, id -> planChange.preview(id, newPlan));
+	}
+
+	@Override
+	public PlanChangeOutcome changePlan(String tenantId, TenantPlan newPlan) {
+		authorizer.authorize(PLAN_CHANGE);
+		Objects.requireNonNull(newPlan, "newPlan must not be null");
+		if (!planChangeSupported()) {
+			throw new IllegalStateException("The console cannot change plans: billing is not available, or "
+					+ "holon.tenant.console.plan-change-enabled is false");
+		}
+		TenantDetails tenant = adminService.findById(tenantId)
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+		return TenantContextTemplate.call(tenant, () -> planChange.change(tenantId, newPlan));
+	}
+
+	// ── helpers ──────────────────────────────────────────────────────────────────────────
+
+	/**
+	 * Runs an action with the tenant bound and no platform scope, which is how tenant-scoped data
+	 * (a subscription, an invoice) is reached: those tables live in the tenant's own schema.
+	 */
+	private <T> Optional<T> withTenant(String tenantId, Function<String, Optional<T>> action) {
+		TenantDetails tenant = adminService.findById(tenantId).orElse(null);
+		if (tenant == null) {
+			return Optional.empty();
+		}
+		return TenantContextTemplate.call(tenant, () -> action.apply(tenantId));
+	}
+
+	private void requireNoOffboarding(String tenantId, String attempted) {
+		Optional<TenantLifecycleSnapshot> lifecycle = offboardingService.status(tenantId);
+		if (lifecycle.isPresent() && lifecycle.get().state() != OffboardingState.ACTIVE) {
+			// An offboarding suspension is not a pause: the tenant's data is on its way out, and
+			// reactivating it would put a tenant back in service while its termination is pending.
+			throw new IllegalStateException("Tenant '" + tenantId + "' is " + lifecycle.get().state()
+					+ ": offboarding is under way, so it cannot be " + attempted
+					+ ". Resume or complete the termination instead.");
+		}
+	}
+
+	private static <T> T platform(Supplier<T> action) {
+		return TenantContext.callInPlatformScope(action);
+	}
+
+	private static void rejectSort(QuerySort sort) {
+		if (sort != null) {
+			throw new IllegalArgumentException("The tenant console does not sort: the registry is always read in "
+					+ "display-name order and the list declares no sortable column, so a sort cannot be honoured: " + sort);
+		}
+	}
+
+	private static Criteria criteria(String text, QueryFilter filter) {
+		List<String> conditions = new ArrayList<>();
+		Map<String, Object> parameters = new LinkedHashMap<>();
+		if (filter != null) {
+			if (!(filter instanceof TenantConsoleFilter consoleFilter)) {
+				throw new IllegalArgumentException("Unsupported filter " + filter.getClass().getName()
+						+ ": the tenant console accepts only " + TenantConsoleFilter.class.getName()
+						+ " (status and plan chips)");
+			}
+			consoleFilter.status().ifPresent(status -> {
+				conditions.add("t.status = :status");
+				parameters.put("status", status);
+			});
+			consoleFilter.plan().ifPresent(plan -> {
+				conditions.add("t.plan = :plan");
+				parameters.put("plan", plan);
+			});
+		}
+		if (text != null && !text.isBlank()) {
+			// The wildcards of LIKE are escaped so a search for "50%" looks for that text instead of
+			// matching everything: an operator's search must never widen the result set by accident.
+			conditions.add("(lower(t.name) like :term escape '\\' or lower(t.tenantId) like :term escape '\\')");
+			parameters.put("term", "%" + escapeLike(text.trim().toLowerCase(Locale.ROOT)) + "%");
+		}
+		return new Criteria(conditions, parameters);
+	}
+
+	private static String escapeLike(String value) {
+		return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+	}
+
+	private static String displayOf(TenantDetails tenant) {
+		String name = tenant.getName();
+		return name == null || name.isBlank() ? tenant.getTenantId() : name;
+	}
+
+	private static String requireText(String value, String message) {
+		if (value == null || value.isBlank()) {
+			throw new IllegalArgumentException(message);
+		}
+		return value.trim();
+	}
+
+	private static String trimToNull(String value) {
+		return value == null || value.isBlank() ? null : value.trim();
+	}
+
+	/** The conditions and parameters of one registry query, built from the closed filter set. */
+	private record Criteria(List<String> conditions, Map<String, Object> parameters) {
+
+		String where() {
+			return conditions.isEmpty() ? "" : " where " + String.join(" and ", conditions);
+		}
+
+		/** Appends one more condition, starting the where clause when there is none yet. */
+		String and(String condition) {
+			return conditions.isEmpty() ? " where " + condition : " and " + condition;
+		}
+
+		<T> TypedQuery<T> apply(TypedQuery<T> query) {
+			parameters.forEach(query::setParameter);
+			return query;
+		}
+	}
+}

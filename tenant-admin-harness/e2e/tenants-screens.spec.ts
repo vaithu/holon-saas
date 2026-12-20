@@ -1,0 +1,180 @@
+import { expect, test } from '@playwright/test';
+
+/**
+ * The tenant administration console, driven against the real module: its views, its service and a
+ * real tenant registry. The application is owned by the Vaadin dev loop daemon, so these tests only
+ * drive it; screenshots go to target/harness-shots.
+ */
+
+const IOS_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
+const OUT = 'target/harness-shots';
+
+async function noOverflow(page) {
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+}
+
+/**
+ * Opens a screen with the dev-mode banner and toolbar removed: they sit on top of the phone header and
+ * the bottom tab bar, so a screenshot that keeps them hides the UI it is meant to show. The overlay
+ * re-attaches itself, so it is removed every time it appears.
+ */
+async function open(page, path) {
+  await page.addInitScript(() => {
+    const remove = () => document.querySelectorAll('vaadin-dev-tools').forEach((element) => element.remove());
+    new MutationObserver(remove).observe(document, { childList: true, subtree: true });
+    remove();
+  });
+  await page.goto(path, { waitUntil: 'domcontentloaded' });
+}
+
+async function shot(page, name) {
+  await page.waitForTimeout(600);
+  await noOverflow(page);
+  await page.screenshot({ path: `${OUT}/${name}.png` });
+}
+
+test.describe('tenants desktop', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('list', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Acme Corporation').first()).toBeVisible({ timeout: 60_000 });
+    await shot(page, 'tenants-desktop-list');
+  });
+
+  test('a status chip narrows the list to that status', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Acme Corporation').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('button', { name: 'Suspended', exact: true }).first().click();
+    await expect(page.getByText('Hooli').first()).toBeVisible();
+    await expect(page.getByText('Acme Corporation')).toHaveCount(0);
+  });
+
+  test('detail', async ({ page }) => {
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+    await shot(page, 'tenants-desktop-detail');
+  });
+
+  test('new tenant form', async ({ page }) => {
+    await open(page, '/tenants/new');
+    await expect(page.getByText('Identity').first()).toBeVisible({ timeout: 60_000 });
+    await shot(page, 'tenants-desktop-form');
+  });
+
+  test('termination cannot be confirmed until the reason and the tenant id are given', async ({ page }) => {
+    await open(page, '/tenants/stark');
+    await expect(page.getByText('Stark Industries').first()).toBeVisible({ timeout: 60_000 });
+    // The secondary actions live behind the header's overflow item ("···"); the menu bar also
+    // renders a collapse button that stays at zero size until items overflow.
+    await page.locator('vaadin-menu-bar-item[aria-label="More actions"]:visible').first().click();
+    await page.getByRole('menuitem', { name: /Terminate/ }).first().click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText(/cannot be undone/)).toBeVisible();
+    const confirm = dialog.getByRole('button', { name: 'Terminate', exact: true });
+    await expect(confirm).toBeDisabled();
+
+    // Vaadin commits a text field's value on change, so each field is left before the guard is read.
+    await dialog.getByLabel('Reason').fill('contract ended');
+    await dialog.getByLabel('Reason').press('Tab');
+    await expect(confirm).toBeDisabled();
+    await dialog.getByLabel('Type stark to confirm').fill('stark');
+    await dialog.getByLabel('Type stark to confirm').press('Tab');
+    await expect(confirm).toBeEnabled();
+    await shot(page, 'tenants-desktop-terminate');
+
+    // The wizard is left without terminating anything: this test proves the guard, not the workflow.
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toHaveCount(0);
+  });
+});
+
+test.describe('tenants phone', () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    userAgent: IOS_UA,
+  });
+
+  test('list', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Acme Corporation').first()).toBeVisible({ timeout: 60_000 });
+    await shot(page, 'tenants-phone-list');
+  });
+
+  test('detail', async ({ page }) => {
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+    await shot(page, 'tenants-phone-detail');
+  });
+
+  test('new tenant form', async ({ page }) => {
+    await open(page, '/tenants/new');
+    await expect(page.getByText('Identity').first()).toBeVisible({ timeout: 60_000 });
+    await shot(page, 'tenants-phone-form');
+  });
+});
+
+// Last, because these write to the registry the screenshots above show.
+test.describe('tenants flows', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('provision a tenant through the onboarding service', async ({ page }) => {
+    const id = `northwind-${Date.now().toString().slice(-5)}`;
+    await open(page, '/tenants/new');
+    await expect(page.getByText('Identity').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByLabel('Tenant id').fill(id);
+    await page.getByLabel('Name').fill('Northwind Traders');
+    await page.getByLabel('Admin email').fill('admin@northwind.example');
+    // The form has a header button and a sticky footer button with the same label.
+    await page.getByRole('button', { name: 'Save tenant' }).first().click();
+    await expect(page).toHaveURL(new RegExp(`/tenants/${id}$`), { timeout: 30_000 });
+    await expect(page.getByText('Northwind Traders').first()).toBeVisible();
+  });
+
+  test('edit an existing tenant', async ({ page }) => {
+    await open(page, '/tenants/aperture/edit');
+    const name = page.getByLabel('Name');
+    await expect(name).toBeVisible({ timeout: 60_000 });
+    // The registry is a file-backed database that survives a restart, so the test never assumes
+    // which name the previous run left behind.
+    const updated = `Aperture ${Date.now().toString().slice(-4)}`;
+    await name.fill(updated);
+    await page.getByRole('button', { name: 'Save tenant' }).first().click();
+    await expect(page).toHaveURL(/\/tenants\/aperture$/, { timeout: 30_000 });
+    await expect(page.getByText(updated).first()).toBeVisible();
+  });
+
+  test('a tenant left provisioning can be resumed', async ({ page }) => {
+    await open(page, '/tenants/cyberdyne');
+    await expect(page.getByText('Cyberdyne Systems').first()).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole('button', { name: 'Resume provisioning' }).first().click();
+
+    // Resuming completes the provisioning, so the tenant is active: the resume action is gone and
+    // the reversible suspension is offered instead.
+    await expect(page.getByRole('button', { name: 'Resume provisioning' })).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByRole('button', { name: 'Suspend', exact: true }).first()).toBeVisible({ timeout: 30_000 });
+  });
+
+  test('suspend records the reason, activate clears it', async ({ page }) => {
+    await open(page, '/tenants/initech');
+    await expect(page.getByText('Initech').first()).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole('button', { name: 'Suspend', exact: true }).first().click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Reason').fill('unpaid invoice');
+    await dialog.getByLabel('Reason').press('Tab');
+    await dialog.getByRole('button', { name: 'Suspend', exact: true }).click();
+
+    // The reason is recorded on the tenant and shown in its identity panel.
+    await expect(page.getByText('unpaid invoice').first()).toBeVisible({ timeout: 30_000 });
+
+    await page.getByRole('button', { name: 'Activate', exact: true }).first().click();
+    await expect(page.getByText('unpaid invoice')).toHaveCount(0, { timeout: 30_000 });
+  });
+});

@@ -232,6 +232,11 @@
             </dependency>
             <dependency>
                 <groupId>com.holon-platform.multi-tenancy</groupId>
+                <artifactId>holon-multi-tenant-admin-ui</artifactId>
+                <version>${holon-multi-tenancy.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.holon-platform.multi-tenancy</groupId>
                 <artifactId>holon-multi-tenant-whatsapp</artifactId>
                 <version>${holon-multi-tenancy.version}</version>
             </dependency>

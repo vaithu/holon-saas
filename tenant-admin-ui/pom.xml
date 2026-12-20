@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.holon-platform.multi-tenancy</groupId>
+        <artifactId>holon-multi-tenancy-root</artifactId>
+        <version>1.0.0</version>
+    </parent>
+    <artifactId>holon-multi-tenant-admin-ui</artifactId>
+    <packaging>jar</packaging>
+    <name>${project.groupId}:${project.artifactId}</name>
+    <description>
+        Holon SaaS  Operator console for tenant administration: tenant list, detail, provisioning,
+        suspension, offboarding and plan change, declared with the Iyen Vaadin Flow screen builders.
+        The module ships views only - the application owns the shell - and registers nothing until
+        holon.tenant.console.layout names the application's layout.
+    </description>
+
+    <properties>
+        <!--
+            The screen builders live in the vaithu/holon-vaadin-flow fork on branch
+            mobile-native-fixes. It is an unpublished snapshot installed into the local repository,
+            so the version is pinned here rather than managed by a BOM the fork does not publish.
+        -->
+        <holon-vaadin-flow.version>12.0.1-SNAPSHOT</holon-vaadin-flow.version>
+    </properties>
+
+    <dependencies>
+        <!-- The registry entity and the lifecycle types the screens bind to. -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-core</artifactId>
+        </dependency>
+        <!-- TenantAdminService, TenantOffboardingService, TenantAdminAuthorizer, TenantLifecycleProperties. -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-admin</artifactId>
+        </dependency>
+        <!-- TenantOnboardingService: provisioning, resume and the provisioning history. -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-onboarding</artifactId>
+        </dependency>
+
+        <!--
+            Optional: the plan-change screen and the subscription panel need billing, and the
+            plan-change call needs the explicit system permission scope. An application without
+            these modules gets the console without those two features; the classes that touch
+            billing live behind a @ConditionalOnClass auto-configuration so the console itself
+            never loads them.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-billing</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-permissions</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- The screen builders (entityList / entityDetail / entityForm) and the components they render. -->
+        <dependency>
+            <groupId>com.holon-platform.vaadin</groupId>
+            <artifactId>holon-vaadin-flow</artifactId>
+            <version>${holon-vaadin-flow.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.iyensoft.vaadin</groupId>
+            <artifactId>iyen-core</artifactId>
+            <version>${holon-vaadin-flow.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-configuration-processor</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- The console service reads the registry with JPA criteria; the API comes with tenant-admin. -->
+        <dependency>
+            <groupId>jakarta.persistence</groupId>
+            <artifactId>jakarta.persistence-api</artifactId>
+        </dependency>
+        <!-- The provisioning form model carries the required markers the form builder reads. -->
+        <dependency>
+            <groupId>jakarta.validation</groupId>
+            <artifactId>jakarta.validation-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <!-- Test -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+            <exclusions><exclusion><groupId>org.junit.vintage</groupId><artifactId>junit-vintage-engine</artifactId></exclusion></exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-persistence</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Hibernate's bean-validation integration needs an EL implementation at EMF bootstrap. -->
+        <dependency>
+            <groupId>org.glassfish</groupId>
+            <artifactId>jakarta.el</artifactId>
+            <version>4.0.2</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <archive><manifestEntries><Automatic-Module-Name>com.holonplatform.multitenant.admin.console</Automatic-Module-Name></manifestEntries></archive>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

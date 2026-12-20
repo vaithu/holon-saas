@@ -1,0 +1,3 @@
+com.holonplatform.multitenant.admin.console.internal.TenantConsoleAutoConfiguration
+com.holonplatform.multitenant.admin.console.internal.TenantConsoleBillingAutoConfiguration
+com.holonplatform.multitenant.admin.console.internal.TenantConsoleRoutesAutoConfiguration

@@ -1,0 +1,43 @@
+package com.holonplatform.multitenant.admin.console.internal;
+
+import java.math.RoundingMode;
+
+import com.holonplatform.multitenant.billing.SubscriptionLifecycleService;
+import com.holonplatform.multitenant.billing.TenantBillingService;
+import com.holonplatform.multitenant.billing.config.TenantBillingProperties;
+import com.holonplatform.multitenant.billing.pricing.PlanPriceProvider;
+
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Bean;
+
+/**
+ * The billing half of the console: plan changes with proration and the subscription panel.
+ *
+ * <p>Kept apart from {@link TenantConsoleAutoConfiguration} because billing is an optional
+ * dependency: this class is only loaded when the billing types are on the classpath, so the
+ * console itself never has to resolve them.
+ */
+@AutoConfiguration(afterName = { "com.holonplatform.multitenant.billing.config.TenantBillingAutoConfiguration",
+		"com.holonplatform.multitenant.billing.config.TenantBillingMeteringAutoConfiguration",
+		"com.holonplatform.multitenant.admin.console.internal.TenantConsoleAutoConfiguration" })
+@ConditionalOnClass({ TenantBillingService.class, SubscriptionLifecycleService.class })
+@ConditionalOnProperty(prefix = "holon.tenant.console", name = "plan-change-enabled", havingValue = "true",
+		matchIfMissing = true)
+public class TenantConsoleBillingAutoConfiguration {
+
+	@Bean
+	@ConditionalOnMissingBean(PlanChangeSupport.class)
+	@ConditionalOnBean({ TenantBillingService.class, SubscriptionLifecycleService.class })
+	public PlanChangeSupport billingPlanChangeSupport(TenantBillingService billingService,
+			SubscriptionLifecycleService lifecycleService, ObjectProvider<PlanPriceProvider> priceProvider,
+			ObjectProvider<TenantBillingProperties> billingProperties) {
+		TenantBillingProperties properties = billingProperties.getIfAvailable();
+		RoundingMode rounding = properties != null ? properties.getRoundingMode() : RoundingMode.HALF_UP;
+		return new BillingPlanChangeSupport(billingService, lifecycleService, priceProvider.getIfAvailable(), rounding);
+	}
+}

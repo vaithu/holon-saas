@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.holon-platform.multi-tenancy</groupId>
+        <artifactId>holon-multi-tenancy-root</artifactId>
+        <version>1.0.0</version>
+    </parent>
+    <artifactId>holon-multi-tenant-admin-harness</artifactId>
+    <packaging>jar</packaging>
+    <name>${project.groupId}:${project.artifactId}</name>
+    <description>
+        Development-only Vaadin application that owns the shell and hosts the tenant administration
+        console, so the Vaadin dev loop and Playwright have a daemon-owned application to verify
+        against. It is never published: it exists because removing saas-demo removes the only
+        runnable application in this repository.
+    </description>
+
+    <properties>
+        <!--
+            The dev loop requires Vaadin 25.3 or newer and reads this property to decide whether
+            it applies at all, so it is declared here rather than inherited.
+        -->
+        <vaadin.version>25.3.7</vaadin.version>
+        <!--
+            The UI framework is the vaithu/holon-vaadin-flow fork on branch mobile-native-fixes.
+            It is an unpublished snapshot installed into the local repository; see the plan in
+            docs/tenant-admin-ui.md for how it is built.
+        -->
+        <holon-vaadin-flow.version>12.0.1-SNAPSHOT</holon-vaadin-flow.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Vaadin BOM: manages vaadin-dev and every Vaadin artifact this module touches. -->
+            <dependency>
+                <groupId>com.vaadin</groupId>
+                <artifactId>vaadin-bom</artifactId>
+                <version>${vaadin.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <!-- Spring Boot starter: web + Holon boot auto-config + Vaadin + the screen builders. -->
+        <dependency>
+            <groupId>com.holon-platform.vaadin</groupId>
+            <artifactId>holon-starter-vaadin-flow</artifactId>
+            <version>${holon-vaadin-flow.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.holon-platform.vaadin</groupId>
+            <artifactId>holon-vaadin-flow</artifactId>
+            <version>${holon-vaadin-flow.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.iyensoft.vaadin</groupId>
+            <artifactId>iyen-core</artifactId>
+            <version>${holon-vaadin-flow.version}</version>
+        </dependency>
+
+        <!--
+            The registry types the console screens are built on: TenantDetails, TenantStatus, TenantPlan.
+            The mock-up binds to the real entity, so what is shown here is what the module will show.
+            The version comes from the root pom's dependencyManagement.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-core</artifactId>
+        </dependency>
+
+        <!--
+            The tenant administration console itself: views only, inert until
+            holon.tenant.console.layout names this application's layout. It brings the platform
+            services the console is built on (tenant-core, tenant-onboarding, tenant-admin).
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-admin-ui</artifactId>
+        </dependency>
+
+        <!--
+            tenant-onboarding's auto-configuration names the tenant-data types in its bean
+            signatures, so the module has to be on the classpath even though this harness never
+            binds a tenant. Without Flyway there is no TenantSchemaInitializer, so provisioning
+            writes the registry row only - the shared-schema mode the module documents.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-data</artifactId>
+        </dependency>
+
+        <!--
+            JPA for the tenant registry, as saas-demo wires it: the Holon JPA auto-configuration
+            registers the EntityManagerFactory the platform modules and the console service read
+            the registry through, and Spring Data provides the repository proxy.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.jpa</groupId>
+            <artifactId>holon-starter-jpa-hibernate</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.data</groupId>
+            <artifactId>spring-data-jpa</artifactId>
+        </dependency>
+        <!--
+            Required at runtime by the logback-spring.xml inside holon-datastore-jpa-spring-boot,
+            which declares JSON appenders unconditionally; without it Logback fails to configure
+            and the context does not start.
+        -->
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+        </dependency>
+
+        <!--
+            tenant-core's entity-scan registrar is compiled against Spring Boot 4's persistence module,
+            which tenant-core declares optional: only applications that persist tenants need it. The
+            harness hosts tenant-core, so the class has to be on this classpath or startup fails.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-persistence</artifactId>
+        </dependency>
+
+        <!--
+            Vaadin dev server. Required in dev mode (Vaadin 25 fails at startup without it) and it
+            is also where the dev loop resolves flow-devloop-daemon.jar from. Optional, so it never
+            reaches a production classpath.
+        -->
+        <dependency>
+            <groupId>com.vaadin</groupId>
+            <artifactId>vaadin-dev</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!--
+                Declared for its install-dev-cli goal, which writes .vaadin/vaadin-dev. No frontend
+                execution is bound, so a reactor build never runs npm: the dev loop starts the
+                application itself and Vaadin's dev server handles the frontend at runtime.
+            -->
+            <plugin>
+                <groupId>com.vaadin</groupId>
+                <artifactId>vaadin-maven-plugin</artifactId>
+                <version>${vaadin.version}</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>

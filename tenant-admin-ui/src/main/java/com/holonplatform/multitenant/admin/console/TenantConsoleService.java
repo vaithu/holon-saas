@@ -1,0 +1,159 @@
+package com.holonplatform.multitenant.admin.console;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Stream;
+
+import com.holonplatform.core.query.QueryFilter;
+import com.holonplatform.core.query.QuerySort;
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
+import com.holonplatform.multitenant.lifecycle.ExportFormat;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
+import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
+import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
+import com.vaadin.flow.server.streams.DownloadHandler;
+
+/**
+ * Everything the tenant console screens do, in one place.
+ *
+ * <p>The screens never touch the registry or the platform services directly: this service
+ * authorizes every call, runs it in platform scope where the registry lives, and translates the
+ * framework's list contract into a query the registry can answer. That keeps "the button is
+ * hidden" and "the work is refused" the same decision, and it keeps the fail-closed rules in one
+ * reviewable class instead of spread over four views.
+ *
+ * <h2>The list contract</h2>
+ * <p>{@link #fetch}, {@link #count} and {@link #positionOf} implement what
+ * {@code Components.entityList(...)} asks for. They accept only a {@link TenantConsoleFilter} and
+ * no sort: a Holon {@link QuerySort} cannot be read back, so a sort the console did not declare
+ * could not be translated, and ignoring one would silently reorder the operator's list. Both are
+ * refused with an {@link IllegalArgumentException}, and the screens declare no sortable column.
+ */
+public interface TenantConsoleService {
+
+	/** The resource the console's screen permissions belong to: {@code tenants:READ}, {@code tenants:CREATE}, ... */
+	String RESOURCE = "tenants";
+
+	// ── reading the registry ─────────────────────────────────────────────────────────────
+
+	/**
+	 * One chunk of rows, in the console's order (display name, then tenant id).
+	 *
+	 * @throws IllegalArgumentException when the filter is not a {@link TenantConsoleFilter} or a sort is given
+	 */
+	Stream<TenantDetails> fetch(int offset, int limit, String text, QueryFilter filter, QuerySort sort);
+
+	/** How many rows the filter selects, ignoring the search text (which the framework does not pass here). */
+	long count(QueryFilter filter);
+
+	/**
+	 * The zero-based position of {@code item} under the given criteria, or null when unknown.
+	 *
+	 * @throws IllegalArgumentException when the filter is not a {@link TenantConsoleFilter} or a sort is given
+	 */
+	Integer positionOf(TenantDetails item, String text, QueryFilter filter, QuerySort sort);
+
+	Optional<TenantDetails> findById(String tenantId);
+
+	/** The first row of the console's order, for a detail route opened without an id. */
+	Optional<TenantDetails> findFirst();
+
+	long countByStatus(TenantStatus status);
+
+	long countByPlan(TenantPlan plan);
+
+	// ── provisioning and registry edits ──────────────────────────────────────────────────
+
+	/**
+	 * Provisions a tenant through the onboarding service. A duplicate id and a provisioning
+	 * failure are reported on the result, not thrown.
+	 */
+	TenantOnboardingResult provision(TenantProvisioningForm form);
+
+	/** The recorded provisioning history, oldest first. */
+	List<ProvisioningHistoryEntry> provisioningHistory(String tenantId);
+
+	/** Resumes a tenant left in {@code PROVISIONING}. */
+	TenantOnboardingResult resumeProvisioning(String tenantId);
+
+	/**
+	 * Saves the editable registry fields of an existing tenant.
+	 *
+	 * @throws IllegalStateException when the submitted record changes the plan or the status,
+	 *         which only the lifecycle actions may do
+	 */
+	TenantDetails update(TenantDetails tenant);
+
+	// ── suspension ───────────────────────────────────────────────────────────────────────
+
+	/**
+	 * Suspends a tenant reversibly and records the reason on its record.
+	 *
+	 * @param reason why the tenant is being suspended; required
+	 * @throws IllegalStateException when an offboarding workflow is already under way
+	 */
+	TenantDetails suspend(String tenantId, String reason);
+
+	/**
+	 * Reactivates a suspended tenant and clears the recorded suspension reason.
+	 *
+	 * @throws IllegalStateException when the tenant is being offboarded: an offboarding
+	 *         suspension is not reversible, termination is the only way forward
+	 */
+	TenantDetails activate(String tenantId);
+
+	// ── offboarding ──────────────────────────────────────────────────────────────────────
+
+	/** Suspends the tenant for offboarding: access is blocked and the data is kept until termination. */
+	TenantLifecycleSnapshot beginOffboarding(String tenantId, String reason);
+
+	/** Begins or resumes termination; the export runs before the tenant is marked terminated. */
+	TenantLifecycleSnapshot terminate(TenantOffboardingRequest request);
+
+	/** Resumes a termination that was interrupted. */
+	TenantLifecycleSnapshot resumeTermination(String tenantId);
+
+	/** The recorded offboarding state, or empty when the tenant is operating normally. */
+	Optional<TenantLifecycleSnapshot> lifecycle(String tenantId);
+
+	/** The durable evidence of what offboarding did, oldest first. */
+	List<String> evidence(String tenantId);
+
+	/** The platform defaults a termination falls back to. */
+	LifecycleDefaults lifecycleDefaults();
+
+	/** Whether an application registered a {@link TenantConsoleExportHandler}, i.e. whether an export can be downloaded. */
+	boolean exportHandOffAvailable();
+
+	/**
+	 * A downloadable resource for the export written at {@code exportPath}, when the application
+	 * registered a {@link TenantConsoleExportHandler}.
+	 */
+	Optional<DownloadHandler> exportResource(String tenantId, ExportFormat format, Path exportPath);
+
+	// ── plan change (only when billing is on the classpath) ───────────────────────────────
+
+	/** Whether the console can change a tenant's plan at all. */
+	boolean planChangeSupported();
+
+	/** The tenant's subscription, or empty when billing is absent or the tenant has none. */
+	Optional<SubscriptionSummary> subscription(String tenantId);
+
+	/**
+	 * What changing to {@code newPlan} would cost, computed without writing anything. Empty when
+	 * there is no subscription, the subscription cannot change plan, or a price is unknown - the
+	 * platform never guesses money.
+	 */
+	Optional<PlanChangePreview> previewPlanChange(String tenantId, TenantPlan newPlan);
+
+	/**
+	 * Changes the plan with proration.
+	 *
+	 * @throws IllegalStateException when the console cannot change plans
+	 */
+	PlanChangeOutcome changePlan(String tenantId, TenantPlan newPlan);
+}

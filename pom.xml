@@ -73,12 +73,14 @@
         <module>tenant-users</module>
         <module>tenant-billing</module>
         <module>tenant-admin</module>
+        <module>tenant-admin-ui</module>
         <module>tenant-whatsapp</module>
         <module>tenant-permissions</module>
         <module>tenant-invitations</module>
         <module>tenant-quotas</module>
         <module>tenant-signup</module>
         <module>starter-saas</module>
+        <module>tenant-admin-harness</module>
         <module>saas-demo</module>
         <module>bom</module>
     </modules>
@@ -270,6 +272,11 @@
             <dependency>
                 <groupId>com.holon-platform.multi-tenancy</groupId>
                 <artifactId>holon-multi-tenant-admin</artifactId>
+                <version>${holon-multi-tenancy.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.holon-platform.multi-tenancy</groupId>
+                <artifactId>holon-multi-tenant-admin-ui</artifactId>
                 <version>${holon-multi-tenancy.version}</version>
             </dependency>
             <dependency>

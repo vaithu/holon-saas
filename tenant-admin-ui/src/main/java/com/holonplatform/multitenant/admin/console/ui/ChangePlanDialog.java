@@ -1,0 +1,88 @@
+package com.holonplatform.multitenant.admin.console.ui;
+
+import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.display;
+import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.label;
+
+import java.util.Arrays;
+import java.util.Optional;
+import java.util.function.Consumer;
+
+import com.holonplatform.multitenant.TenantDetails;
+import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
+import com.holonplatform.multitenant.admin.console.PlanChangePreview;
+import com.holonplatform.multitenant.admin.console.TenantConsoleService;
+import com.iyensoft.vaadin.flow.components.Components;
+import com.iyensoft.vaadin.flow.components.KeyValueList;
+import com.iyensoft.vaadin.flow.components.utils.UIUtils;
+import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.button.ButtonVariant;
+import com.vaadin.flow.component.dialog.Dialog;
+import com.vaadin.flow.component.html.Paragraph;
+import com.vaadin.flow.component.select.Select;
+
+/**
+ * A plan change with the money shown before it is committed.
+ *
+ * <p>The platform refuses to prorate without a price for both plans, and returns a negative net
+ * amount for a downgrade instead of inventing a refund. The dialog therefore shows the credit, the
+ * charge and the net for the rest of the period, and can only be confirmed when the platform could
+ * actually price the change.
+ */
+final class ChangePlanDialog {
+
+	private ChangePlanDialog() {
+	}
+
+	static void open(TenantDetails tenant, TenantConsoleService service, Consumer<PlanChangeOutcome> onConfirm) {
+		Dialog dialog = new Dialog();
+		dialog.setHeaderTitle("Change plan of " + display(tenant));
+
+		Select<TenantPlan> plans = new Select<>();
+		plans.setLabel("New plan");
+		plans.setItems(Arrays.stream(TenantPlan.values()).filter(plan -> plan != tenant.getPlan()).toList());
+
+		KeyValueList preview = Components.keyValueList();
+		Paragraph note = new Paragraph("The new plan applies at once, and the features the new plan does not "
+				+ "include are withdrawn from the tenant.");
+
+		Button confirm = new Button("Change plan", event -> {
+			dialog.close();
+			onConfirm.accept(service.changePlan(tenant.getTenantId(), plans.getValue()));
+		});
+		confirm.addThemeVariants(ButtonVariant.PRIMARY);
+		confirm.setEnabled(false);
+
+		plans.addValueChangeListener(event -> {
+			preview.clearItems();
+			confirm.setEnabled(false);
+			if (event.getValue() == null) {
+				return;
+			}
+			Optional<PlanChangePreview> priced = service.previewPlanChange(tenant.getTenantId(), event.getValue());
+			if (priced.isEmpty()) {
+				preview.addItem("Cannot price this change",
+						"The tenant has no subscription that can change plan, or a price is missing. The platform "
+								+ "never guesses money, so the change cannot be confirmed here.");
+				return;
+			}
+			PlanChangePreview proration = priced.get();
+			preview.addItem("Current plan", label(proration.currentPlan()) + " · "
+					+ UIUtils.formatMoney(proration.currentPrice(), proration.currency()));
+			preview.addItem("New plan", label(proration.newPlan()) + " · "
+					+ UIUtils.formatMoney(proration.newPrice(), proration.currency()));
+			preview.addItem("Billing period", proration.periodStart() + " → " + proration.periodEnd());
+			preview.addItem("Credit for the unused period",
+					UIUtils.formatMoney(proration.credit(), proration.currency()));
+			preview.addItem("Charge for the new plan",
+					UIUtils.formatMoney(proration.charge(), proration.currency()));
+			preview.addItem(proration.netDue().signum() < 0 ? "Credit owed to the tenant" : "Net due",
+					UIUtils.formatMoney(proration.netDue(), proration.currency()));
+			confirm.setEnabled(true);
+		});
+
+		dialog.add(note, plans, preview);
+		dialog.getFooter().add(new Button("Cancel", event -> dialog.close()), confirm);
+		dialog.open();
+	}
+}
