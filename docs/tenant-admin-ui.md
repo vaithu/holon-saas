@@ -33,6 +33,9 @@ holon.tenant.console.base-path=tenants
 | `holon.tenant.console.page-size` | `25` | Rows per page of the desktop list |
 | `holon.tenant.console.plan-change-enabled` | `true` | Offers the plan-change action; the change is still authorized and still refused when billing cannot price it |
 | `holon.tenant.console.audit-page-size` | `50` | How many of the newest audit entries the audit tab shows; the export always contains every entry |
+| `holon.tenant.console.sign-in-enabled` | `false` | Adds the console's own operator sign-in: a sign-in view, a sign-out view and - when the application declares no `SecurityFilterChain` - a chain that requires an authenticated caller |
+| `holon.tenant.console.sign-in-path` | `login` | Route of the sign-in view, registered outside the application's layout |
+| `holon.tenant.console.sign-out-path` | `sign-out` | Route of the sign-out view |
 
 ## The shell
 
@@ -83,6 +86,39 @@ a closed set of filters (the status and plan chips) and refuses anything else, a
   A platform operator has no tenant-bound permissions, so the console — having authorized the
   operator itself — enters the platform's `SystemPermissionContext` for those calls only.
 
+## Operator sign-in
+
+Off by default. An application that authenticates operators its own way - SSO, a gateway in front of
+the console, its own login view - must not find a second sign-in screen on its classpath, so the
+console adds one only when `holon.tenant.console.sign-in-enabled=true`.
+
+What it adds:
+
+- a sign-in view built from the framework's `SignInPage`, registered **outside** the application's
+  layout (a sign-in page inside the operator shell would show the navigation of a console the caller
+  has not been admitted to yet);
+- a sign-out view, so an application does not have to build a sign-out control into its own shell;
+- an operator account source: the application's Spring Security `UserDetailsService`, unless the
+  application declares a `TenantConsoleOperatorAccountService` of its own;
+- a `PasswordEncoder` check against the account's encoded password, and a session established through
+  the application's `SecurityContextRepository`;
+- a `SecurityFilterChain` that requires an authenticated caller - **only when the application declares
+  none**, because an application's own chain always wins.
+
+What it does not decide: authorization. Signing in never grants the console. A signed-in caller who
+may not administer tenants is refused by the console authorizer exactly as before, and the platform's
+`TenantAdminAuthorizer` still requires its role (`holon.tenant.admin.required-role`, default
+`PLATFORM_ADMIN`). The chain the module contributes authenticates; it never authorizes, and it leaves
+Vaadin's annotation-driven navigation access control off - the console carries no security annotations
+because it authorizes through its own authorizer, and the layout its views are routed into belongs to
+the application.
+
+The principal it establishes is a plain Spring `User` with no tenant: an operator administers the
+control plane, and a tenant-bound principal would route the registry queries to a tenant schema where
+no registry exists. Every refusal - unknown identifier, wrong password, disabled account - answers the
+same way, and an unknown identifier still costs a password verification, so the sign-in form cannot be
+used to find out which operator accounts exist.
+
 ## Extension points
 
 | SPI | Purpose | Default |
@@ -90,6 +126,8 @@ a closed set of filters (the status and plan chips) and refuses anything else, a
 | `TenantConsoleAuthorizer` | Who may see and do what | delegates to `TenantAdminAuthorizer`; denies everything when absent |
 | `TenantConsoleExportHandler` | How an operator downloads the offboarding export | none — the console shows the server path the platform wrote |
 | `TenantConsoleService` | The whole console backend | `DefaultTenantConsoleService` over the platform services |
+| `TenantConsoleOperatorAccountService` | Where operator accounts live | adapts the application's `UserDetailsService`; refuses to start when there is none |
+| `TenantConsoleSignInService` | How an operator is signed in and out | password verification against the account's encoded password, session through the application's `SecurityContextRepository` |
 
 Every bean backs off when the application declares its own.
 
@@ -100,6 +138,9 @@ Every bean backs off when the application declares its own.
 - `holon.tenant.required=false` for a platform console. The framework's `TenantContextFilter`
   otherwise answers every request without a tenant identifier — which is every console request —
   with HTTP 400.
+- For the console's own sign-in: a `PasswordEncoder` bean, and either a `UserDetailsService` bean or
+  a `TenantConsoleOperatorAccountService` bean. Spring Security (`spring-security-config`,
+  `spring-security-web`) and `vaadin-spring` have to be on the classpath.
 - For the audit tab: `tenant-audit` **and** `tenant-permissions` on the classpath, and the audit
   tables (`audit_entries`, `tenant_audit_chain_head`) where the tenant's data lives.
 - With `tenant-permissions` on the classpath the application must also satisfy that module: a
@@ -117,6 +158,12 @@ Every bean backs off when the application declares its own.
 - Plan change needs billing on the classpath and a price for both plans; the platform never guesses
   money, so an unpriceable change cannot be confirmed.
 - The list is not sortable and the audit trail has no filters: both are deliberate, see above.
+- The sign-in form's identifier field is the framework's email field, so an operator account is
+  identified by an email address. A deep link into the console lands on the console list after
+  signing in, not on the record that was asked for.
+- Reaching the sign-out view is an ordinary navigation, so a third-party page can end an operator's
+  session by linking to it. Nothing is granted by it; an application that would rather not allow it
+  leaves the route unused and posts to Spring Security's `/logout` from its shell.
 
 ## Verifying a change
 
@@ -128,3 +175,18 @@ npx playwright test e2e                            # desktop and phone screens, 
 
 The harness is development-only: it supplies a shell, a platform schema on H2, seed data and an
 **unauthenticated** authorizer, and is never a template for a deployment.
+
+The sign-in tests run against the same harness with the console's sign-in switched on:
+
+```bash
+# in tenant-admin-harness/src/main/resources/application.properties
+holon.tenant.console.sign-in-enabled=true
+.vaadin/vaadin-dev apply && .vaadin/vaadin-dev start
+HARNESS_SIGNIN=1 npx playwright test e2e/signin.spec.ts
+```
+
+They cover an anonymous caller being sent to the sign-in page, a wrong password staying there, an
+operator reaching the console, sign-out ending the session, and a signed-in caller who may not
+administer tenants being refused. The harness's operator is `operator@holon.test` / `operator-secret`
+and its member is `member@holon.test` / `member-secret`; both are fixed in-memory development
+credentials.

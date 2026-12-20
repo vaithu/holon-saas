@@ -40,6 +40,24 @@ public class TenantConsoleProperties {
 	 */
 	private int auditPageSize = 50;
 
+	/**
+	 * Whether the console ships its own operator sign-in: a sign-in view, a sign-out view and -
+	 * when the application declares no {@code SecurityFilterChain} of its own - a filter chain that
+	 * requires an authenticated caller.
+	 *
+	 * <p>Off by default, like everything else this module adds: an application that authenticates
+	 * operators its own way (SSO, a gateway, its own login view) must not find a second login
+	 * screen on its classpath. Authorization is not affected either way - it stays with the console
+	 * authorizer, which asks the platform's {@code TenantAdminAuthorizer}.
+	 */
+	private boolean signInEnabled = false;
+
+	/** Route of the sign-in view. It is registered outside the application's layout on purpose. */
+	private String signInPath = "login";
+
+	/** Route of the sign-out view. */
+	private String signOutPath = "sign-out";
+
 	public boolean isEnabled() {
 		return enabled;
 	}
@@ -86,5 +104,29 @@ public class TenantConsoleProperties {
 
 	public void setAuditPageSize(int auditPageSize) {
 		this.auditPageSize = auditPageSize;
+	}
+
+	public boolean isSignInEnabled() {
+		return signInEnabled;
+	}
+
+	public void setSignInEnabled(boolean signInEnabled) {
+		this.signInEnabled = signInEnabled;
+	}
+
+	public String getSignInPath() {
+		return signInPath;
+	}
+
+	public void setSignInPath(String signInPath) {
+		this.signInPath = signInPath;
+	}
+
+	public String getSignOutPath() {
+		return signOutPath;
+	}
+
+	public void setSignOutPath(String signOutPath) {
+		this.signOutPath = signOutPath;
 	}
 }

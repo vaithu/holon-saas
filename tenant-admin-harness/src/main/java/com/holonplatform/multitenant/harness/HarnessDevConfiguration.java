@@ -7,6 +7,7 @@ import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -26,7 +27,14 @@ public class HarnessDevConfiguration {
 
 	private static final Logger log = LoggerFactory.getLogger(HarnessDevConfiguration.class);
 
+	/**
+	 * Only while the console's sign-in is off. With it on, the platform's own authorizer is what the
+	 * console asks, and it refuses anyone who is not an authenticated {@code PLATFORM_ADMIN} - which
+	 * is exactly what the sign-in tests have to see.
+	 */
 	@Bean
+	@ConditionalOnProperty(prefix = "holon.tenant.console", name = "sign-in-enabled", havingValue = "false",
+			matchIfMissing = true)
 	public TenantAdminAuthorizer devTenantAdminAuthorizer() {
 		log.warn("Tenant administration is UNAUTHENTICATED in this harness: every tenant operation is permitted.");
 		return operation -> {

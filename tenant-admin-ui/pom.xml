@@ -25,6 +25,12 @@
             so the version is pinned here rather than managed by a BOM the fork does not publish.
         -->
         <holon-vaadin-flow.version>12.0.1-SNAPSHOT</holon-vaadin-flow.version>
+        <!--
+            Only used to compile the optional sign-in piece, which references Vaadin's
+            VaadinSecurityConfigurer. The dependency is optional, so an application resolves
+            vaadin-spring through its own Vaadin BOM and this version never reaches it.
+        -->
+        <vaadin.version>25.3.9</vaadin.version>
     </properties>
 
     <dependencies>
@@ -68,6 +74,38 @@
         <dependency>
             <groupId>com.holon-platform.multi-tenancy</groupId>
             <artifactId>holon-multi-tenant-audit</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
+            Optional: the operator sign-in (holon.tenant.console.sign-in-enabled). It is off unless
+            the application asks for it, and everything that touches Spring Security lives behind a
+            @ConditionalOnClass auto-configuration, so the console itself never loads these types.
+        -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-config</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-web</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.vaadin</groupId>
+            <artifactId>vaadin-spring</artifactId>
+            <version>${vaadin.version}</version>
             <optional>true</optional>
         </dependency>
 

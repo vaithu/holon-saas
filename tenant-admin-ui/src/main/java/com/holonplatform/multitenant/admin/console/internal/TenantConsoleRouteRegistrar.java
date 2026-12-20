@@ -7,13 +7,11 @@ import com.holonplatform.multitenant.admin.console.ui.TenantDetailView;
 import com.holonplatform.multitenant.admin.console.ui.TenantEditView;
 import com.holonplatform.multitenant.admin.console.ui.TenantProvisioningView;
 import com.holonplatform.multitenant.admin.console.ui.TenantsListView;
-import com.vaadin.flow.component.Component;
 import com.vaadin.flow.router.RouteConfiguration;
 import com.vaadin.flow.router.RouterLayout;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinService;
 import com.vaadin.flow.server.VaadinServiceInitListener;
-import com.vaadin.flow.server.startup.ApplicationRouteRegistry;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,13 +50,12 @@ class TenantConsoleRouteRegistrar implements VaadinServiceInitListener {
 		Class<? extends RouterLayout> layout = layoutClass(layoutName.trim());
 
 		VaadinService service = event.getSource();
-		RouteConfiguration routes = RouteConfiguration
-				.forRegistry(ApplicationRouteRegistry.getInstance(service.getContext()));
-		String base = normalize(properties.getBasePath());
-		register(service, routes, base, TenantsListView.class, layout);
-		register(service, routes, base + "/new", TenantProvisioningView.class, layout);
-		register(service, routes, base + "/:id", TenantDetailView.class, layout);
-		register(service, routes, base + "/:id/edit", TenantEditView.class, layout);
+		RouteConfiguration routes = ConsoleRoutes.registry(service);
+		String base = ConsoleRoutes.normalize(properties.getBasePath());
+		ConsoleRoutes.register(service, routes, base, TenantsListView.class, layout);
+		ConsoleRoutes.register(service, routes, base + "/new", TenantProvisioningView.class, layout);
+		ConsoleRoutes.register(service, routes, base + "/:id", TenantDetailView.class, layout);
+		ConsoleRoutes.register(service, routes, base + "/:id/edit", TenantEditView.class, layout);
 		log.info("Tenant console routes registered under '{}' in layout {}", base, layout.getName());
 	}
 
@@ -76,43 +73,5 @@ class TenantConsoleRouteRegistrar implements VaadinServiceInitListener {
 		@SuppressWarnings("unchecked")
 		Class<? extends RouterLayout> layout = (Class<? extends RouterLayout>) type;
 		return layout;
-	}
-
-	private void register(VaadinService service, RouteConfiguration routes, String path,
-			Class<? extends Component> view, Class<? extends RouterLayout> layout) {
-		if (routes.isRouteRegistered(view)) {
-			// A second servlet (or a dev-mode re-initialisation) must not register the same view twice.
-			return;
-		}
-		// Route registration asks the current service for the client-side routes, which is not
-		// bound while a service initialises its listeners; binding it here keeps the call safe.
-		VaadinService previous = VaadinService.getCurrent();
-		if (previous == null) {
-			VaadinService.setCurrent(service);
-		}
-		try {
-			routes.setRoute(path, view, layout);
-		} catch (RuntimeException e) {
-			throw new IllegalStateException("Could not register the tenant console route '" + path + "' for "
-					+ view.getName() + ": another route already claims it", e);
-		} finally {
-			if (previous == null) {
-				VaadinService.setCurrent(null);
-			}
-		}
-	}
-
-	private static String normalize(String basePath) {
-		String base = basePath == null ? "" : basePath.trim();
-		while (base.startsWith("/")) {
-			base = base.substring(1);
-		}
-		while (base.endsWith("/")) {
-			base = base.substring(0, base.length() - 1);
-		}
-		if (base.isEmpty()) {
-			throw new IllegalArgumentException("holon.tenant.console.base-path must name a route prefix");
-		}
-		return base;
 	}
 }

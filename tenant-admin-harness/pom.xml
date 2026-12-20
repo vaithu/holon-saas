@@ -132,6 +132,16 @@
         </dependency>
 
         <!--
+            Spring Security, for the console's optional operator sign-in: the harness declares a
+            UserDetailsService and a PasswordEncoder so that piece has something to adapt, and the
+            accounts are fixed in-memory development credentials.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+
+        <!--
             tenant-core's entity-scan registrar is compiled against Spring Boot 4's persistence module,
             which tenant-core declares optional: only applications that persist tenants need it. The
             harness hosts tenant-core, so the class has to be on this classpath or startup fails.

@@ -2,3 +2,4 @@ com.holonplatform.multitenant.admin.console.internal.TenantConsoleAutoConfigurat
 com.holonplatform.multitenant.admin.console.internal.TenantConsoleBillingAutoConfiguration
 com.holonplatform.multitenant.admin.console.internal.TenantConsoleRoutesAutoConfiguration
 com.holonplatform.multitenant.admin.console.internal.TenantConsoleAuditAutoConfiguration
+com.holonplatform.multitenant.admin.console.internal.TenantConsoleSignInAutoConfiguration
