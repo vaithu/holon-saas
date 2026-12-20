@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.admin.console.internal;
 
+import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -20,6 +21,8 @@ import com.holonplatform.multitenant.TenantContextTemplate;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
+import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
@@ -42,6 +45,7 @@ import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.vaadin.flow.server.streams.DownloadHandler;
+import com.vaadin.flow.server.streams.DownloadResponse;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.TypedQuery;
@@ -86,6 +90,7 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	static final String RESUME = "console.resume";
 	static final String EXPORT = "console.export";
 	static final String PLAN_CHANGE = "console.planchange";
+	static final String AUDIT = "console.audit";
 
 	private static final String SELECT = "select t from tenantdetails t";
 	private static final String COUNT = "select count(t) from tenantdetails t";
@@ -103,11 +108,13 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	private final TenantConsoleExportHandler exportHandler;
 	/** Null when billing is absent or plan changes are switched off. */
 	private final PlanChangeSupport planChange;
+	/** Null when the audit module is absent. */
+	private final AuditSupport audit;
 
 	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
 			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
 			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
-			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange) {
+			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit) {
 		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
 		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
 		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
@@ -117,6 +124,7 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		this.authorizer = Objects.requireNonNull(authorizer, "authorizer must not be null");
 		this.exportHandler = exportHandler;
 		this.planChange = planChange;
+		this.audit = audit;
 	}
 
 	// ── reading the registry ─────────────────────────────────────────────────────────────
@@ -390,18 +398,82 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		return TenantContextTemplate.call(tenant, () -> planChange.change(tenantId, newPlan));
 	}
 
+	// ── audit trail ──────────────────────────────────────────────────────────────────────
+
+	@Override
+	public boolean auditSupported() {
+		return audit != null && audit.available();
+	}
+
+	@Override
+	public List<AuditEntrySummary> auditEntries(String tenantId, int offset, int limit) {
+		authorizer.authorize(AUDIT);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		if (!auditSupported()) {
+			return List.of();
+		}
+		return inTenant(tenantId, id -> audit.entries(id, offset, limit)).orElse(List.of());
+	}
+
+	@Override
+	public long auditEntryCount(String tenantId) {
+		authorizer.authorize(AUDIT);
+		if (!auditSupported()) {
+			return 0L;
+		}
+		return inTenant(tenantId, audit::count).orElse(0L);
+	}
+
+	@Override
+	public AuditVerificationSummary verifyAuditChain(String tenantId) {
+		authorizer.authorize(AUDIT);
+		if (!auditSupported()) {
+			throw new IllegalStateException("The tenant console cannot verify an audit chain: the audit module "
+					+ "is not available");
+		}
+		return inTenant(tenantId, audit::verify)
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+	}
+
+	@Override
+	public Optional<DownloadHandler> auditExport(String tenantId, String format) {
+		authorizer.authorize(EXPORT);
+		Objects.requireNonNull(format, "format must not be null");
+		if (!auditSupported()) {
+			return Optional.empty();
+		}
+		return inTenant(tenantId, id -> {
+			AuditSupport.AuditExport export = audit.export(id, format);
+			// The bytes are materialised once, inside the tenant's context, and the download itself
+			// happens later on the request that serves the anchor.
+			return DownloadHandler.fromInputStream(event -> new DownloadResponse(
+					new ByteArrayInputStream(export.content()), export.fileName(), export.contentType(),
+					export.content().length));
+		});
+	}
+
 	// ── helpers ──────────────────────────────────────────────────────────────────────────
 
 	/**
 	 * Runs an action with the tenant bound and no platform scope, which is how tenant-scoped data
-	 * (a subscription, an invoice) is reached: those tables live in the tenant's own schema.
+	 * (a subscription, an invoice, an audit entry) is reached: those tables live in the tenant's
+	 * own schema.
 	 */
-	private <T> Optional<T> withTenant(String tenantId, Function<String, Optional<T>> action) {
+	private <T> Optional<T> inTenant(String tenantId, Function<String, T> action) {
 		TenantDetails tenant = adminService.findById(tenantId).orElse(null);
 		if (tenant == null) {
 			return Optional.empty();
 		}
-		return TenantContextTemplate.call(tenant, () -> action.apply(tenantId));
+		return Optional.ofNullable(TenantContextTemplate.call(tenant, () -> action.apply(tenantId)));
+	}
+
+	private <T> Optional<T> withTenant(String tenantId, Function<String, Optional<T>> action) {
+		return inTenant(tenantId, id -> action.apply(id).orElse(null));
 	}
 
 	private void requireNoOffboarding(String tenantId, String attempted) {

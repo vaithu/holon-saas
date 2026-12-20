@@ -156,4 +156,33 @@ public interface TenantConsoleService {
 	 * @throws IllegalStateException when the console cannot change plans
 	 */
 	PlanChangeOutcome changePlan(String tenantId, TenantPlan newPlan);
+
+	// ── audit trail (only when tenant-audit is present) ──────────────────────────────────
+
+	/** Whether the console can show a tenant's audit trail at all. */
+	boolean auditSupported();
+
+	/**
+	 * One page of the tenant's audit entries, newest first. Empty when the console has no audit
+	 * module, or when the tenant no longer exists.
+	 */
+	List<AuditEntrySummary> auditEntries(String tenantId, int offset, int limit);
+
+	/** How many audit entries the tenant has; zero when the console has no audit module. */
+	long auditEntryCount(String tenantId);
+
+	/**
+	 * Verifies the tenant's tamper-evidence chain.
+	 *
+	 * @throws IllegalStateException when the console has no audit module
+	 */
+	AuditVerificationSummary verifyAuditChain(String tenantId);
+
+	/**
+	 * A downloadable export of the whole audit trail.
+	 *
+	 * @param format one of the audit module's export formats; anything else is refused
+	 * @return the download, or empty when the console has no audit module or the tenant is gone
+	 */
+	Optional<DownloadHandler> auditExport(String tenantId, String format);
 }

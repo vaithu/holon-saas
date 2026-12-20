@@ -61,6 +61,15 @@
             <artifactId>holon-multi-tenant-permissions</artifactId>
             <optional>true</optional>
         </dependency>
+        <!--
+            Optional: the audit tab needs the audit module. Its reads are permission-guarded in the
+            tenant's own context, which is why the permissions module above is required for it too.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-audit</artifactId>
+            <optional>true</optional>
+        </dependency>
 
         <!-- The screen builders (entityList / entityDetail / entityForm) and the components they render. -->
         <dependency>

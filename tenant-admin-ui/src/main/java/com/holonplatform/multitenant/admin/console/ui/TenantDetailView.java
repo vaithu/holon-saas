@@ -16,6 +16,7 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
+import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
 import com.holonplatform.multitenant.admin.console.TenantConsoleService;
 import com.holonplatform.multitenant.admin.console.TenantSuspensionAttributes;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
@@ -58,9 +59,11 @@ import com.vaadin.flow.server.streams.DownloadHandler;
 public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 
 	private final TenantConsoleService service;
+	private final TenantConsoleProperties properties;
 
-	public TenantDetailView(TenantConsoleService service) {
+	public TenantDetailView(TenantConsoleService service, TenantConsoleProperties properties) {
 		this.service = service;
+		this.properties = properties;
 	}
 
 	@Override
@@ -126,6 +129,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.tab("Provisioning", this::provisioning)
 						.tab("Offboarding", this::offboarding)
 						.tab("Subscription", tenant -> service.planChangeSupported(), this::subscription)
+					.tab("Audit", tenant -> service.auditSupported(), this::audit)
 						.tab("Features", TenantDetailView::features)
 						.tab("Attributes", TenantDetailView::attributes)
 						.on(PhoneDetailPresentation.<TenantDetails>builder()
@@ -336,6 +340,10 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 					parts.length > 2 ? parts[2] : "");
 		}
 		return list;
+	}
+
+	private Component audit(TenantDetails tenant) {
+		return TenantAuditPanel.of(service, tenant, properties.getAuditPageSize());
 	}
 
 	private Component subscription(TenantDetails tenant) {

@@ -34,6 +34,12 @@ public class TenantConsoleProperties {
 	 */
 	private boolean planChangeEnabled = true;
 
+	/**
+	 * How many of the newest audit entries the audit tab shows. The trail is paged in the
+	 * database; the export always contains every entry.
+	 */
+	private int auditPageSize = 50;
+
 	public boolean isEnabled() {
 		return enabled;
 	}
@@ -72,5 +78,13 @@ public class TenantConsoleProperties {
 
 	public void setPlanChangeEnabled(boolean planChangeEnabled) {
 		this.planChangeEnabled = planChangeEnabled;
+	}
+
+	public int getAuditPageSize() {
+		return auditPageSize;
+	}
+
+	public void setAuditPageSize(int auditPageSize) {
+		this.auditPageSize = auditPageSize;
 	}
 }

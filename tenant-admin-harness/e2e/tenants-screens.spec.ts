@@ -63,6 +63,23 @@ test.describe('tenants desktop', () => {
     await shot(page, 'tenants-desktop-form');
   });
 
+  test('audit tab lists the trail, verifies the chain and offers the export', async ({ page }) => {
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole('tab', { name: 'Audit' }).click();
+    await expect(page.getByText('TENANT_ONBOARDED').first()).toBeVisible();
+    await expect(page.getByText('Not verified yet').first()).toBeVisible();
+
+    await page.getByRole('button', { name: 'Verify chain' }).click();
+    await expect(page.getByText('Valid', { exact: true })).toBeVisible();
+    await shot(page, 'tenants-desktop-audit');
+
+    await page.getByRole('button', { name: 'Export…' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Export', exact: true }).click();
+    await expect(page.getByRole('link', { name: 'Download the export' })).toBeVisible();
+  });
+
   test('termination cannot be confirmed until the reason and the tenant id are given', async ({ page }) => {
     await open(page, '/tenants/stark');
     await expect(page.getByText('Stark Industries').first()).toBeVisible({ timeout: 60_000 });
@@ -116,6 +133,14 @@ test.describe('tenants phone', () => {
     await open(page, '/tenants/new');
     await expect(page.getByText('Identity').first()).toBeVisible({ timeout: 60_000 });
     await shot(page, 'tenants-phone-form');
+  });
+
+  test('audit tab', async ({ page }) => {
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Audit' }).click();
+    await expect(page.getByText('TENANT_ONBOARDED').first()).toBeVisible();
+    await shot(page, 'tenants-phone-audit');
   });
 });
 

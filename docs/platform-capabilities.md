@@ -238,6 +238,14 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   (tamper evidence), JSONL/CSV export, a working bulk erasure path, retention
   (`holon.tenant.audit.retention.enabled|interval-ms|period`, off by default) and a
   `CriticalAuditNotifier` SPI (logging default) for CRITICAL entries.
+- **Operator console (`tenant-admin-ui`)** — the tenant administration screens as a reusable Vaadin
+  Flow module: views only, routed into the application's own layout once
+  `holon.tenant.console.layout` names it. List, detail with provisioning / offboarding / subscription /
+  audit tabs, provisioning form, suspend and activate, terminate wizard, plan change with proration
+  preview, audit trail with chain verification and export. Every call is authorized through a
+  `TenantConsoleAuthorizer` (delegating to `TenantAdminAuthorizer`, denying everything when absent),
+  and the framework's permit-everything `AccessPolicy` default is closed for the console's own
+  permissions. See [`tenant-admin-ui.md`](tenant-admin-ui.md).
 - **Atomic usage counters (`tenant-quotas`)** — a DB-backed ledger makes quota reserve/commit
   safe under concurrency and across instances, with a reconciliation job
   (`holon.tenant.quotas.reconciliation.enabled`). An app schema without `tenant_quota_usage`

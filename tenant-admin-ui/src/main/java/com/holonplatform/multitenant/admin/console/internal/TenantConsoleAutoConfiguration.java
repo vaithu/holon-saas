@@ -77,10 +77,11 @@ public class TenantConsoleAutoConfiguration {
 			TenantAdminService adminService, TenantOnboardingService onboardingService,
 			TenantOffboardingService offboardingService, TenantLifecycleProperties lifecycleProperties,
 			TenantConsoleAuthorizer authorizer, ObjectProvider<TenantConsoleExportHandler> exportHandler,
-			ObjectProvider<PlanChangeSupport> planChange) {
+			ObjectProvider<PlanChangeSupport> planChange, ObjectProvider<AuditSupport> audit) {
 		EntityManager entityManager = SharedEntityManagerCreator.createSharedEntityManager(entityManagerFactory);
 		return new DefaultTenantConsoleService(entityManager, adminService, onboardingService, offboardingService,
-				lifecycleProperties, authorizer, exportHandler.getIfAvailable(), planChange.getIfAvailable());
+				lifecycleProperties, authorizer, exportHandler.getIfAvailable(), planChange.getIfAvailable(),
+				audit.getIfAvailable());
 	}
 
 	/**

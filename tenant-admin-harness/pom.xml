@@ -95,6 +95,16 @@
         </dependency>
 
         <!--
+            The audit trail behind the console's audit tab. It brings the permissions module, whose
+            aspect guards the audit reads; the console enters the platform's system permission scope
+            for them, which is exactly the path a real deployment takes.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-audit</artifactId>
+        </dependency>
+
+        <!--
             JPA for the tenant registry, as saas-demo wires it: the Holon JPA auto-configuration
             registers the EntityManagerFactory the platform modules and the console service read
             the registry through, and Spring Data provides the repository proxy.

@@ -3,10 +3,15 @@ package com.holonplatform.multitenant.harness;
 import java.util.List;
 
 import com.holonplatform.multitenant.TenantContext;
+import com.holonplatform.multitenant.TenantContextTemplate;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantDetailsRepository;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.audit.AuditAction;
+import com.holonplatform.multitenant.audit.AuditEntry;
+import com.holonplatform.multitenant.audit.AuditSeverity;
+import com.holonplatform.multitenant.audit.TenantAuditService;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,9 +32,11 @@ public class HarnessSeedData implements ApplicationRunner {
 	private static final Logger log = LoggerFactory.getLogger(HarnessSeedData.class);
 
 	private final TenantDetailsRepository repository;
+	private final TenantAuditService auditService;
 
-	public HarnessSeedData(TenantDetailsRepository repository) {
+	public HarnessSeedData(TenantDetailsRepository repository, TenantAuditService auditService) {
 		this.repository = repository;
+		this.auditService = auditService;
 	}
 
 	@Override
@@ -42,6 +49,7 @@ public class HarnessSeedData implements ApplicationRunner {
 				return null;
 			}
 			repository.saveAll(SEED);
+			SEED.forEach(this::seedAudit);
 			log.info("Seeded {} tenants into the registry.", SEED.size());
 			return null;
 		});
@@ -72,6 +80,33 @@ public class HarnessSeedData implements ApplicationRunner {
 					"Europe/Berlin", "billing@umbrella.example", List.of("analytics", "audit")),
 			tenant("wayne", "Wayne Enterprises", TenantPlan.ENTERPRISE, TenantStatus.PROVISIONING, "en-US",
 					"America/New_York", "it@wayne.example", List.of("analytics", "api", "sso")));
+
+	/**
+	 * A short trail for the tenant, written through the audit module so the entries are hashed and
+	 * chained exactly as they are in a deployment - the console's "Verify chain" has something real
+	 * to verify. Each write needs the tenant bound: the audit service refuses a mismatched one.
+	 */
+	private void seedAudit(TenantDetails tenant) {
+		String id = tenant.getTenantId();
+		TenantContextTemplate.run(tenant, () -> {
+			auditService.log(AuditEntry.builder(id, AuditAction.TENANT_ONBOARDED).actor("system")
+					.resourceType("Tenant").resourceId(id)
+					.description("Tenant provisioned and activated").severity(AuditSeverity.INFO).build());
+			auditService.log(AuditEntry.builder(id, AuditAction.LOGIN).actor("ops@" + id + ".example")
+					.resourceType("Session").resourceId(id).ipAddress("10.0.0.7")
+					.description("Operator signed in").severity(AuditSeverity.INFO).build());
+			if (tenant.getStatus() == TenantStatus.SUSPENDED) {
+				auditService.log(AuditEntry.builder(id, AuditAction.TENANT_SUSPENDED).actor("ops@platform.example")
+						.resourceType("Tenant").resourceId(id)
+						.description("Suspended for an unpaid invoice").severity(AuditSeverity.WARNING).build());
+			}
+			if (tenant.getStatus() == TenantStatus.DELETED) {
+				auditService.log(AuditEntry.builder(id, AuditAction.TENANT_DELETED).actor("ops@platform.example")
+						.resourceType("Tenant").resourceId(id).description("Terminated after retention")
+						.severity(AuditSeverity.CRITICAL).build());
+			}
+		});
+	}
 
 	private static TenantDetails tenant(String id, String name, TenantPlan plan, TenantStatus status, String locale,
 			String timezone, String adminEmail, List<String> features) {

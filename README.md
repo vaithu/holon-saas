@@ -25,6 +25,7 @@ REST, or mobile front end on top of it.
 | `tenant-users` | `holon-multi-tenant-users` | Tenant user management: invite, activate, suspend, roles |
 | `tenant-billing` | `holon-multi-tenant-billing` | Subscription and invoice management |
 | `tenant-admin` | `holon-multi-tenant-admin` | Super-admin backend services for tenant management (UI-agnostic) |
+| `tenant-admin-ui` | `holon-multi-tenant-admin-ui` | Operator console for tenant administration (Vaadin Flow views: list, detail, provisioning, lifecycle, plan change, audit) — see [`docs/tenant-admin-ui.md`](docs/tenant-admin-ui.md) |
 | `tenant-permissions` | `holon-multi-tenant-permissions` | Fine-grained role-based permission management |
 | `tenant-invitations` | `holon-multi-tenant-invitations` | Tenant invitation workflows |
 | `tenant-quotas` | `holon-multi-tenant-quotas` | Per-tenant quota enforcement |
@@ -362,6 +363,7 @@ console, fine-grained permissions, and building your UI layer on top.
 | [`docs/multi-tenant-crm-guide.md`](docs/multi-tenant-crm-guide.md) | The complete 16-step feature tutorial (billing, permissions, admin console, UI layer, WhatsApp, ...) |
 | [`docs/new-saas-app-checklist.md`](docs/new-saas-app-checklist.md) | Pre-flight checklist of real pitfalls (entity mapping, transaction boundaries, migration naming, go-live checklist) |
 | [`docs/vaadin-flow-integration-guide.md`](docs/vaadin-flow-integration-guide.md) | Wiring this framework into a Vaadin Flow front end specifically |
+| [`docs/tenant-admin-ui.md`](docs/tenant-admin-ui.md) | Adding the tenant administration console to an application: shell, properties, authorization, optional modules |
 | [`docs/platform-capabilities.md`](docs/platform-capabilities.md) | What the framework covers beyond the basics: passwords/MFA/API keys/sessions, plan catalogue and offboarding, payment gateway + metering + dunning, audit hardening, quotas, rate limits, cluster-safe jobs — and the known gaps |
 
 ---

@@ -9,6 +9,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -22,6 +25,8 @@ import com.holonplatform.core.query.QuerySort;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
+import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantProvisioningForm;
@@ -393,6 +398,114 @@ class DefaultTenantConsoleServiceTest {
 		});
 	}
 
+	// ── audit trail ───────────────────────────────────────────────────────────────────────
+
+	@Test
+	void audit_isAbsentWhenTheModuleIsMissing() {
+		console(operation -> {
+		}, fixture -> {
+			assertThat(fixture.service().auditSupported()).isFalse();
+			assertThat(fixture.service().auditEntries("acme", 0, 10)).isEmpty();
+			assertThat(fixture.service().auditEntryCount("acme")).isZero();
+			assertThat(fixture.service().auditExport("acme", "JSONL")).isEmpty();
+			assertThatThrownBy(() -> fixture.service().verifyAuditChain("acme"))
+					.isInstanceOf(IllegalStateException.class);
+		});
+	}
+
+	@Test
+	void audit_readsTheTrailOfTheTenantItIsAskedFor() {
+		RecordingAudit audit = new RecordingAudit();
+		console(operation -> {
+		}, audit, fixture -> {
+			when(fixture.admin().findById("acme")).thenReturn(Optional.of(
+					tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE)));
+
+			List<AuditEntrySummary> entries = fixture.service().auditEntries("acme", 0, 2);
+			assertThat(fixture.service().auditEntryCount("acme")).isEqualTo(7L);
+			assertThat(fixture.service().verifyAuditChain("acme").valid()).isTrue();
+			assertThat(fixture.service().auditExport("acme", "CSV")).isPresent();
+
+			assertThat(entries).singleElement().satisfies(entry -> {
+				assertThat(entry.action()).isEqualTo("TENANT_SUSPENDED");
+				assertThat(entry.hashed()).isTrue();
+			});
+			// Every call names the tenant the console was asked about: the audit tables live in the
+			// tenant's own schema, so a call bound to anything else would read another tenant's trail.
+			assertThat(audit.asked).containsExactly("entries:acme:0:2", "count:acme", "verify:acme", "export:acme:CSV");
+		});
+	}
+
+	@Test
+	void audit_asksTheAuthorizerFirst() {
+		RecordingAudit audit = new RecordingAudit();
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, audit, fixture -> {
+			assertThatThrownBy(() -> fixture.service().auditEntries("acme", 0, 10))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().auditEntryCount("acme"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().verifyAuditChain("acme"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().auditExport("acme", "JSONL"))
+					.isInstanceOf(SecurityException.class);
+			assertThat(audit.asked).isEmpty();
+		});
+	}
+
+	@Test
+	void audit_readsNothingForATenantThatNoLongerExists() {
+		RecordingAudit audit = new RecordingAudit();
+		console(operation -> {
+		}, audit, fixture -> {
+			assertThat(fixture.service().auditEntries("ghost", 0, 10)).isEmpty();
+			assertThat(fixture.service().auditEntryCount("ghost")).isZero();
+			assertThat(fixture.service().auditExport("ghost", "JSONL")).isEmpty();
+			assertThatThrownBy(() -> fixture.service().verifyAuditChain("ghost"))
+					.isInstanceOf(IllegalArgumentException.class);
+			assertThat(audit.asked).isEmpty();
+		});
+	}
+
+	/** An audit module that records what it was asked, so the console's translation can be checked. */
+	private static final class RecordingAudit implements AuditSupport {
+
+		private final List<String> asked = new ArrayList<>();
+
+		@Override
+		public boolean available() {
+			return true;
+		}
+
+		@Override
+		public List<AuditEntrySummary> entries(String tenantId, int offset, int limit) {
+			asked.add("entries:" + tenantId + ":" + offset + ":" + limit);
+			return List.of(new AuditEntrySummary(1L, "TENANT_SUSPENDED", "WARNING", "ops@acme.example", "Tenant",
+					tenantId, "Suspended for an unpaid invoice", "10.0.0.1",
+					Instant.parse("2026-01-01T00:00:00Z"), true));
+		}
+
+		@Override
+		public long count(String tenantId) {
+			asked.add("count:" + tenantId);
+			return 7L;
+		}
+
+		@Override
+		public AuditVerificationSummary verify(String tenantId) {
+			asked.add("verify:" + tenantId);
+			return new AuditVerificationSummary(true, 7L, 7L, 0L, null, null, "GENESIS");
+		}
+
+		@Override
+		public AuditExport export(String tenantId, String format) {
+			asked.add("export:" + tenantId + ":" + format);
+			return new AuditExport("audit-" + tenantId + ".jsonl", "application/x-ndjson; charset=utf-8",
+					"{}".getBytes(StandardCharsets.UTF_8));
+		}
+	}
+
 	// ── support ──────────────────────────────────────────────────────────────────────────
 
 	private record Fixture(DefaultTenantConsoleService service, TenantAdminService admin,
@@ -401,6 +514,10 @@ class DefaultTenantConsoleServiceTest {
 
 	/** Runs the test body against a real H2 registry, inside the context that owns it. */
 	private static void console(TenantConsoleAuthorizer authorizer, Consumer<Fixture> body) {
+		console(authorizer, null, body);
+	}
+
+	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, Consumer<Fixture> body) {
 		SimpleDriverDataSource dataSource = new SimpleDriverDataSource();
 		dataSource.setDriverClass(org.h2.Driver.class);
 		dataSource.setUrl("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
@@ -429,7 +546,8 @@ class DefaultTenantConsoleServiceTest {
 					TenantOnboardingService onboarding = mock(TenantOnboardingService.class);
 					TenantOffboardingService offboarding = mock(TenantOffboardingService.class);
 					body.accept(new Fixture(new DefaultTenantConsoleService(entityManager, admin, onboarding, offboarding,
-							new TenantLifecycleProperties(), authorizer, null, null), admin, onboarding, offboarding));
+							new TenantLifecycleProperties(), authorizer, null, null, audit), admin, onboarding,
+							offboarding));
 				});
 	}
 
