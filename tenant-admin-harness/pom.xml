@@ -116,11 +116,16 @@
         </dependency>
 
         <!--
-            Billing is deliberately absent: the console's subscription panel is compiled and unit
-            tested against it, but the module is not wired into this harness yet - it needs its own
-            tables, seed data and its three scheduled jobs switched off - so the harness does not
-            put a half-configured tab on screen. See docs/tenant-admin-ui.md.
+            Billing: the subscriptions and invoices behind the console's subscription tab, the
+            cancellation it offers, and the plan change it prorates. The module brings the Holon
+            JPA datastore its helpers read through, and its three scheduled jobs are switched off
+            in application.properties because a single-instance development application must not
+            renew, dun or reconcile behind the tests.
         -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-billing</artifactId>
+        </dependency>
 
         <!--
             JPA for the tenant registry, as saas-demo wires it: the Holon JPA auto-configuration

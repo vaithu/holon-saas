@@ -139,3 +139,124 @@ CREATE TABLE IF NOT EXISTS tenant_quota_usage (
     updated_at TIMESTAMP,
     PRIMARY KEY (tenant_id, quota_key)
 );
+
+-- The billing tables, as tenant-onboarding's tenant-schema migrations create them (V1.1 for the
+-- subscription and the invoices, V1.5 for the metering slice). In a schema-per-tenant deployment
+-- they live in each tenant's schema; this harness runs in shared-schema mode, so they live here and
+-- the rows carry their tenant id. Copied rather than migrated because the harness has no Flyway
+-- tenant migrations: provisioning writes the registry row only.
+CREATE TABLE IF NOT EXISTS tenant_billing_subscription (
+    TENANT_ID    VARCHAR(100)  NOT NULL PRIMARY KEY,
+    PLAN         VARCHAR(50)   NOT NULL,
+    STATUS       VARCHAR(50)   NOT NULL,
+    PERIOD_START TIMESTAMP,
+    PERIOD_END   TIMESTAMP,
+    TRIAL_END    TIMESTAMP,
+    CANCELLED_AT TIMESTAMP,
+    EXTERNAL_REF VARCHAR(255)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_subscription_status ON tenant_billing_subscription (STATUS);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_invoice (
+    INVOICE_ID   VARCHAR(100)   NOT NULL PRIMARY KEY,
+    TENANT_ID    VARCHAR(100)   NOT NULL,
+    AMOUNT_DUE   DECIMAL(12,2)  NOT NULL,
+    CURRENCY     VARCHAR(3)     NOT NULL,
+    STATUS       VARCHAR(50)    NOT NULL,
+    ISSUED_AT    TIMESTAMP      NOT NULL,
+    PAID_AT      TIMESTAMP,
+    EXTERNAL_REF VARCHAR(255)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_invoice_tenant ON tenant_billing_invoice (TENANT_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_invoice_issued ON tenant_billing_invoice (ISSUED_AT);
+
+-- The metering slice the billing module maps as entities. Nothing in the console reads them - the
+-- usage, dunning and reconciliation jobs that do are switched off - but the module's entity scan
+-- maps every entity in its package, so the tables a tenant schema would have are created here too.
+CREATE TABLE IF NOT EXISTS tenant_billing_usage_record (
+    USAGE_ID        VARCHAR(100)   NOT NULL PRIMARY KEY,
+    TENANT_ID       VARCHAR(100)   NOT NULL,
+    METRIC          VARCHAR(100)   NOT NULL,
+    QUANTITY        DECIMAL(24,6)  NOT NULL,
+    OCCURRED_AT     TIMESTAMP      NOT NULL,
+    RECORDED_AT     TIMESTAMP      NOT NULL,
+    IDEMPOTENCY_KEY VARCHAR(200),
+    STATUS          VARCHAR(50)    NOT NULL,
+    INVOICE_ID      VARCHAR(100)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_usage_tenant
+    ON tenant_billing_usage_record (TENANT_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_usage_period
+    ON tenant_billing_usage_record (TENANT_ID, STATUS, OCCURRED_AT);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_billing_usage_idem
+    ON tenant_billing_usage_record (TENANT_ID, IDEMPOTENCY_KEY);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_invoice_line_item (
+    LINE_ITEM_ID VARCHAR(100)   NOT NULL PRIMARY KEY,
+    INVOICE_ID   VARCHAR(100)   NOT NULL,
+    TENANT_ID    VARCHAR(100)   NOT NULL,
+    LINE_NUMBER  INT            NOT NULL,
+    DESCRIPTION  VARCHAR(500)   NOT NULL,
+    METRIC       VARCHAR(100),
+    QUANTITY     DECIMAL(24,6),
+    UNIT_PRICE   DECIMAL(18,6),
+    AMOUNT       DECIMAL(12,2)  NOT NULL,
+    TAX_AMOUNT   DECIMAL(12,2)  NOT NULL,
+    CURRENCY     VARCHAR(3)     NOT NULL,
+    CREATED_AT   TIMESTAMP      NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_line_item_invoice
+    ON tenant_billing_invoice_line_item (INVOICE_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_line_item_tenant
+    ON tenant_billing_invoice_line_item (TENANT_ID);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_invoice_sequence (
+    SEQUENCE_KEY  VARCHAR(100)  NOT NULL PRIMARY KEY,
+    CURRENT_VALUE BIGINT        NOT NULL,
+    UPDATED_AT    TIMESTAMP     NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_webhook_event (
+    EVENT_LOG_ID VARCHAR(320)   NOT NULL PRIMARY KEY,
+    PROVIDER_ID  VARCHAR(100)   NOT NULL,
+    EVENT_ID     VARCHAR(200)   NOT NULL,
+    EVENT_TYPE   VARCHAR(50)    NOT NULL,
+    TENANT_ID    VARCHAR(100)   NOT NULL,
+    RESOURCE_ID  VARCHAR(100),
+    OCCURRED_AT  TIMESTAMP      NOT NULL,
+    RECEIVED_AT  TIMESTAMP      NOT NULL,
+    STATUS       VARCHAR(50)    NOT NULL,
+    PROCESSED_AT TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_billing_webhook_event
+    ON tenant_billing_webhook_event (PROVIDER_ID, EVENT_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_webhook_tenant
+    ON tenant_billing_webhook_event (TENANT_ID, RESOURCE_ID, OCCURRED_AT);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_payment_profile (
+    TENANT_ID          VARCHAR(100)  NOT NULL PRIMARY KEY,
+    PROVIDER_ID        VARCHAR(100)  NOT NULL,
+    CUSTOMER_REF       VARCHAR(255)  NOT NULL,
+    PAYMENT_METHOD_REF VARCHAR(255),
+    METHOD_TYPE        VARCHAR(50),
+    LAST4              VARCHAR(10),
+    EXP_MONTH          INT,
+    EXP_YEAR           INT,
+    UPDATED_AT         TIMESTAMP     NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_dunning (
+    TENANT_ID           VARCHAR(100)  NOT NULL PRIMARY KEY,
+    INVOICE_ID          VARCHAR(100),
+    STATE               VARCHAR(50)   NOT NULL,
+    ATTEMPTS            INT           NOT NULL,
+    NEXT_ACTION_AT      TIMESTAMP,
+    GRACE_ENDS_AT       TIMESTAMP,
+    STARTED_AT          TIMESTAMP     NOT NULL,
+    UPDATED_AT          TIMESTAMP     NOT NULL,
+    SUSPENDED_AT        TIMESTAMP,
+    RESOLVED_AT         TIMESTAMP,
+    LAST_FAILURE_REASON VARCHAR(255)
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_dunning_state
+    ON tenant_billing_dunning (STATE, NEXT_ACTION_AT);

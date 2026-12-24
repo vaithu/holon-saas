@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.harness;
 
+import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -63,6 +64,7 @@ public class HarnessSeedData implements ApplicationRunner {
 				log.info("Seeded {} tenants into the registry.", SEED.size());
 			}
 			seedUsers();
+			seedBilling();
 			return null;
 		});
 	}
@@ -93,6 +95,49 @@ public class HarnessSeedData implements ApplicationRunner {
 			}
 		});
 		log.info("Seeded tenant users for {} tenants.", SEED_USERS.size());
+	}
+
+	/**
+	 * The subscriptions and invoices the console's subscription tab reads, written straight into the
+	 * billing tables.
+	 *
+	 * <p>They are seeded rather than created through {@code TenantBillingService} because the console
+	 * only reads them - and cancels one - and the screens have to assert on the same rows on every
+	 * start. The periods are the current month, so a prorated plan change has a period to prorate.
+	 * {@code aperture} and the two provisioning tenants deliberately have no subscription, and
+	 * {@code initech} is still on its trial with nothing billed, so the tab's empty states are real
+	 * rather than mocked. {@code hooli} is past due on the invoice that got it suspended.
+	 */
+	private void seedBilling() {
+		Integer existing = jdbc.queryForObject("select count(*) from tenant_billing_subscription", Integer.class);
+		if (existing != null && existing > 0) {
+			log.info("Billing rows already seeded: {} subscriptions.", existing);
+			return;
+		}
+		SEED_SUBSCRIPTIONS.forEach(row -> jdbc.update("insert into tenant_billing_subscription (tenant_id, plan,"
+				+ " status, period_start, period_end, trial_end, cancelled_at, external_ref)"
+				+ " values (?, ?, ?, ?, ?, ?, ?, ?)", row.tenantId(), row.plan(), row.status(),
+				timestamp(row.periodStart()), timestamp(row.periodEnd()), timestamp(row.trialEnd()),
+				timestamp(row.cancelledAt()), row.externalRef()));
+		SEED_INVOICES.forEach(row -> jdbc.update("insert into tenant_billing_invoice (invoice_id, tenant_id,"
+				+ " amount_due, currency, status, issued_at, paid_at, external_ref)"
+				+ " values (?, ?, ?, ?, ?, ?, ?, ?)", row.invoiceId(), row.tenantId(),
+				new BigDecimal(row.amountDue()), row.currency(), row.status(), timestamp(row.issuedAt()),
+				timestamp(row.paidAt()), row.externalRef()));
+		log.info("Seeded {} subscriptions and {} invoices.", SEED_SUBSCRIPTIONS.size(), SEED_INVOICES.size());
+	}
+
+	/** Null stays null: an open-ended period and an unpaid invoice are both real states. */
+	private static Timestamp timestamp(Instant instant) {
+		return instant == null ? null : Timestamp.from(instant);
+	}
+
+	private record SeedSubscription(String tenantId, String plan, String status, Instant periodStart,
+			Instant periodEnd, Instant trialEnd, Instant cancelledAt, String externalRef) {
+	}
+
+	private record SeedInvoice(String invoiceId, String tenantId, String amountDue, String currency, String status,
+			Instant issuedAt, Instant paidAt, String externalRef) {
 	}
 
 	private static final List<TenantDetails> SEED = List.of(
@@ -159,6 +204,41 @@ public class HarnessSeedData implements ApplicationRunner {
 					TenantLifecycleAttributes.SUSPENDED_AT, "2026-12-20T08:05:00Z"),
 			tenant("wayne", "Wayne Enterprises", TenantPlan.ENTERPRISE, TenantStatus.PROVISIONING, "en-US",
 					"America/New_York", "it@wayne.example", List.of("analytics", "api", "sso")));
+
+	/** The current billing period: a plan change is prorated against what is left of it. */
+	private static final Instant PERIOD_START = Instant.parse("2026-12-01T00:00:00Z");
+
+	private static final Instant PERIOD_END = Instant.parse("2027-01-01T00:00:00Z");
+
+	private static final List<SeedSubscription> SEED_SUBSCRIPTIONS = List.of(
+			new SeedSubscription("acme", "PROFESSIONAL", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
+					"sub_acme_1"),
+			new SeedSubscription("globex", "ENTERPRISE", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
+					"sub_globex_1"),
+			new SeedSubscription("hooli", "FREE", "PAST_DUE", Instant.parse("2026-11-01T00:00:00Z"),
+					Instant.parse("2026-12-01T00:00:00Z"), null, null, "sub_hooli_1"),
+			new SeedSubscription("initech", "STARTER", "TRIALING", Instant.parse("2026-12-15T00:00:00Z"),
+					Instant.parse("2026-12-29T00:00:00Z"), Instant.parse("2026-12-29T00:00:00Z"), null,
+					"sub_initech_1"),
+			new SeedSubscription("massive", "ENTERPRISE", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
+					"sub_massive_1"),
+			new SeedSubscription("piedpiper", "PROFESSIONAL", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
+					"sub_piedpiper_1"));
+
+	/** The amounts are the ones {@link HarnessPlanPrices} prices the plans at. */
+	private static final List<SeedInvoice> SEED_INVOICES = List.of(
+			new SeedInvoice("inv-acme-1", "acme", "149.00", "USD", "PAID", Instant.parse("2026-11-01T00:00:00Z"),
+					Instant.parse("2026-11-02T09:12:00Z"), "in_acme_2026_11"),
+			new SeedInvoice("inv-acme-2", "acme", "149.00", "USD", "OPEN", Instant.parse("2026-12-01T00:00:00Z"),
+					null, "in_acme_2026_12"),
+			// Billed on the starter plan the tenant was dropped from when it was suspended.
+			new SeedInvoice("inv-hooli-1", "hooli", "29.00", "USD", "PAST_DUE",
+					Instant.parse("2026-11-01T00:00:00Z"), null, "in_hooli_2026_11"),
+			new SeedInvoice("inv-massive-1", "massive", "499.00", "USD", "PAID",
+					Instant.parse("2026-11-01T00:00:00Z"), Instant.parse("2026-11-01T14:03:00Z"),
+					"in_massive_2026_11"),
+			new SeedInvoice("inv-massive-2", "massive", "499.00", "USD", "OPEN",
+					Instant.parse("2026-12-01T00:00:00Z"), null, "in_massive_2026_12"));
 
 	/** How many users each seeded tenant has; every other tenant has none. */
 	private static final Map<String, Integer> SEED_USERS = Map.of("acme", 12, "aperture", 3, "initech", 7, "globex", 40);

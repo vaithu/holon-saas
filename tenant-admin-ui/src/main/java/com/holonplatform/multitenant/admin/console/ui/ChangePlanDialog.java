@@ -20,6 +20,8 @@ import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
 import com.iyensoft.vaadin.flow.components.utils.UIUtils;
 import com.vaadin.flow.data.provider.ListDataProvider;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * A plan change with the money shown before it is committed.
@@ -30,6 +32,8 @@ import com.vaadin.flow.data.provider.ListDataProvider;
  * actually price the change. A refusal leaves the dialog open so the operator can pick another plan.
  */
 final class ChangePlanDialog {
+
+	private static final Logger log = LoggerFactory.getLogger(ChangePlanDialog.class);
 
 	private ChangePlanDialog() {
 	}
@@ -63,7 +67,10 @@ final class ChangePlanDialog {
 						onConfirm.accept(service.changePlan(tenant.getTenantId(), plans.getValue()));
 						return true;
 					} catch (RuntimeException e) {
-						// The dialog stays open: the operator can read the refusal and choose again.
+						// The dialog stays open: the operator can read the refusal and choose again. The refusal
+						// is logged as well: the message is written for an operator, and a failure that leaves
+						// the dialog open has to be explainable from the server.
+						log.warn("Plan change of tenant '{}' to {} was refused", tenant.getTenantId(), plans.getValue(), e);
 						TenantsListView.problem(TenantsListView.message(e));
 						return false;
 					}

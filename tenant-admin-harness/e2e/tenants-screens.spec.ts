@@ -178,12 +178,7 @@ test.describe('tenants desktop', () => {
     await shot(page, 'tenants-desktop-audit-action');
   });
 
-  // Billing is not on the harness classpath: reading a subscription through the billing module fails
-  // in this environment (see docs/tenant-admin-ui.md), so these run only against a harness that
-  // has it, with HARNESS_BILLING=1. The condition is checked inside the test: a skip declared in
-  // the describe body would skip every test of the block.
   test('subscription tab lists the invoices and cancels the subscription', async ({ page }) => {
-    test.skip(!process.env.HARNESS_BILLING, 'the harness has no billing module');
     await open(page, '/tenants/massive');
     await expect(page.getByText('ops@massive.example').first()).toBeVisible({ timeout: 60_000 });
 
@@ -200,15 +195,54 @@ test.describe('tenants desktop', () => {
       const dialog = page.getByRole('alertdialog');
       await expect(dialog.getByText(/cannot be resumed/)).toBeVisible();
       await dialog.getByRole('button', { name: 'Cancel subscription', exact: true }).click();
-      await expect(page.getByText('Massive Dynamic subscription cancelled')).toBeVisible({ timeout: 30_000 });
-
+      // The action reloads the screen it was started from, and the confirmation it opened goes with
+      // the page it was opened on: what is asserted is the state the reload shows.
+      await expect(dialog).toHaveCount(0, { timeout: 30_000 });
       await page.getByRole('tab', { name: 'Subscription' }).click();
-      await expect(page.getByText('CANCELLED', { exact: true }).first()).toBeVisible();
+      await expect(page.getByText('CANCELLED', { exact: true }).first()).toBeVisible({ timeout: 30_000 });
       await expect(page.getByRole('button', { name: 'Cancel subscription' }).first()).toBeDisabled();
       await shot(page, 'tenants-desktop-subscription-cancelled');
     } else {
       await expect(page.getByText('CANCELLED', { exact: true }).first()).toBeVisible();
     }
+  });
+
+  test('a plan change is priced before it is committed', async ({ page }) => {
+    await open(page, '/tenants/piedpiper');
+    await expect(page.getByText('team@piedpiper.example').first()).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole('button', { name: 'Change plan' }).first().click();
+    // The plan-change dialog is not an alert: it stays open on a refusal so the operator can choose
+    // again, so it carries the plain dialog role.
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText(/The new plan applies at once/)).toBeVisible();
+
+    // The registry is a file that survives a restart, so the tenant may already have been moved by
+    // an earlier run. The dialog never offers the plan the tenant is on, so the change always goes
+    // to the other of the two paid plans.
+    await dialog.locator('vaadin-select').first().click();
+    const enterprise = page.getByRole('option', { name: 'Enterprise', exact: true });
+    const target = (await enterprise.count()) > 0 ? 'Enterprise' : 'Professional';
+    await page.getByRole('option', { name: target, exact: true }).first().click();
+
+    // The money is shown before anything is written, and only a priced change can be confirmed.
+    await expect(dialog.getByText('Credit for the unused period')).toBeVisible();
+    await expect(dialog.getByText('Charge for the new plan')).toBeVisible();
+    await expect(dialog.getByText(/^(Net due|Credit owed to the tenant)$/)).toBeVisible();
+    const confirm = dialog.getByRole('button', { name: 'Change plan', exact: true });
+    await expect(confirm).toBeEnabled();
+    await shot(page, 'tenants-desktop-plan-change');
+
+    await confirm.click();
+    await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+
+    // The subscription carries the new plan, and the registry follows it: billing publishes the plan
+    // change and the onboarding module copies it onto the tenant record.
+    await page.getByRole('tab', { name: 'Subscription' }).click();
+    await expect(page.getByText(target, { exact: true }).filter({ visible: true }).first())
+      .toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/^\d+ invoices?$/).filter({ visible: true }).first()).toBeVisible();
+    await shot(page, 'tenants-desktop-plan-changed');
   });
 
   test('termination cannot be confirmed until the reason and the tenant id are given', async ({ page }) => {
@@ -283,7 +317,6 @@ test.describe('tenants phone', () => {
   });
 
   test('subscription tab on a phone', async ({ page }) => {
-    test.skip(!process.env.HARNESS_BILLING, 'the harness has no billing module');
     await open(page, '/tenants/acme');
     await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
     await page.getByRole('tab', { name: 'Subscription' }).click();

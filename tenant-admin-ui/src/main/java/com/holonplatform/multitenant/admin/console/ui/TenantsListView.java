@@ -33,6 +33,8 @@ import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.data.renderer.ComponentRenderer;
 import com.vaadin.flow.router.PageTitle;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * The operator's entry point: every tenant, with the actions that apply to the row.
@@ -45,6 +47,8 @@ import com.vaadin.flow.router.PageTitle;
  */
 @PageTitle("Tenants — Tenant console")
 public final class TenantsListView extends EntityListView<TenantDetails> {
+
+	private static final Logger log = LoggerFactory.getLogger(TenantsListView.class);
 
 	/** One status-to-colour declaration, used by the grid badge, the phone row, the detail and the form. */
 	static final Map<String, AccentColor> STATUS_TONES = Map.of(TenantStatus.ACTIVE.name(), AccentColor.SUCCESS,
@@ -169,6 +173,9 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 			notice(success);
 			UI.getCurrent().getPage().reload();
 		} catch (RuntimeException e) {
+			// Shown and logged: the message is written for the operator, the stack trace is what the
+			// server needs to explain a refusal that only the operator would otherwise see.
+			log.warn("The operator action reported as '{}' failed", success, e);
 			problem(message(e));
 		}
 	}

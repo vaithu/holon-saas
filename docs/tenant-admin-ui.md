@@ -224,16 +224,27 @@ Every bean backs off when the application declares its own.
   money, so an unpriceable change cannot be confirmed.
 - The list is not sortable: that is deliberate, see above. The audit trail filters by action or by
   severity, never by both, because the audit module answers one at a time.
-- The subscription tab is compiled and unit tested, but it has not been exercised in the development
-  harness yet. Reading a subscription through `tenant-billing` used to fail with
+- The subscription tab, the cancellation and the plan change are wired into the development harness
+  and covered by the e2e suite (they are no longer gated). Two defects were found and fixed while
+  verifying them. Reading a subscription used to fail with
   `UnknownPathException: Could not resolve attribute 'accessible' of Subscription`: Holon keeps one
   bean introspector per class loader, and the platform's rule that keeps computed getters
   (`isTrialing()`, `isAccessible()`) out of the bean model was registered only on the introspector
-  of the class loader the application starts with, so a request thread — which runs with the servlet
-  container's class loader — still selected them. That is fixed in `tenant-core`, where the rule is
-  now declared as a `ServiceLoader` service, but the harness still leaves billing off its classpath
-  and the subscription e2e tests stay gated behind `HARNESS_BILLING=1` until the module is wired in
-  and verified there.
+  of the class loader the application starts with — it is now declared as a `ServiceLoader` service
+  in `tenant-core`. And every read or write of the billing **metering** entities failed with
+  `UnknownEntityException: Could not resolve root entity 'invoicenumbersequence'`: they declared
+  prefixed `@Entity(name = "billing…")` values, while Holon's bean datastore builds its query root
+  from the class name and Hibernate registers an entity only under the name declared on it. The
+  metering entities in `tenant-billing` now carry the name that path resolves, pinned by
+  `BillingEntityNamesTest`; `Subscription` and `Invoice` were never affected only because their
+  declared names coincided with the default. The harness runs billing with its three scheduled jobs
+  off, no payment gateway, no webhook provider and a development `PlanPriceProvider` — none of that
+  is a template for a deployment.
+- An operator action opens its confirmation and reloads the screen in the same round trip, so the
+  notification is destroyed before it is shown: what the operator gets is the reloaded screen, not
+  the message. A refusal is unaffected — it is shown without a reload — and is now logged on the
+  server as well, because the message is written for an operator and the stack trace is what
+  explains it.
 - The quotas tab reports what the quota module says at the moment it is opened: usage is served
   from the module's short-lived cache, a quota with no usage provider reads zero, and a shared
   admission ledger can drift until the reconciliation job repairs it. The tab says so in its banner
