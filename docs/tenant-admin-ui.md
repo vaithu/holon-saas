@@ -29,7 +29,7 @@ holon.tenant.console.base-path=tenants
 |---|---|---|
 | `holon.tenant.console.enabled` | `true` | Registers the routes at all; turn off to remove the screens without dropping the dependency |
 | `holon.tenant.console.layout` | — | Fully-qualified name of the application's `RouterLayout`; every console view is routed into it |
-| `holon.tenant.console.base-path` | `tenants` | Route prefix: `<base>`, `<base>/new`, `<base>/:id`, `<base>/:id/edit` |
+| `holon.tenant.console.base-path` | `tenants` | Route prefix: `<base>`, `<base>/new`, `<base>/attention`, `<base>/:id`, `<base>/:id/edit` |
 | `holon.tenant.console.page-size` | `25` | Rows per page of the desktop list |
 | `holon.tenant.console.plan-change-enabled` | `true` | Offers the plan-change action; the change is still authorized and still refused when billing cannot price it |
 | `holon.tenant.console.audit-page-size` | `50` | How many of the newest audit entries the audit tab shows; the export always contains every entry |
@@ -48,8 +48,9 @@ example) may name the view classes.
 
 ```java
 private static final SideNavModel MENU = SideNavModel.builder()
-        .item("Overview", OverviewView.class, VaadinIcon.HOME)
-        .item("Tenants", "tenants", "vaadin:users")   // the console's route prefix
+        .item("Overview", OverviewView.class, LucideIcon.HOME)
+        .item("Tenants", "tenants", "vaadin:users")             // the console's route prefix
+        .item("Attention", "tenants/attention", "vaadin:warning")
         .build();
 ```
 
@@ -66,6 +67,7 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | New tenant | The six fields `TenantOnboardingService.onboard` takes; a duplicate id or a provisioning failure comes back as a save error |
 | Edit tenant | The registry fields an operator may correct (name, locale, time zone, theme). The plan and the status are refused here: they are lifecycle state |
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
+| Needs attention | Every tenant that is not operating normally - provisioning, suspended or deleted - with what its own record says about it, when that was recorded, and the one action that applies: resume provisioning, activate, resume termination |
 
 The list declares no sortable column and no advanced filter panel on purpose. The console translates
 a closed set of filters (the status and plan chips) and refuses anything else, and a Holon
@@ -85,6 +87,16 @@ It needs only `TenantBillingService`, so an application that keeps plan changes 
 the platform's `SystemPermissionContext` — the billing writes are guarded by a tenant-bound
 permission an operator does not have — and is not offered for a subscription that is already
 cancelled or expired, because those states are terminal.
+
+The operations screen (`<base>/attention`) is the answer to "what should I look at?". It is an
+`entityList` over a projection of the registry row (`TenantAttention`), so the screen knows nothing
+about how lifecycle state is stored, and the rows are read in the same declared order as the tenant
+list. Each row states why the tenant is not operating normally and offers at most one action; a row
+whose recorded lifecycle values cannot be parsed says so and offers none, rather than guessing a
+state. The banner says what the screen cannot show: no platform service records when a reaper or a
+reconciler last ran, so an operator is not told here that a stuck tenant is about to be recovered.
+The route is static and registered before the detail route, so `attention` is never read as a
+tenant id.
 
 Every view is composed from the UI framework's own components and shipped CSS - detail panels with
 header details and actions, key-value lists, chip groups, input builders, alerts and the

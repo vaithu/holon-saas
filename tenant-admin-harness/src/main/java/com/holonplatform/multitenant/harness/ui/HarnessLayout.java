@@ -33,6 +33,9 @@ public final class HarnessLayout extends AppLayout {
 			// prefix the application configured, so the entry names that prefix. A class-based entry
 			// would be resolved while this class initialises, before any route is registered.
 			.item("Tenants", "tenants", "vaadin:users")
+			// The operations screen: a static route under the console's prefix, named the same way
+			// the tenant entry is, because the module registers its routes after this class loads.
+			.item("Attention", "tenants/attention", "vaadin:warning")
 			.build();
 
 	public HarnessLayout() {

@@ -13,7 +13,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -29,6 +31,7 @@ import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
+import com.holonplatform.multitenant.admin.console.TenantAttention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantProvisioningForm;
@@ -38,6 +41,7 @@ import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
@@ -72,20 +76,38 @@ class DefaultTenantConsoleServiceTest {
 	// The console's declared order is display name, then tenant id, as the database collates
 	// them: digits before letters, so "50% Off Ltd" and "500 Percent Ltd" come before "Acme
 	// Corporation", and the tenant with no name reads as its id and sorts last.
-	private static final List<TenantDetails> SEED = List.of(
+	//
+	// Built afresh for every context on purpose: the rows are persisted, and Hibernate replaces
+	// the collections of a persisted instance with its own, so a list of instances shared between
+	// contexts would carry one context's collection state into the next and silently drop the
+	// attributes of the tenants that carry them.
+	private static List<TenantDetails> seed() {
+		return List.of(
 			tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE),
 			tenant("aperture", "Aperture Science", TenantPlan.FREE, TenantStatus.ACTIVE),
 			tenant("cyberdyne", "Cyberdyne Systems", TenantPlan.PROFESSIONAL, TenantStatus.PROVISIONING),
 			tenant("fifty", "50% Off Ltd", TenantPlan.FREE, TenantStatus.ACTIVE),
 			tenant("fivehundred", "500 Percent Ltd", TenantPlan.FREE, TenantStatus.ACTIVE),
-			tenant("globex", "Globex Inc", TenantPlan.ENTERPRISE, TenantStatus.SUSPENDED),
+			// A reversible suspension: the reason and the moment are recorded next to the status.
+			withAttributes(tenant("globex", "Globex Inc", TenantPlan.ENTERPRISE, TenantStatus.SUSPENDED),
+					TenantSuspensionAttributes.REASON, "unpaid invoice", TenantSuspensionAttributes.AT,
+					"2026-01-01T00:00:00Z"),
 			tenant("initech", "Initech", TenantPlan.STARTER, TenantStatus.ACTIVE),
-			tenant("soylent", "Soylent Corp", TenantPlan.FREE, TenantStatus.DELETED),
+			// Terminated and tombstoned, with the retention deadline the reaper will act on.
+			withAttributes(tenant("soylent", "Soylent Corp", TenantPlan.FREE, TenantStatus.DELETED),
+					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.TERMINATED_AT,
+					"2026-01-31T23:00:00Z", TenantLifecycleAttributes.PURGE_AFTER, "2026-03-01T00:00:00Z"),
 			tenant("stark", "Stark Industries", TenantPlan.ENTERPRISE, TenantStatus.ACTIVE),
-			tenant("umbrella", "Umbrella Health", TenantPlan.PROFESSIONAL, TenantStatus.SUSPENDED),
+			// Offboarding is under way and the last attempt failed, so the termination can be resumed.
+			withAttributes(tenant("umbrella", "Umbrella Health", TenantPlan.PROFESSIONAL, TenantStatus.SUSPENDED),
+					TenantLifecycleAttributes.STATE, "TERMINATING", TenantLifecycleAttributes.STAGE, "EXPORTED",
+					TenantLifecycleAttributes.FAILURE, "the export directory is not writable",
+					TenantLifecycleAttributes.REQUESTED_AT, "2026-02-02T09:00:00Z",
+					TenantLifecycleAttributes.SUSPENDED_AT, "2026-02-02T10:15:00Z"),
 			tenant("wayne", "Wayne Enterprises", TenantPlan.ENTERPRISE, TenantStatus.PROVISIONING),
 			// No display name: the console reads the id instead, and the id sorts last.
 			tenant("zeta", null, TenantPlan.FREE, TenantStatus.SUSPENDED));
+	}
 
 	// ── the list contract ────────────────────────────────────────────────────────────────
 
@@ -180,7 +202,7 @@ class DefaultTenantConsoleServiceTest {
 	void count_countsTheFilterWithoutTheSearchText() {
 		console(operation -> {
 		}, fixture -> {
-			assertThat(fixture.service().count(null)).isEqualTo(SEED.size());
+			assertThat(fixture.service().count(null)).isEqualTo(seed().size());
 			assertThat(fixture.service().count(TenantConsoleFilter.status(TenantStatus.ACTIVE))).isEqualTo(6);
 			assertThat(fixture.service().count(TenantConsoleFilter.of(TenantStatus.ACTIVE, TenantPlan.FREE)))
 					.isEqualTo(3);
@@ -220,6 +242,146 @@ class DefaultTenantConsoleServiceTest {
 			assertThatThrownBy(() -> fixture.service().count(null)).isInstanceOf(SecurityException.class);
 			assertThatThrownBy(() -> fixture.service().findById("acme")).isInstanceOf(SecurityException.class);
 			verify(fixture.admin(), never()).findById(anyString());
+		});
+	}
+
+	// ── tenants that need attention ───────────────────────────────────────────────────────
+
+	@Test
+	void attention_listsEveryTenantThatIsNotOperatingNormallyInTheDeclaredOrder() {
+		console(operation -> {
+		}, fixture -> {
+			List<String> all = fixture.service().attention(0, 50, null, null, null)
+					.map(TenantAttention::getTenantId)
+					.toList();
+			List<String> secondPage = fixture.service().attention(1, 2, null, null, null)
+					.map(TenantAttention::getTenantId)
+					.toList();
+
+			assertThat(all).containsExactly("cyberdyne", "globex", "soylent", "umbrella", "wayne", "zeta");
+			assertThat(secondPage).containsExactly("globex", "soylent");
+		});
+	}
+
+	@Test
+	void attention_readsWhatEachRecordSaysAndTheOneActionThatApplies() {
+		console(operation -> {
+		}, fixture -> {
+			Map<String, TenantAttention> rows = fixture.service().attention(0, 50, null, null, null)
+					.collect(Collectors.toMap(TenantAttention::getTenantId, row -> row));
+
+			TenantAttention provisioning = rows.get("cyberdyne");
+			assertThat(provisioning.kind()).isEqualTo(TenantAttention.Kind.PROVISIONING);
+			assertThat(provisioning.next()).isEqualTo(TenantAttention.NextStep.RESUME_PROVISIONING);
+			assertThat(provisioning.getSince()).isEqualTo("—");
+
+			TenantAttention suspended = rows.get("globex");
+			assertThat(suspended.kind()).isEqualTo(TenantAttention.Kind.SUSPENDED);
+			assertThat(suspended.getWhy()).isEqualTo("Suspended: unpaid invoice");
+			assertThat(suspended.getSince()).isEqualTo("2026-01-01 00:00 UTC");
+			assertThat(suspended.next()).isEqualTo(TenantAttention.NextStep.ACTIVATE);
+
+			TenantAttention offboarding = rows.get("umbrella");
+			assertThat(offboarding.kind()).isEqualTo(TenantAttention.Kind.OFFBOARDING);
+			assertThat(offboarding.getWhy()).isEqualTo("Offboarding is under way: TERMINATING, stage EXPORTED."
+					+ " Last failure: the export directory is not writable");
+			assertThat(offboarding.getSince()).isEqualTo("2026-02-02 10:15 UTC");
+			assertThat(offboarding.next()).isEqualTo(TenantAttention.NextStep.RESUME_TERMINATION);
+
+			TenantAttention terminated = rows.get("soylent");
+			assertThat(terminated.kind()).isEqualTo(TenantAttention.Kind.TERMINATED);
+			assertThat(terminated.getWhy()).isEqualTo(
+					"Terminated and tombstoned; its data is purged after 2026-03-01T00:00:00Z.");
+			assertThat(terminated.getSince()).isEqualTo("2026-01-31 23:00 UTC");
+			assertThat(terminated.next()).isEqualTo(TenantAttention.NextStep.NONE);
+
+			// A suspension with nothing recorded next to it must not read as if a reason existed.
+			assertThat(rows.get("zeta").getWhy()).isEqualTo("Suspended; no reason was recorded.");
+			assertThat(rows.get("zeta").getSince()).isEqualTo("—");
+		});
+	}
+
+	@Test
+	void attention_narrowsWithTheChipsAndCountsWhatItLists() {
+		console(operation -> {
+		}, fixture -> {
+			List<String> suspended = fixture.service()
+					.attention(0, 50, null, TenantConsoleFilter.status(TenantStatus.SUSPENDED), null)
+					.map(TenantAttention::getTenantId)
+					.toList();
+			// A chip that asks for operating tenants selects nothing here: the screen never shows a
+			// tenant that does not need attention, whatever the chip says.
+			List<String> active = fixture.service()
+					.attention(0, 50, null, TenantConsoleFilter.status(TenantStatus.ACTIVE), null)
+					.map(TenantAttention::getTenantId)
+					.toList();
+
+			assertThat(suspended).containsExactly("globex", "umbrella", "zeta");
+			assertThat(active).isEmpty();
+			assertThat(fixture.service().attentionCount(null)).isEqualTo(6);
+			assertThat(fixture.service().attentionCount(TenantConsoleFilter.status(TenantStatus.SUSPENDED))).isEqualTo(3);
+			assertThat(fixture.service().attentionCount(TenantConsoleFilter.plan(TenantPlan.ENTERPRISE))).isEqualTo(2);
+		});
+	}
+
+	@Test
+	void attention_searchesNameAndId() {
+		console(operation -> {
+		}, fixture -> assertThat(fixture.service().attention(0, 50, "UMBRELLA", null, null)
+				.map(TenantAttention::getTenantId)
+				.toList()).containsExactly("umbrella"));
+	}
+
+	@Test
+	void attention_findsThePositionOfARow() {
+		console(operation -> {
+		}, fixture -> {
+			List<TenantAttention> rows = fixture.service().attention(0, 50, null, null, null).toList();
+
+			assertThat(fixture.service().attentionPositionOf(rows.get(0), null, null, null)).isZero();
+			assertThat(fixture.service().attentionPositionOf(rows.get(3), null, null, null)).isEqualTo(3);
+			// Under the suspended chip the list is globex, umbrella, zeta: umbrella is the second row.
+			assertThat(fixture.service().attentionPositionOf(rows.get(3), null,
+					TenantConsoleFilter.status(TenantStatus.SUSPENDED), null)).isEqualTo(1);
+			assertThat(fixture.service().attentionPositionOf(null, null, null, null)).isNull();
+		});
+	}
+
+	@Test
+	void attention_refusesASortAndAFilterItDoesNotDeclare() {
+		console(operation -> {
+		}, fixture -> {
+			QueryFilter foreign = new QueryFilter() {
+
+				private static final long serialVersionUID = 1L;
+
+				@Override
+				public void validate() {
+				}
+			};
+
+			assertThatThrownBy(() -> fixture.service().attention(0, 10, null, foreign, null))
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("accepts only");
+			assertThatThrownBy(() -> fixture.service().attention(0, 10, null, null,
+					QuerySort.asc(PathProperty.create("name", String.class))))
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("does not sort");
+			assertThatThrownBy(() -> fixture.service().attention(-1, 10, null, null, null))
+					.isInstanceOf(IllegalArgumentException.class);
+			assertThatThrownBy(() -> fixture.service().attention(0, 0, null, null, null))
+					.isInstanceOf(IllegalArgumentException.class);
+		});
+	}
+
+	@Test
+	void attention_asksTheAuthorizerFirst() {
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, fixture -> {
+			assertThatThrownBy(() -> fixture.service().attention(0, 10, null, null, null))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().attentionCount(null)).isInstanceOf(SecurityException.class);
 		});
 	}
 
@@ -697,7 +859,7 @@ class DefaultTenantConsoleServiceTest {
 					assertThat(ctx).hasNotFailed();
 					EntityManager entityManager = ctx.getBean(EntityManager.class);
 					new TransactionTemplate(ctx.getBean(PlatformTransactionManager.class))
-							.executeWithoutResult(status -> SEED.forEach(entityManager::persist));
+							.executeWithoutResult(status -> seed().forEach(entityManager::persist));
 
 					TenantAdminService admin = mock(TenantAdminService.class);
 					TenantOnboardingService onboarding = mock(TenantOnboardingService.class);
@@ -729,6 +891,15 @@ class DefaultTenantConsoleServiceTest {
 
 	private static TenantDetails tenant(String id, String name, TenantPlan plan, TenantStatus status) {
 		return TenantDetails.builder(id).name(name).plan(plan).status(status).locale("en-US").timezone("UTC").build();
+	}
+
+	/** The same tenant with attributes recorded on it, as the platform's own services write them. */
+	private static TenantDetails withAttributes(TenantDetails tenant, String... keysAndValues) {
+		TenantDetails.Builder builder = tenant.toBuilder();
+		for (int i = 0; i < keysAndValues.length; i += 2) {
+			builder.attribute(keysAndValues[i], keysAndValues[i + 1]);
+		}
+		return builder.build();
 	}
 
 	@EntityScan("com.holonplatform.multitenant")

@@ -66,6 +66,42 @@ public interface TenantConsoleService {
 
 	long countByPlan(TenantPlan plan);
 
+	// ── tenants that need attention ───────────────────────────────────────────────────────
+
+	/**
+	 * One chunk of the tenants that are not operating normally - provisioning, suspended or
+	 * deleted - in the console's order, each with what is known about it and the one action that
+	 * applies.
+	 *
+	 * <p>A {@link TenantConsoleFilter} narrows the list further; anything else is refused, as in
+	 * {@link #fetch}.
+	 *
+	 * @throws IllegalArgumentException when the filter is not a {@link TenantConsoleFilter} or a sort is given
+	 * @throws IllegalStateException when this implementation has no operations list
+	 */
+	default Stream<TenantAttention> attention(int offset, int limit, String text, QueryFilter filter,
+			QuerySort sort) {
+		throw new IllegalStateException("This tenant console service does not implement the operations list");
+	}
+
+	/**
+	 * How many tenants need attention under the filter.
+	 *
+	 * @throws IllegalStateException when this implementation has no operations list
+	 */
+	default long attentionCount(QueryFilter filter) {
+		throw new IllegalStateException("This tenant console service does not implement the operations list");
+	}
+
+	/**
+	 * The zero-based position of {@code item} in the operations list, or null when unknown.
+	 *
+	 * @throws IllegalStateException when this implementation has no operations list
+	 */
+	default Integer attentionPositionOf(TenantAttention item, String text, QueryFilter filter, QuerySort sort) {
+		throw new IllegalStateException("This tenant console service does not implement the operations list");
+	}
+
 	// ── provisioning and registry edits ──────────────────────────────────────────────────
 
 	/**

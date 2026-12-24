@@ -233,6 +233,62 @@ test.describe('tenants phone', () => {
   });
 });
 
+// The operations screen: a static route under the console's prefix, so it also proves that the
+// detail route's ":id" parameter does not swallow it.
+test.describe('operations desktop', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('every tenant that is not operating normally, with what its record says', async ({ page }) => {
+    await open(page, '/tenants/attention');
+    await expect(page.getByText('What this screen shows').first()).toBeVisible({ timeout: 60_000 });
+
+    // The rows the seed leaves in a state an operator has to look at. Cyberdyne is left out on
+    // purpose: the flow tests below resume its provisioning, so a second run would not find it here.
+    await expect(page.getByText('Hooli').first()).toBeVisible();
+    await expect(page.getByText('Umbrella Health').first()).toBeVisible();
+    await expect(page.getByText('Soylent Corp').first()).toBeVisible();
+    await expect(page.getByText('Wayne Enterprises').first()).toBeVisible();
+
+    // What each record says, and when it was recorded.
+    await expect(page.getByText('Suspended: unpaid invoice for three months').first()).toBeVisible();
+    await expect(page.getByText('2026-12-01 09:30 UTC').first()).toBeVisible();
+    await expect(page.getByText(/Offboarding is under way: TERMINATING, stage EXPORTED/).first()).toBeVisible();
+    await expect(page.getByText(/Terminated and tombstoned; its data is purged after/).first()).toBeVisible();
+    await expect(page.getByText('Provisioning has not finished: the tenant cannot be used yet.').first())
+      .toBeVisible();
+
+    // An operating tenant is not on this screen, whatever the tenant list shows.
+    await expect(page.getByText('Acme Corporation')).toHaveCount(0);
+
+    await shot(page, 'attention-desktop');
+  });
+
+  test('the operations screen is reachable from the navigation', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Acme Corporation').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('link', { name: 'Attention' }).first().click();
+    await expect(page).toHaveURL(/\/tenants\/attention$/, { timeout: 30_000 });
+    await expect(page.getByText('What this screen shows').first()).toBeVisible();
+  });
+});
+
+test.describe('operations phone', () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    userAgent: IOS_UA,
+  });
+
+  test('the operations screen on a phone', async ({ page }) => {
+    await open(page, '/tenants/attention');
+    await expect(page.getByText('Umbrella Health').first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText(/Offboarding is under way/).first()).toBeVisible();
+    await shot(page, 'attention-phone');
+  });
+});
+
 // Last, because these write to the registry the screenshots above show.
 test.describe('tenants flows', () => {
   test.use({ viewport: { width: 1440, height: 900 } });

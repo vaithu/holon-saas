@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.admin.console.internal;
 import java.util.Objects;
 
 import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
+import com.holonplatform.multitenant.admin.console.ui.TenantAttentionView;
 import com.holonplatform.multitenant.admin.console.ui.TenantDetailView;
 import com.holonplatform.multitenant.admin.console.ui.TenantEditView;
 import com.holonplatform.multitenant.admin.console.ui.TenantProvisioningView;
@@ -54,6 +55,9 @@ class TenantConsoleRouteRegistrar implements VaadinServiceInitListener {
 		String base = ConsoleRoutes.normalize(properties.getBasePath());
 		ConsoleRoutes.register(service, routes, base, TenantsListView.class, layout);
 		ConsoleRoutes.register(service, routes, base + "/new", TenantProvisioningView.class, layout);
+		// Registered before the parameterised detail route on purpose: "attention" must not be read
+		// as a tenant id by a router that matches in registration order.
+		ConsoleRoutes.register(service, routes, base + "/attention", TenantAttentionView.class, layout);
 		ConsoleRoutes.register(service, routes, base + "/:id", TenantDetailView.class, layout);
 		ConsoleRoutes.register(service, routes, base + "/:id/edit", TenantEditView.class, layout);
 		log.info("Tenant console routes registered under '{}' in layout {}", base, layout.getName());

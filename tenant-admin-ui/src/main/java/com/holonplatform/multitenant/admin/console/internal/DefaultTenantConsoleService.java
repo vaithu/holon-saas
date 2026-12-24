@@ -28,6 +28,7 @@ import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
+import com.holonplatform.multitenant.admin.console.TenantAttention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
 import com.holonplatform.multitenant.admin.console.TenantConsoleExportHandler;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
@@ -94,6 +95,10 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	static final String BILLING = "console.billing";
 	static final String CANCEL_SUBSCRIPTION = "console.cancel-subscription";
 	static final String AUDIT = "console.audit";
+
+	/** What the operations list shows: every tenant that is not operating normally. */
+	private static final List<TenantStatus> ATTENTION_STATUSES = List.of(TenantStatus.PROVISIONING,
+			TenantStatus.SUSPENDED, TenantStatus.DELETED);
 
 	private static final String SELECT = "select t from tenantdetails t";
 	private static final String COUNT = "select count(t) from tenantdetails t";
@@ -216,6 +221,72 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	public long countByPlan(TenantPlan plan) {
 		authorizer.authorize(READ);
 		return adminService.countByPlan(plan);
+	}
+
+	// ── tenants that need attention ───────────────────────────────────────────────────────
+
+	@Override
+	public Stream<TenantAttention> attention(int offset, int limit, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		Criteria criteria = attentionCriteria(text, filter);
+		return platform(() -> {
+			TypedQuery<TenantDetails> query = entityManager.createQuery(SELECT + criteria.where() + ORDER,
+					TenantDetails.class);
+			criteria.apply(query);
+			// The projection reads the row's own attributes, so it is built inside the scope with
+			// the row still attached: no database access escapes the platform scope.
+			return query.setFirstResult(offset).setMaxResults(limit).getResultList().stream().map(TenantAttention::of);
+		});
+	}
+
+	@Override
+	public long attentionCount(QueryFilter filter) {
+		authorizer.authorize(READ);
+		Criteria criteria = attentionCriteria(null, filter);
+		return platform(() -> {
+			TypedQuery<Long> query = entityManager.createQuery(COUNT + criteria.where(), Long.class);
+			criteria.apply(query);
+			return query.getSingleResult();
+		});
+	}
+
+	@Override
+	public Integer attentionPositionOf(TenantAttention item, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		if (item == null) {
+			return null;
+		}
+		Criteria criteria = attentionCriteria(text, filter);
+		String before = "(" + DISPLAY + " < :display or (" + DISPLAY + " = :display and t.tenantId < :tenantId))";
+		long position = platform(() -> {
+			TypedQuery<Long> query = entityManager.createQuery(COUNT + criteria.where() + criteria.and(before),
+					Long.class);
+			criteria.apply(query);
+			query.setParameter("display", item.getTenant());
+			query.setParameter("tenantId", item.getTenantId());
+			return query.getSingleResult();
+		});
+		return position > Integer.MAX_VALUE ? null : (int) position;
+	}
+
+	/**
+	 * The list criteria plus the one condition that defines the operations list: a tenant that is
+	 * not operating normally. A status chip the screen declares narrows it further; a filter that
+	 * asks for an operating tenant simply selects nothing, which is the honest answer.
+	 */
+	private static Criteria attentionCriteria(String text, QueryFilter filter) {
+		Criteria criteria = criteria(text, filter);
+		criteria.conditions().add("t.status in :attention");
+		criteria.parameters().put("attention", ATTENTION_STATUSES);
+		return criteria;
 	}
 
 	// ── provisioning and registry edits ──────────────────────────────────────────────────

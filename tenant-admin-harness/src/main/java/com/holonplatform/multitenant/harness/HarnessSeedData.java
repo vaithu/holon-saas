@@ -11,7 +11,9 @@ import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.audit.AuditAction;
 import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditSeverity;
+import com.holonplatform.multitenant.admin.console.TenantSuspensionAttributes;
 import com.holonplatform.multitenant.audit.TenantAuditService;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -64,20 +66,36 @@ public class HarnessSeedData implements ApplicationRunner {
 					"Asia/Tokyo", "it@cyberdyne.example", List.of("api")),
 			tenant("globex", "Globex Inc", TenantPlan.ENTERPRISE, TenantStatus.ACTIVE, "en-GB", "Europe/London",
 					"platform@globex.example", List.of("analytics", "api", "audit", "sso")),
-			tenant("hooli", "Hooli", TenantPlan.FREE, TenantStatus.SUSPENDED, "en-US", "America/Los_Angeles",
-					"billing@hooli.example", List.of()),
+			// A reversible suspension, recorded the way the console records one.
+			withAttributes(
+					tenant("hooli", "Hooli", TenantPlan.FREE, TenantStatus.SUSPENDED, "en-US", "America/Los_Angeles",
+							"billing@hooli.example", List.of()),
+					TenantSuspensionAttributes.REASON, "unpaid invoice for three months",
+					TenantSuspensionAttributes.AT, "2026-12-01T09:30:00Z"),
 			tenant("initech", "Initech", TenantPlan.STARTER, TenantStatus.ACTIVE, "en-US", "America/Chicago",
 					"admin@initech.example", List.of("api")),
 			tenant("massive", "Massive Dynamic", TenantPlan.ENTERPRISE, TenantStatus.ACTIVE, "en-US",
 					"America/New_York", "ops@massive.example", List.of("analytics", "api", "audit", "sso")),
 			tenant("piedpiper", "Pied Piper", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE, "en-US",
 					"America/Los_Angeles", "team@piedpiper.example", List.of("analytics", "api")),
-			tenant("soylent", "Soylent Corp", TenantPlan.FREE, TenantStatus.DELETED, "en-US", "America/New_York",
-					"ops@soylent.example", List.of()),
+			// Terminated and tombstoned, with the retention deadline the reaper acts on.
+			withAttributes(
+					tenant("soylent", "Soylent Corp", TenantPlan.FREE, TenantStatus.DELETED, "en-US", "America/New_York",
+							"ops@soylent.example", List.of()),
+					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.TERMINATED_AT,
+					"2026-11-30T18:00:00Z", TenantLifecycleAttributes.PURGE_AFTER, "2026-12-30T18:00:00Z"),
 			tenant("stark", "Stark Industries", TenantPlan.ENTERPRISE, TenantStatus.ACTIVE, "en-US",
 					"America/Los_Angeles", "platform@stark.example", List.of("analytics", "api", "audit", "sso")),
-			tenant("umbrella", "Umbrella Health", TenantPlan.PROFESSIONAL, TenantStatus.SUSPENDED, "de-DE",
-					"Europe/Berlin", "billing@umbrella.example", List.of("analytics", "audit")),
+			// Offboarding is under way and the last attempt failed, so the termination can be resumed.
+			// The lifecycle record is written here directly, exactly as the offboarding service
+			// leaves it: a suspended tenant whose state is TERMINATING.
+			withAttributes(
+					tenant("umbrella", "Umbrella Health", TenantPlan.PROFESSIONAL, TenantStatus.SUSPENDED, "de-DE",
+							"Europe/Berlin", "billing@umbrella.example", List.of("analytics", "audit")),
+					TenantLifecycleAttributes.STATE, "TERMINATING", TenantLifecycleAttributes.STAGE, "EXPORTED",
+					TenantLifecycleAttributes.FAILURE, "the export directory is not writable",
+					TenantLifecycleAttributes.REQUESTED_AT, "2026-12-20T08:00:00Z",
+					TenantLifecycleAttributes.SUSPENDED_AT, "2026-12-20T08:05:00Z"),
 			tenant("wayne", "Wayne Enterprises", TenantPlan.ENTERPRISE, TenantStatus.PROVISIONING, "en-US",
 					"America/New_York", "it@wayne.example", List.of("analytics", "api", "sso")));
 
@@ -106,6 +124,15 @@ public class HarnessSeedData implements ApplicationRunner {
 						.severity(AuditSeverity.CRITICAL).build());
 			}
 		});
+	}
+
+	/** The same tenant with the attributes a platform service would have recorded on it. */
+	private static TenantDetails withAttributes(TenantDetails tenant, String... keysAndValues) {
+		TenantDetails.Builder builder = tenant.toBuilder();
+		for (int i = 0; i < keysAndValues.length; i += 2) {
+			builder.attribute(keysAndValues[i], keysAndValues[i + 1]);
+		}
+		return builder.build();
 	}
 
 	private static TenantDetails tenant(String id, String name, TenantPlan plan, TenantStatus status, String locale,
