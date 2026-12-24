@@ -30,6 +30,7 @@ import com.holonplatform.multitenant.admin.console.PlanChangePreview;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantAttention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
+import com.holonplatform.multitenant.admin.console.TenantRetention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleExportHandler;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantConsoleService;
@@ -41,6 +42,7 @@ import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import com.holonplatform.multitenant.lifecycle.ExportFormat;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
+import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
@@ -286,6 +288,74 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		Criteria criteria = criteria(text, filter);
 		criteria.conditions().add("t.status in :attention");
 		criteria.parameters().put("attention", ATTENTION_STATUSES);
+		return criteria;
+	}
+
+	// ── retention and tombstones ──────────────────────────────────────────────────────────
+
+	@Override
+	public Stream<TenantRetention> retention(int offset, int limit, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		Criteria criteria = retentionCriteria(text, filter);
+		return platform(() -> {
+			TypedQuery<TenantDetails> query = entityManager.createQuery(SELECT + criteria.where() + ORDER,
+					TenantDetails.class);
+			criteria.apply(query);
+			// The projection reads the row's own attributes, so it is built inside the scope with
+			// the row still attached: no database access escapes the platform scope.
+			return query.setFirstResult(offset).setMaxResults(limit).getResultList().stream().map(TenantRetention::of);
+		});
+	}
+
+	@Override
+	public long retentionCount(QueryFilter filter) {
+		authorizer.authorize(READ);
+		Criteria criteria = retentionCriteria(null, filter);
+		return platform(() -> {
+			TypedQuery<Long> query = entityManager.createQuery(COUNT + criteria.where(), Long.class);
+			criteria.apply(query);
+			return query.getSingleResult();
+		});
+	}
+
+	@Override
+	public Integer retentionPositionOf(TenantRetention item, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		if (item == null) {
+			return null;
+		}
+		Criteria criteria = retentionCriteria(text, filter);
+		String before = "(" + DISPLAY + " < :display or (" + DISPLAY + " = :display and t.tenantId < :tenantId))";
+		long position = platform(() -> {
+			TypedQuery<Long> query = entityManager.createQuery(COUNT + criteria.where() + criteria.and(before),
+					Long.class);
+			criteria.apply(query);
+			query.setParameter("display", item.getTenant());
+			query.setParameter("tenantId", item.getTenantId());
+			return query.getSingleResult();
+		});
+		return position > Integer.MAX_VALUE ? null : (int) position;
+	}
+
+	/**
+	 * The list criteria plus the one condition that defines the retention list: the tenant record
+	 * is marked as a tombstone. The marker is written by the offboarding service together with the
+	 * terminated state and survives the scrub of the tenant's own fields, so it is what says "this
+	 * id is gone and its data is on a clock".
+	 */
+	private static Criteria retentionCriteria(String text, QueryFilter filter) {
+		Criteria criteria = criteria(text, filter);
+		criteria.conditions().add("exists (select 1 from tenantdetails t2 join t2.attributes a"
+				+ " where t2.tenantId = t.tenantId and key(a) = :tombstoneKey and lower(value(a)) = 'true')");
+		criteria.parameters().put("tombstoneKey", TenantLifecycleAttributes.TOMBSTONE);
 		return criteria;
 	}
 

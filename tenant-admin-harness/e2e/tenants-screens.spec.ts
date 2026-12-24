@@ -43,6 +43,31 @@ async function shot(page, name) {
   await page.screenshot({ path: `${OUT}/${name}.png` });
 }
 
+/**
+ * The row-action trigger of the row that shows this tenant.
+ *
+ * <p>The grid's cells are slotted children of the grid rather than cells of a row element, so a
+ * row cannot be located by its text. The row is walked instead: from the cell that shows the
+ * tenant's name to the first cell that carries an actions trigger.
+ */
+async function rowActions(page, tenant) {
+  const target = await page.evaluate((name) => {
+    const cells = [...document.querySelectorAll('vaadin-grid-cell-content')].filter((cell) =>
+      (cell.getAttribute('slot') || '').startsWith('vaadin-grid-cell-content-'),
+    );
+    const start = cells.findIndex((cell) => cell.textContent.includes(name));
+    for (let i = Math.max(start, 0); i < cells.length; i++) {
+      const trigger = cells[i].querySelector('[aria-label="More actions"]');
+      if (trigger) {
+        return trigger.getAttribute('popovertarget');
+      }
+    }
+    return null;
+  }, tenant);
+  expect(target).not.toBeNull();
+  return page.locator(`[popovertarget="${target}"]`);
+}
+
 test.describe('tenants desktop', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
@@ -286,6 +311,80 @@ test.describe('operations phone', () => {
     await expect(page.getByText('Umbrella Health').first()).toBeVisible({ timeout: 60_000 });
     await expect(page.getByText(/Offboarding is under way/).first()).toBeVisible();
     await shot(page, 'attention-phone');
+  });
+});
+
+// The retention screen: a second static route under the console's prefix.
+test.describe('retention desktop', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('every tombstoned tenant, with what its record says about the data', async ({ page }) => {
+    await open(page, '/tenants/retention');
+    await expect(page.getByText('What this screen shows').first()).toBeVisible({ timeout: 60_000 });
+
+    await expect(page.getByText('Hitchhiker Labs').first()).toBeVisible();
+    await expect(page.getByText('Soylent Corp').first()).toBeVisible();
+    await expect(page.getByText('Vandelay Industries').first()).toBeVisible();
+
+    // The two states that do not depend on when the suite runs: a retention window that has
+    // already elapsed, and an offboarding that is complete. Soylent's window is still open, so
+    // only its recorded deadline is asserted.
+    await expect(page.getByText('Retention ended 2026-10-31 09:00 UTC; awaiting the reaper (delete).').first())
+      .toBeVisible();
+    await expect(page.getByText('Offboarding complete; the record is kept as evidence.').first()).toBeVisible();
+    await expect(page.getByText('2026-12-30 18:00 UTC').first()).toBeVisible();
+    await expect(page.getByText('Retention elapsed', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
+
+    // A tenant that is not tombstoned is not on this screen.
+    await expect(page.getByText('Acme Corporation')).toHaveCount(0);
+    await expect(page.getByText('Hooli')).toHaveCount(0);
+
+    await shot(page, 'retention-desktop');
+  });
+
+  test('the evidence a purge recorded is readable from the row', async ({ page }) => {
+    await open(page, '/tenants/retention');
+    await expect(page.getByText('Vandelay Industries').first()).toBeVisible({ timeout: 60_000 });
+
+    await (await rowActions(page, 'Vandelay Industries')).click();
+    await page.getByRole('menuitem', { name: /Evidence/ }).first().click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('Evidence of Vandelay Industries')).toBeVisible();
+    // Each entry is PHASE|timestamp|details; the disposition entry names the participants and the
+    // tables they could not cover.
+    await expect(dialog.getByText(/ANONYMISED/).first()).toBeVisible();
+    await expect(dialog.getByText(/uncovered=none/).first()).toBeVisible();
+    await shot(page, 'retention-evidence');
+
+    await dialog.getByRole('button', { name: 'Done' }).click();
+    await expect(dialog).toHaveCount(0);
+  });
+
+  test('the retention screen is reachable from the navigation', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Acme Corporation').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('link', { name: 'Retention' }).first().click();
+    await expect(page).toHaveURL(/\/tenants\/retention$/, { timeout: 30_000 });
+    await expect(page.getByText('What this screen shows').first()).toBeVisible();
+  });
+});
+
+test.describe('retention phone', () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    userAgent: IOS_UA,
+  });
+
+  test('the retention screen on a phone', async ({ page }) => {
+    await open(page, '/tenants/retention');
+    await expect(page.getByText('Vandelay Industries').first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
+    await shot(page, 'retention-phone');
   });
 });
 

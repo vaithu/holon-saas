@@ -29,7 +29,7 @@ holon.tenant.console.base-path=tenants
 |---|---|---|
 | `holon.tenant.console.enabled` | `true` | Registers the routes at all; turn off to remove the screens without dropping the dependency |
 | `holon.tenant.console.layout` | — | Fully-qualified name of the application's `RouterLayout`; every console view is routed into it |
-| `holon.tenant.console.base-path` | `tenants` | Route prefix: `<base>`, `<base>/new`, `<base>/attention`, `<base>/:id`, `<base>/:id/edit` |
+| `holon.tenant.console.base-path` | `tenants` | Route prefix: `<base>`, `<base>/new`, `<base>/attention`, `<base>/retention`, `<base>/:id`, `<base>/:id/edit` |
 | `holon.tenant.console.page-size` | `25` | Rows per page of the desktop list |
 | `holon.tenant.console.plan-change-enabled` | `true` | Offers the plan-change action; the change is still authorized and still refused when billing cannot price it |
 | `holon.tenant.console.audit-page-size` | `50` | How many of the newest audit entries the audit tab shows; the export always contains every entry |
@@ -51,6 +51,7 @@ private static final SideNavModel MENU = SideNavModel.builder()
         .item("Overview", OverviewView.class, LucideIcon.HOME)
         .item("Tenants", "tenants", "vaadin:users")             // the console's route prefix
         .item("Attention", "tenants/attention", "vaadin:warning")
+        .item("Retention", "tenants/retention", "vaadin:clock")
         .build();
 ```
 
@@ -68,6 +69,7 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Edit tenant | The registry fields an operator may correct (name, locale, time zone, theme). The plan and the status are refused here: they are lifecycle state |
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
 | Needs attention | Every tenant that is not operating normally - provisioning, suspended or deleted - with what its own record says about it, when that was recorded, and the one action that applies: resume provisioning, activate, resume termination |
+| Retention | Every tombstoned tenant, with when it was terminated, how long its data is kept, how far the disposition got, and the evidence offboarding recorded. Read-only |
 
 The list declares no sortable column and no advanced filter panel on purpose. The console translates
 a closed set of filters (the status and plan chips) and refuses anything else, and a Holon
@@ -97,6 +99,19 @@ state. The banner says what the screen cannot show: no platform service records 
 reconciler last ran, so an operator is not told here that a stuck tenant is about to be recovered.
 The route is static and registered before the detail route, so `attention` is never read as a
 tenant id.
+
+The retention screen (`<base>/retention`) answers the question a data-retention review starts from:
+whose data is still held, until when, and how far the disposition got. It is an `entityList` over a
+projection of the registry row (`TenantRetention`) and is **read-only**: the disposition of a
+tenant's data is applied by the offboarding reaper, and a console that could run it from a row would
+make an irreversible step a click. The rows are the tenants carrying the tombstone marker, which is
+what survives the tombstone scrub - the attention list is defined by registry status instead. A row
+states what its record says in one sentence and how far the disposition got (`Retention running`,
+`Retention elapsed`, `Disposition applied`, `Completed`, `Failed`, `Unknown`); a record whose values
+cannot be parsed is reported as unreadable rather than guessed. "Evidence…" opens the recorded
+`PHASE|timestamp|details` entries verbatim, including the tables a purge could not cover. The banner
+says what the screen cannot show: when the reaper will next run, whether the export file written at
+termination still exists, and anything the platform never recorded.
 
 Every view is composed from the UI framework's own components and shipped CSS - detail panels with
 header details and actions, key-value lists, chip groups, input builders, alerts and the
@@ -188,6 +203,9 @@ Every bean backs off when the application declares its own.
   everything. An export is materialised in memory before it is served.
 - On a phone the audit trail is the framework's listing, so its five columns scroll sideways inside
   the panel rather than collapsing into rows; the page itself never overflows.
+- On a phone the attention and retention rows carry the framework's row anatomy, so a long sentence
+  is cut at the row's width; the full text is in the row's tooltip and on the desktop screen. The
+  retention row's value is the deadline date alone for the same reason.
 - Plan change needs billing on the classpath and a price for both plans; the platform never guesses
   money, so an unpriceable change cannot be confirmed.
 - The list is not sortable: that is deliberate, see above. The audit trail filters by action or by

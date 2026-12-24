@@ -102,6 +102,41 @@ public interface TenantConsoleService {
 		throw new IllegalStateException("This tenant console service does not implement the operations list");
 	}
 
+	// ── retention and tombstones ──────────────────────────────────────────────────────────
+
+	/**
+	 * One chunk of the tombstoned tenants, in the console's order, each with what its record says
+	 * about the data it left behind.
+	 *
+	 * <p>A {@link TenantConsoleFilter} narrows the list further; anything else is refused, as in
+	 * {@link #fetch}.
+	 *
+	 * @throws IllegalArgumentException when the filter is not a {@link TenantConsoleFilter} or a sort is given
+	 * @throws IllegalStateException when this implementation has no retention list
+	 */
+	default Stream<TenantRetention> retention(int offset, int limit, String text, QueryFilter filter,
+			QuerySort sort) {
+		throw new IllegalStateException("This tenant console service does not implement the retention list");
+	}
+
+	/**
+	 * How many tenants are tombstoned under the filter.
+	 *
+	 * @throws IllegalStateException when this implementation has no retention list
+	 */
+	default long retentionCount(QueryFilter filter) {
+		throw new IllegalStateException("This tenant console service does not implement the retention list");
+	}
+
+	/**
+	 * The zero-based position of {@code item} in the retention list, or null when unknown.
+	 *
+	 * @throws IllegalStateException when this implementation has no retention list
+	 */
+	default Integer retentionPositionOf(TenantRetention item, String text, QueryFilter filter, QuerySort sort) {
+		throw new IllegalStateException("This tenant console service does not implement the retention list");
+	}
+
 	// ── provisioning and registry edits ──────────────────────────────────────────────────
 
 	/**

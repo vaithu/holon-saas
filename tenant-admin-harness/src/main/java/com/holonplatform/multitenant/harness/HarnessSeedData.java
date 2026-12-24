@@ -82,8 +82,31 @@ public class HarnessSeedData implements ApplicationRunner {
 			withAttributes(
 					tenant("soylent", "Soylent Corp", TenantPlan.FREE, TenantStatus.DELETED, "en-US", "America/New_York",
 							"ops@soylent.example", List.of()),
-					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.TERMINATED_AT,
+					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.STATE, "TERMINATED",
+					TenantLifecycleAttributes.DISPOSITION, "DELETE", TenantLifecycleAttributes.STAGE, "TERMINATED",
+					TenantLifecycleAttributes.RETENTION, "PT720H", TenantLifecycleAttributes.TERMINATED_AT,
 					"2026-11-30T18:00:00Z", TenantLifecycleAttributes.PURGE_AFTER, "2026-12-30T18:00:00Z"),
+			// The retention window has already elapsed. The harness keeps the offboarding reaper off,
+			// so the row stays exactly as an operator finds it in a deployment whose reaper is behind.
+			withAttributes(
+					tenant("hitchhiker", "Hitchhiker Labs", TenantPlan.STARTER, TenantStatus.DELETED, "en-GB",
+							"Europe/London", "ops@hitchhiker.example", List.of()),
+					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.STATE, "TERMINATED",
+					TenantLifecycleAttributes.DISPOSITION, "DELETE", TenantLifecycleAttributes.STAGE, "TERMINATED",
+					TenantLifecycleAttributes.RETENTION, "PT720H", TenantLifecycleAttributes.TERMINATED_AT,
+					"2026-10-01T09:00:00Z", TenantLifecycleAttributes.PURGE_AFTER, "2026-10-31T09:00:00Z"),
+			// Offboarding completed: the data was anonymised and the record is kept as evidence.
+			withAttributes(
+					tenant("vandelay", "Vandelay Industries", TenantPlan.PROFESSIONAL, TenantStatus.DELETED, "en-US",
+							"America/New_York", "ops@vandelay.example", List.of()),
+					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.STATE, "TERMINATED",
+					TenantLifecycleAttributes.DISPOSITION, "ANONYMISE", TenantLifecycleAttributes.STAGE, "COMPLETED",
+					TenantLifecycleAttributes.RETENTION, "PT720H", TenantLifecycleAttributes.TERMINATED_AT,
+					"2026-09-01T12:00:00Z", TenantLifecycleAttributes.PURGE_AFTER, "2026-10-01T12:00:00Z",
+					TenantLifecycleAttributes.evidenceKey(1),
+					"TERMINATED|2026-09-01T12:00:00Z|export=target/tenant-exports/vandelay.jsonl",
+					TenantLifecycleAttributes.evidenceKey(2),
+					"ANONYMISED|2026-10-01T12:05:00Z|participants=1;classes=TenantDataAnonymizer;uncovered=none"),
 			tenant("stark", "Stark Industries", TenantPlan.ENTERPRISE, TenantStatus.ACTIVE, "en-US",
 					"America/Los_Angeles", "platform@stark.example", List.of("analytics", "api", "audit", "sso")),
 			// Offboarding is under way and the last attempt failed, so the termination can be resumed.

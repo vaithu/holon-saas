@@ -36,6 +36,7 @@ public final class HarnessLayout extends AppLayout {
 			// The operations screen: a static route under the console's prefix, named the same way
 			// the tenant entry is, because the module registers its routes after this class loads.
 			.item("Attention", "tenants/attention", "vaadin:warning")
+			.item("Retention", "tenants/retention", "vaadin:clock")
 			.build();
 
 	public HarnessLayout() {

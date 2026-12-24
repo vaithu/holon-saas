@@ -32,6 +32,7 @@ import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantAttention;
+import com.holonplatform.multitenant.admin.console.TenantRetention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantProvisioningForm;
@@ -95,8 +96,13 @@ class DefaultTenantConsoleServiceTest {
 			tenant("initech", "Initech", TenantPlan.STARTER, TenantStatus.ACTIVE),
 			// Terminated and tombstoned, with the retention deadline the reaper will act on.
 			withAttributes(tenant("soylent", "Soylent Corp", TenantPlan.FREE, TenantStatus.DELETED),
-					TenantLifecycleAttributes.TOMBSTONE, "true", TenantLifecycleAttributes.TERMINATED_AT,
-					"2026-01-31T23:00:00Z", TenantLifecycleAttributes.PURGE_AFTER, "2026-03-01T00:00:00Z"),
+					TenantLifecycleAttributes.TOMBSTONE, "true",
+					// The retention deadline is compared with the clock when a row is read, so the
+					// fixture keeps it far enough ahead to stay "retention running" for good.
+					TenantLifecycleAttributes.TERMINATED_AT, "2099-01-31T23:00:00Z",
+					TenantLifecycleAttributes.PURGE_AFTER, "2099-03-01T00:00:00Z",
+					TenantLifecycleAttributes.DISPOSITION, "DELETE", TenantLifecycleAttributes.RETENTION, "PT720H",
+					TenantLifecycleAttributes.STAGE, "TERMINATED"),
 			tenant("stark", "Stark Industries", TenantPlan.ENTERPRISE, TenantStatus.ACTIVE),
 			// Offboarding is under way and the last attempt failed, so the termination can be resumed.
 			withAttributes(tenant("umbrella", "Umbrella Health", TenantPlan.PROFESSIONAL, TenantStatus.SUSPENDED),
@@ -291,8 +297,8 @@ class DefaultTenantConsoleServiceTest {
 			TenantAttention terminated = rows.get("soylent");
 			assertThat(terminated.kind()).isEqualTo(TenantAttention.Kind.TERMINATED);
 			assertThat(terminated.getWhy()).isEqualTo(
-					"Terminated and tombstoned; its data is purged after 2026-03-01T00:00:00Z.");
-			assertThat(terminated.getSince()).isEqualTo("2026-01-31 23:00 UTC");
+					"Terminated and tombstoned; its data is purged after 2099-03-01T00:00:00Z.");
+			assertThat(terminated.getSince()).isEqualTo("2099-01-31 23:00 UTC");
 			assertThat(terminated.next()).isEqualTo(TenantAttention.NextStep.NONE);
 
 			// A suspension with nothing recorded next to it must not read as if a reason existed.
@@ -382,6 +388,110 @@ class DefaultTenantConsoleServiceTest {
 			assertThatThrownBy(() -> fixture.service().attention(0, 10, null, null, null))
 					.isInstanceOf(SecurityException.class);
 			assertThatThrownBy(() -> fixture.service().attentionCount(null)).isInstanceOf(SecurityException.class);
+		});
+	}
+
+	// ── retention and tombstones ──────────────────────────────────────────────────────────
+
+	@Test
+	void retention_listsTheTombstonedTenantsOnly() {
+		console(operation -> {
+		}, fixture -> {
+			List<String> ids = fixture.service().retention(0, 50, null, null, null)
+					.map(TenantRetention::getTenantId)
+					.toList();
+
+			// Only the tenant whose record is marked as a tombstone: a suspended or provisioning
+			// tenant is not on a retention clock.
+			assertThat(ids).containsExactly("soylent");
+			assertThat(fixture.service().retentionCount(null)).isEqualTo(1);
+		});
+	}
+
+	@Test
+	void retention_readsWhatTheRecordSaysAboutTheData() {
+		console(operation -> {
+		}, fixture -> {
+			TenantRetention row = fixture.service().retention(0, 50, null, null, null).findFirst().orElseThrow();
+
+			assertThat(row.getTenant()).isEqualTo("Soylent Corp");
+			assertThat(row.getTerminatedAt()).isEqualTo("2099-01-31 23:00 UTC");
+			assertThat(row.getPurgeAfter()).isEqualTo("2099-03-01 00:00 UTC");
+			assertThat(row.getDisposition()).isEqualTo("Delete");
+			assertThat(row.state()).isEqualTo(TenantRetention.State.RETENTION_RUNNING);
+			assertThat(row.getSummary()).isEqualTo("Kept until 2099-03-01 00:00 UTC (30 days, delete).");
+		});
+	}
+
+	@Test
+	void retention_narrowsWithTheChipsAndSearches() {
+		console(operation -> {
+		}, fixture -> {
+			assertThat(fixture.service()
+					.retention(0, 50, null, TenantConsoleFilter.status(TenantStatus.DELETED), null)
+					.map(TenantRetention::getTenantId)
+					.toList()).containsExactly("soylent");
+			assertThat(fixture.service()
+					.retention(0, 50, null, TenantConsoleFilter.status(TenantStatus.ACTIVE), null)
+					.map(TenantRetention::getTenantId)
+					.toList()).isEmpty();
+			assertThat(fixture.service().retentionCount(TenantConsoleFilter.plan(TenantPlan.FREE))).isEqualTo(1);
+			assertThat(fixture.service().retentionCount(TenantConsoleFilter.plan(TenantPlan.ENTERPRISE))).isZero();
+			assertThat(fixture.service().retention(0, 50, "SOYLENT", null, null)
+					.map(TenantRetention::getTenantId)
+					.toList()).containsExactly("soylent");
+			assertThat(fixture.service().retention(0, 50, "acme", null, null)
+					.map(TenantRetention::getTenantId)
+					.toList()).isEmpty();
+		});
+	}
+
+	@Test
+	void retention_findsThePositionOfARow() {
+		console(operation -> {
+		}, fixture -> {
+			TenantRetention row = fixture.service().retention(0, 50, null, null, null).findFirst().orElseThrow();
+
+			assertThat(fixture.service().retentionPositionOf(row, null, null, null)).isZero();
+			assertThat(fixture.service().retentionPositionOf(null, null, null, null)).isNull();
+		});
+	}
+
+	@Test
+	void retention_refusesASortAndAFilterItDoesNotDeclare() {
+		console(operation -> {
+		}, fixture -> {
+			QueryFilter foreign = new QueryFilter() {
+
+				private static final long serialVersionUID = 1L;
+
+				@Override
+				public void validate() {
+				}
+			};
+
+			assertThatThrownBy(() -> fixture.service().retention(0, 10, null, foreign, null))
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("accepts only");
+			assertThatThrownBy(() -> fixture.service().retention(0, 10, null, null,
+					QuerySort.asc(PathProperty.create("name", String.class))))
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("does not sort");
+			assertThatThrownBy(() -> fixture.service().retention(-1, 10, null, null, null))
+					.isInstanceOf(IllegalArgumentException.class);
+			assertThatThrownBy(() -> fixture.service().retention(0, 0, null, null, null))
+					.isInstanceOf(IllegalArgumentException.class);
+		});
+	}
+
+	@Test
+	void retention_asksTheAuthorizerFirst() {
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, fixture -> {
+			assertThatThrownBy(() -> fixture.service().retention(0, 10, null, null, null))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().retentionCount(null)).isInstanceOf(SecurityException.class);
 		});
 	}
 
