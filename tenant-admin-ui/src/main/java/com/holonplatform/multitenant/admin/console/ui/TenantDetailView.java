@@ -1,10 +1,10 @@
 package com.holonplatform.multitenant.admin.console.ui;
 
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.adminEmail;
+import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.confirm;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.display;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.effectiveFeatures;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.label;
-import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.notice;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.problem;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.run;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.text;
@@ -44,8 +44,8 @@ import com.iyensoft.vaadin.flow.components.builders.EntityDetailBuilder.MasterRo
 import com.iyensoft.vaadin.flow.components.builders.EntityDetailConfigurator.ActionType;
 import com.iyensoft.vaadin.flow.components.builders.PhoneDetailPresentation;
 import com.iyensoft.vaadin.flow.internal.components.entity.EntityDetailView;
+import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.Component;
-import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.Span;
@@ -89,6 +89,12 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 			return;
 		}
 		super.beforeEnter(event);
+	}
+
+	@Override
+	protected void onAttach(AttachEvent event) {
+		super.onAttach(event);
+		TenantsListView.pendingNotice(event);
 	}
 
 	@Override
@@ -219,17 +225,13 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	private void changePlan(TenantDetails tenant) {
 		ChangePlanDialog.open(tenant, service, outcome -> {
 			String invoice = outcome.invoiceId() == null ? "" : " Invoice " + outcome.invoiceId() + " was raised.";
-			notice(display(tenant) + " moved to " + label(outcome.plan()) + "." + invoice);
-			UI.getCurrent().getPage().reload();
+			confirm(display(tenant) + " moved to " + label(outcome.plan()) + "." + invoice);
 		});
 	}
 
 	private void terminate(TenantDetails tenant) {
-		TerminateTenantDialog.open(tenant, service, request -> {
-			TenantsListView.TenantLifecycleResult result = TenantsListView.terminate(service, request);
-			TenantsListView.show(result);
-			UI.getCurrent().getPage().reload();
-		});
+		TerminateTenantDialog.open(tenant, service,
+				request -> TenantsListView.show(TenantsListView.terminate(service, request)));
 	}
 
 	private void downloadExport(TenantDetails tenant) {

@@ -133,6 +133,14 @@ confirmation dialog - and adds no stylesheet of its own. Each list states in its
 it is showing and what it cannot count, and each irreversible decision runs through the framework's
 confirmation dialog with its action disabled until the decision is complete.
 
+An operator action reports its outcome on the screen it was started from. A success reloads that
+screen so the row and the tabs show the new state, and because a notification belongs to the page it
+was opened on, the confirmation waits in the session and is opened on the screen the reload builds:
+an operator reads "Acme Corporation suspended" on the fresh page instead of never seeing it. A
+refusal writes nothing, so it is shown where the operator is and the screen is left alone; it is
+also logged with its stack trace, because the message is written for an operator and the trace is
+what explains it on the server.
+
 ## Authorization
 
 - Every console call asks `TenantConsoleAuthorizer` first. The default delegates to the platform's
@@ -240,11 +248,6 @@ Every bean backs off when the application declares its own.
   declared names coincided with the default. The harness runs billing with its three scheduled jobs
   off, no payment gateway, no webhook provider and a development `PlanPriceProvider` — none of that
   is a template for a deployment.
-- An operator action opens its confirmation and reloads the screen in the same round trip, so the
-  notification is destroyed before it is shown: what the operator gets is the reloaded screen, not
-  the message. A refusal is unaffected — it is shown without a reload — and is now logged on the
-  server as well, because the message is written for an operator and the stack trace is what
-  explains it.
 - The quotas tab reports what the quota module says at the moment it is opened: usage is served
   from the module's short-lived cache, a quota with no usage provider reads zero, and a shared
   admission ledger can drift until the reconciliation job repairs it. The tab says so in its banner

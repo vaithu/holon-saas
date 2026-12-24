@@ -195,9 +195,11 @@ test.describe('tenants desktop', () => {
       const dialog = page.getByRole('alertdialog');
       await expect(dialog.getByText(/cannot be resumed/)).toBeVisible();
       await dialog.getByRole('button', { name: 'Cancel subscription', exact: true }).click();
-      // The action reloads the screen it was started from, and the confirmation it opened goes with
-      // the page it was opened on: what is asserted is the state the reload shows.
+      // The action reloads the screen it was started from, so the confirmation waits in the session
+      // and is opened on the screen the reload builds: the operator reads the message on the fresh page.
       await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+      await expect(page.getByText(/subscription cancelled/).first()).toBeVisible({ timeout: 30_000 });
+      await shot(page, 'tenants-desktop-subscription-cancelled-notice');
       await page.getByRole('tab', { name: 'Subscription' }).click();
       await expect(page.getByText('CANCELLED', { exact: true }).first()).toBeVisible({ timeout: 30_000 });
       await expect(page.getByRole('button', { name: 'Cancel subscription' }).first()).toBeDisabled();
@@ -236,6 +238,10 @@ test.describe('tenants desktop', () => {
     await confirm.click();
     await expect(dialog).toHaveCount(0, { timeout: 30_000 });
 
+    // The confirmation survives the reload: it is opened on the screen the reload builds.
+    await expect(page.getByText(/moved to/).first()).toBeVisible({ timeout: 30_000 });
+    await shot(page, 'tenants-desktop-plan-changed-notice');
+
     // The subscription carries the new plan, and the registry follows it: billing publishes the plan
     // change and the onboarding module copies it onto the tenant record.
     await page.getByRole('tab', { name: 'Subscription' }).click();
@@ -270,6 +276,34 @@ test.describe('tenants desktop', () => {
     // The wizard is left without terminating anything: this test proves the guard, not the workflow.
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(dialog).toHaveCount(0);
+  });
+
+  test('a row action confirms what it did on the reloaded list', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Aperture Science').first()).toBeVisible({ timeout: 60_000 });
+
+    // Suspend and then activate again, so the tenant is left as the seed has it and both
+    // confirmations are read: the list is reloaded, and the message is opened on the list the
+    // reload builds rather than lost with the page it was asked for on.
+    await (await rowActions(page, 'Aperture Science')).click();
+    await page.getByRole('menuitem', { name: /Suspend/ }).first().click();
+
+    const dialog = page.getByRole('alertdialog');
+    await expect(dialog.getByText(/lose access at once/)).toBeVisible();
+    const confirm = dialog.getByRole('button', { name: 'Suspend', exact: true });
+    await expect(confirm).toBeDisabled();
+    await dialog.getByLabel('Reason').fill('checking the confirmation');
+    await dialog.getByLabel('Reason').press('Tab');
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+
+    await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByText(/Aperture Science suspended/).first()).toBeVisible({ timeout: 30_000 });
+    await shot(page, 'tenants-desktop-row-action-notice');
+
+    await (await rowActions(page, 'Aperture Science')).click();
+    await page.getByRole('menuitem', { name: /Activate/ }).first().click();
+    await expect(page.getByText(/Aperture Science activated/).first()).toBeVisible({ timeout: 30_000 });
   });
 });
 

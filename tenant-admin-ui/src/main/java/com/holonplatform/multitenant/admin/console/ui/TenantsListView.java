@@ -27,6 +27,7 @@ import com.iyensoft.vaadin.flow.components.builders.EntityListBuilder.PhoneRow;
 import com.iyensoft.vaadin.flow.components.builders.PhoneListPresentation;
 import com.iyensoft.vaadin.flow.components.utils.UIUtils;
 import com.iyensoft.vaadin.flow.internal.components.entity.EntityListView;
+import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
@@ -54,6 +55,13 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	static final Map<String, AccentColor> STATUS_TONES = Map.of(TenantStatus.ACTIVE.name(), AccentColor.SUCCESS,
 			TenantStatus.PROVISIONING.name(), AccentColor.INFO, TenantStatus.SUSPENDED.name(), AccentColor.WARNING,
 			TenantStatus.DELETED.name(), AccentColor.ERROR);
+
+	/**
+	 * The confirmation an action left behind, kept in the session across the reload that replaces the
+	 * screen: a notification belongs to the page it was opened on, and the reload would destroy it
+	 * before an operator could read it.
+	 */
+	private static final String PENDING_NOTICE = TenantsListView.class.getName() + ".pendingNotice";
 
 	private final TenantConsoleService service;
 	private final TenantConsoleProperties properties;
@@ -120,6 +128,12 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 				.create("New tenant", TenantProvisioningView.class);
 	}
 
+	@Override
+	protected void onAttach(AttachEvent event) {
+		super.onAttach(event);
+		pendingNotice(event);
+	}
+
 	// ── shared with the detail and the forms ─────────────────────────────────────────────
 
 	/** The name an operator reads: the display name, falling back to the id. */
@@ -170,13 +184,35 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	static void run(String success, Runnable action) {
 		try {
 			action.run();
-			notice(success);
-			UI.getCurrent().getPage().reload();
+			confirm(success);
 		} catch (RuntimeException e) {
 			// Shown and logged: the message is written for the operator, the stack trace is what the
 			// server needs to explain a refusal that only the operator would otherwise see.
 			log.warn("The operator action reported as '{}' failed", success, e);
 			problem(message(e));
+		}
+	}
+
+	/**
+	 * Confirms an action and reloads the screen it was started from. The confirmation is not opened
+	 * here: a notification belongs to the page it was opened on, and the reload that follows would
+	 * destroy it before an operator could read it. It waits in the session instead, and
+	 * {@link #pendingNotice(AttachEvent)} opens it on the screen the reload builds.
+	 */
+	static void confirm(String text) {
+		UI.getCurrent().getSession().setAttribute(PENDING_NOTICE, text);
+		UI.getCurrent().getPage().reload();
+	}
+
+	/**
+	 * Opens the confirmation an earlier action left behind, once: the session holds it only until the
+	 * reloaded screen is attached, so a later reload shows nothing.
+	 */
+	static void pendingNotice(AttachEvent event) {
+		Object pending = event.getUI().getSession().getAttribute(PENDING_NOTICE);
+		if (pending instanceof String text) {
+			event.getUI().getSession().setAttribute(PENDING_NOTICE, null);
+			notice(text);
 		}
 	}
 
@@ -207,11 +243,7 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	}
 
 	private void terminate(TenantDetails tenant) {
-		TerminateTenantDialog.open(tenant, service, request -> {
-			TenantLifecycleResult result = terminate(service, request);
-			show(result);
-			UI.getCurrent().getPage().reload();
-		});
+		TerminateTenantDialog.open(tenant, service, request -> show(terminate(service, request)));
 	}
 
 	/** Carries out a termination and turns its outcome into the sentence an operator reads. */
@@ -233,12 +265,16 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	record TenantLifecycleResult(TenantLifecycleSnapshot snapshot, String message) {
 	}
 
-	/** A termination that produced no snapshot is a refusal; anything else is an outcome to read. */
+	/**
+	 * A termination that produced no snapshot is a refusal: nothing was written, so it is shown where
+	 * the operator is and the screen is left alone. Anything else is an outcome to read, and is
+	 * confirmed on the screen the reload builds.
+	 */
 	static void show(TenantLifecycleResult result) {
 		if (result.snapshot() == null) {
 			problem(result.message());
 		} else {
-			notice(result.message());
+			confirm(result.message());
 		}
 	}
 
