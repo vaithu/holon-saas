@@ -4,9 +4,10 @@ import com.holonplatform.core.beans.BeanIntrospector;
 import com.holonplatform.core.beans.IgnoreMode;
 
 /**
- * Registers a JVM-wide {@code BeanPropertyPostProcessor} (via {@link BeanIntrospector}'s
- * global singleton) that fully excludes any Bean property with <em>neither</em> a backing
- * field <em>nor</em> a write method from Holon's bean property model.
+ * Registers a {@code BeanPropertyPostProcessor} that fully excludes any Bean property with
+ * <em>neither</em> a backing field <em>nor</em> a write method from Holon's bean property model,
+ * on the {@link BeanIntrospector} instance that is current when it is called. The same rule is
+ * also declared as a service, so that every other introspector instance picks it up as well.
  *
  * <h2>Why this is needed</h2>
  * <p>Several {@code holon-saas} entities (e.g. {@link com.holonplatform.multitenant.TenantDetails#isActive()},
@@ -47,8 +48,17 @@ import com.holonplatform.core.beans.IgnoreMode;
  * bean-introspects a shipped entity (e.g. {@code TenantUserDatastoreHelper} calling
  * {@code BeanDatastoreHelper.of(datastore, TenantUser.class)}) must invoke
  * {@link #ensureRegistered()} <em>before</em> that first introspection, because Holon's
- * {@link BeanIntrospector} caches each class's {@code PropertySet} on first use — registering
+ * {@link BeanIntrospector} caches each class's {@code PropertySet} on first use - registering
  * the rule afterwards is too late for an already-cached (un-fixed) entity.
+ *
+ * <h2>Why this call alone is not enough</h2>
+ * <p>Holon keeps one introspector instance per class loader, and a request thread runs with the
+ * servlet container's web application class loader rather than the one the application started
+ * with. Registering the rule here therefore only fixes the instance of the class loader that is
+ * current at registration time, and a read on a request thread keeps failing with
+ * {@code Could not resolve attribute 'active'}. The same rule is consequently also declared as a
+ * {@link java.util.ServiceLoader} service ({@link TenantCoreBeanPropertyPostProcessor}), which is
+ * how Holon itself loads post-processors into every instance it builds.
  */
 public final class TenantCoreBeanPropertyFix {
 
@@ -65,23 +75,9 @@ public final class TenantCoreBeanPropertyFix {
 		if (registered) {
 			return;
 		}
-		BeanIntrospector.get().addBeanPropertyPostProcessor((builder, beanOrNestedClass) -> {
-			if (builder.getField().isEmpty() && builder.getWriteMethod().isEmpty()) {
-				builder.ignoreMode(IgnoreMode.IGNORE_PROPERTY);
-				return builder;
-			}
-			// A field marked @jakarta.persistence.Transient is, by the JPA contract, not persisted.
-			// Holon's own JPA post-processor only downgrades it to IGNORE_INCLUDE_NESTED, which is
-			// a no-op for a scalar property — so the Datastore would still try to read and write it
-			// (e.g. UserInvitation#rawToken, which must never reach the database). Exclude it
-			// outright instead; a property the persistence provider ignores has no business in the
-			// Datastore's property model either.
-			if (builder.getField().isPresent()
-					&& builder.getField().get().isAnnotationPresent(jakarta.persistence.Transient.class)) {
-				builder.ignoreMode(IgnoreMode.IGNORE_PROPERTY);
-			}
-			return builder;
-		});
+		// The rule itself lives in TenantCoreBeanPropertyPostProcessor, which is also declared as a
+		// service so that every introspector instance picks it up - see below.
+		BeanIntrospector.get().addBeanPropertyPostProcessor(new TenantCoreBeanPropertyPostProcessor());
 		registered = true;
 	}
 }
