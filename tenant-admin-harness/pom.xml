@@ -105,10 +105,21 @@
         </dependency>
 
         <!--
+            The quotas behind the console's quotas tab, and with them the tenant users the module
+            counts: its own max_users provider reads TenantUserService. tenant-users brings
+            tenant-permissions, whose role resolver now answers the permission checks the audit
+            module guards itself with.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-quotas</artifactId>
+        </dependency>
+
+        <!--
             Billing is deliberately absent: the console's subscription panel is compiled and unit
-            tested against it, but reading a subscription through the billing module fails in this
-            environment (Holon's bean model still selects Subscription's computed getters, see
-            docs/tenant-admin-ui.md), so the harness does not put a broken tab on screen.
+            tested against it, but the module is not wired into this harness yet - it needs its own
+            tables, seed data and its three scheduled jobs switched off - so the harness does not
+            put a half-configured tab on screen. See docs/tenant-admin-ui.md.
         -->
 
         <!--

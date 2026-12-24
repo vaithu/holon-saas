@@ -35,8 +35,9 @@ public class TenantAdminHarnessApplication implements AppShellConfigurator {
 		// The platform's rule that keeps computed getters (Subscription#isAccessible(),
 		// Invoice#isPaid()) out of Holon's bean property model has to be in place before anything
 		// introspects an entity: Holon caches a class's property set the first time it sees it, and
-		// registering the rule afterwards is too late for that class. Registering it here, before
-		// the context is built, is the earliest point an application has.
+		// registering the rule afterwards is too late for that class. The rule is declared as a
+		// service as well, which is what covers the introspector instances a request thread uses;
+		// calling it here still fixes the one this application starts with.
 		TenantCoreBeanPropertyFix.ensureRegistered();
 	}
 

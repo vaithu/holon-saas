@@ -114,6 +114,43 @@ test.describe('tenants desktop', () => {
     await expect(page.getByRole('link', { name: 'Download the export' })).toBeVisible();
   });
 
+  test('quotas tab reports every quota, including the ones the platform cannot answer', async ({ page }) => {
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Quotas' }).click();
+
+    await expect(page.getByText('What this shows').first()).toBeVisible();
+    // The platform's own user count, next to the fixed development usage of the other keys.
+    await expect(page.getByText('12 of 50 used; 38 left.').first()).toBeVisible();
+    await expect(page.getByText('12480 of 50000 used; 37520 left.').first()).toBeVisible();
+    await expect(page.getByText('7 of 50 used; 43 left.').first()).toBeVisible();
+    // A quota with no usage provider reads zero, and the console says what the platform said.
+    await expect(page.getByText('0 of 25 used; 25 left.').first()).toBeVisible();
+    // A quota with no limit for this tenant's plan is reported as such, not left out.
+    await expect(page.getByText('No limit is configured for the PROFESSIONAL plan.').first()).toBeVisible();
+    await shot(page, 'quotas-desktop');
+  });
+
+  test('a tenant at its limit is reported as at the limit', async ({ page }) => {
+    await open(page, '/tenants/aperture');
+    await expect(page.getByText('admin@aperture.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Quotas' }).click();
+
+    await expect(page.getByText('3 of 3 used; the limit is reached.').first()).toBeVisible();
+    await expect(page.getByText('2 of 2 used; the limit is reached.').first()).toBeVisible();
+    await shot(page, 'quotas-desktop-at-limit');
+  });
+
+  test('a plan with no limit is reported as unlimited', async ({ page }) => {
+    await open(page, '/tenants/globex');
+    await expect(page.getByText('platform@globex.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Quotas' }).click();
+
+    await expect(page.getByText('250000 used; the plan sets no limit.').first()).toBeVisible();
+    await expect(page.getByText('40 used; the plan sets no limit.').first()).toBeVisible();
+    await shot(page, 'quotas-desktop-unlimited');
+  });
+
   test('audit tab narrows the trail with one filter at a time', async ({ page }) => {
     await open(page, '/tenants/hooli');
     await expect(page.getByText('billing@hooli.example').first()).toBeVisible({ timeout: 60_000 });
@@ -235,6 +272,14 @@ test.describe('tenants phone', () => {
     await page.getByRole('tab', { name: 'Audit' }).click();
     await expect(trail(page, 'TENANT_ONBOARDED')).toBeVisible();
     await shot(page, 'tenants-phone-audit');
+  });
+
+  test('quotas tab on a phone', async ({ page }) => {
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Quotas' }).click();
+    await expect(page.getByText('12 of 50 used; 38 left.').first()).toBeVisible();
+    await shot(page, 'quotas-phone');
   });
 
   test('subscription tab on a phone', async ({ page }) => {

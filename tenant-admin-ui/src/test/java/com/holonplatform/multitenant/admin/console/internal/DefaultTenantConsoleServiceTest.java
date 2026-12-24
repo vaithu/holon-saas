@@ -30,6 +30,7 @@ import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
+import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantAttention;
 import com.holonplatform.multitenant.admin.console.TenantRetention;
@@ -930,6 +931,72 @@ class DefaultTenantConsoleServiceTest {
 		}
 	}
 
+	// ── quotas and usage ─────────────────────────────────────────────────────────────────
+
+	@Test
+	void quotas_readWhatTheModuleReportsForTheTenantItIsAskedFor() {
+		RecordingQuota quota = new RecordingQuota();
+		console(operation -> {
+		}, null, null, quota, fixture -> {
+			when(fixture.admin().findById("acme")).thenReturn(Optional.of(
+					tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE)));
+
+			assertThat(fixture.service().quotasSupported()).isTrue();
+			assertThat(fixture.service().quotas("acme")).singleElement()
+					.satisfies(row -> assertThat(row.getState()).isEqualTo(QuotaSummary.State.WITHIN_LIMIT));
+			// The call names the tenant the console was asked about: a quota is evaluated against the
+			// bound tenant's plan, and a usage provider may read that tenant's own schema.
+			assertThat(quota.asked).containsExactly("quotas:acme");
+		});
+	}
+
+	@Test
+	void quotas_areAbsentWhenTheModuleIsMissing() {
+		console(operation -> {
+		}, fixture -> {
+			assertThat(fixture.service().quotasSupported()).isFalse();
+			assertThatThrownBy(() -> fixture.service().quotas("acme")).isInstanceOf(IllegalStateException.class);
+		});
+	}
+
+	@Test
+	void quotas_askTheAuthorizerFirst() {
+		RecordingQuota quota = new RecordingQuota();
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, null, null, quota, fixture -> {
+			assertThatThrownBy(() -> fixture.service().quotas("acme")).isInstanceOf(SecurityException.class);
+			assertThat(quota.asked).isEmpty();
+		});
+	}
+
+	@Test
+	void quotas_refuseATenantThatNoLongerExists() {
+		RecordingQuota quota = new RecordingQuota();
+		console(operation -> {
+		}, null, null, quota, fixture -> {
+			assertThatThrownBy(() -> fixture.service().quotas("ghost")).isInstanceOf(IllegalArgumentException.class);
+			assertThat(quota.asked).isEmpty();
+		});
+	}
+
+	/** A quota module that records what it was asked, so the console's translation can be checked. */
+	private static final class RecordingQuota implements QuotaSupport {
+
+		private final List<String> asked = new ArrayList<>();
+
+		@Override
+		public boolean available() {
+			return true;
+		}
+
+		@Override
+		public List<QuotaSummary> quotas(String tenantId) {
+			asked.add("quotas:" + tenantId);
+			return List.of(QuotaSummary.of("max_users", "Maximum number of active users", 3, 10, false, false));
+		}
+	}
+
 	// ── support ──────────────────────────────────────────────────────────────────────────
 
 	private record Fixture(DefaultTenantConsoleService service, TenantAdminService admin,
@@ -947,6 +1014,11 @@ class DefaultTenantConsoleServiceTest {
 
 	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, BillingSupport billing,
 			Consumer<Fixture> body) {
+		console(authorizer, audit, billing, null, body);
+	}
+
+	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, BillingSupport billing,
+			QuotaSupport quota, Consumer<Fixture> body) {
 		SimpleDriverDataSource dataSource = new SimpleDriverDataSource();
 		dataSource.setDriverClass(org.h2.Driver.class);
 		dataSource.setUrl("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
@@ -975,7 +1047,7 @@ class DefaultTenantConsoleServiceTest {
 					TenantOnboardingService onboarding = mock(TenantOnboardingService.class);
 					TenantOffboardingService offboarding = mock(TenantOffboardingService.class);
 					body.accept(new Fixture(new DefaultTenantConsoleService(entityManager, admin, onboarding, offboarding,
-							new TenantLifecycleProperties(), authorizer, null, null, audit, billing), admin, onboarding,
+							new TenantLifecycleProperties(), authorizer, null, null, audit, billing, quota), admin, onboarding,
 							offboarding));
 				});
 	}

@@ -1,6 +1,10 @@
 package com.holonplatform.multitenant.harness;
 
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantContextTemplate;
@@ -19,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 /**
@@ -26,7 +31,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>The registry is a file-backed database, so the seed only runs when it is empty: an operator
  * flow that suspended or terminated a tenant keeps its result across a dev-loop restart instead of
- * being reset behind the tests' back.
+ * being reset behind the tests' back. The tenant users are seeded the same way, under their own
+ * guard, so a restart never rewrites the counts the quota screens show.
  */
 @Component
 public class HarnessSeedData implements ApplicationRunner {
@@ -35,10 +41,13 @@ public class HarnessSeedData implements ApplicationRunner {
 
 	private final TenantDetailsRepository repository;
 	private final TenantAuditService auditService;
+	private final JdbcTemplate jdbc;
 
-	public HarnessSeedData(TenantDetailsRepository repository, TenantAuditService auditService) {
+	public HarnessSeedData(TenantDetailsRepository repository, TenantAuditService auditService,
+			JdbcTemplate jdbc) {
 		this.repository = repository;
 		this.auditService = auditService;
+		this.jdbc = jdbc;
 	}
 
 	@Override
@@ -48,13 +57,42 @@ public class HarnessSeedData implements ApplicationRunner {
 		TenantContext.callInPlatformScope(() -> {
 			if (repository.count() > 0) {
 				log.info("Tenant registry already holds {} tenants: nothing seeded.", repository.count());
-				return null;
+			} else {
+				repository.saveAll(SEED);
+				SEED.forEach(this::seedAudit);
+				log.info("Seeded {} tenants into the registry.", SEED.size());
 			}
-			repository.saveAll(SEED);
-			SEED.forEach(this::seedAudit);
-			log.info("Seeded {} tenants into the registry.", SEED.size());
+			seedUsers();
 			return null;
 		});
+	}
+
+	/**
+	 * The users the quota module counts, written straight into the table.
+	 *
+	 * <p>They are seeded rather than created through {@code TenantUserService} because the console
+	 * only ever counts them, and the counts have to be the same on every start for the screens to
+	 * assert on: {@code max_users} is answered by the platform's own provider, which reads the
+	 * memberships of the tenant. {@code aperture} is deliberately at its plan's limit.
+	 */
+	private void seedUsers() {
+		Integer existing = jdbc.queryForObject("select count(*) from tenant_users", Integer.class);
+		if (existing != null && existing > 0) {
+			log.info("Tenant users already seeded: {} rows.", existing);
+			return;
+		}
+		SEED_USERS.forEach((tenantId, count) -> {
+			for (int i = 1; i <= count; i++) {
+				jdbc.update("insert into tenant_users (user_id, tenant_id, email, display_name, role, status,"
+						+ " created_at, last_login_at, email_verified, failed_login_attempts, locked_until,"
+						+ " attributes) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tenantId + "-user-" + i, tenantId,
+						"user" + i + "@" + tenantId + ".example", "User " + i,
+						i == 1 ? "OWNER" : i <= 3 ? "ADMIN" : "MEMBER", "ACTIVE",
+						Timestamp.from(CREATED.plus(Duration.ofMinutes(i))), Timestamp.from(LAST_LOGIN), true, 0, null,
+						"{}");
+			}
+		});
+		log.info("Seeded tenant users for {} tenants.", SEED_USERS.size());
 	}
 
 	private static final List<TenantDetails> SEED = List.of(
@@ -121,6 +159,13 @@ public class HarnessSeedData implements ApplicationRunner {
 					TenantLifecycleAttributes.SUSPENDED_AT, "2026-12-20T08:05:00Z"),
 			tenant("wayne", "Wayne Enterprises", TenantPlan.ENTERPRISE, TenantStatus.PROVISIONING, "en-US",
 					"America/New_York", "it@wayne.example", List.of("analytics", "api", "sso")));
+
+	/** How many users each seeded tenant has; every other tenant has none. */
+	private static final Map<String, Integer> SEED_USERS = Map.of("acme", 12, "aperture", 3, "initech", 7, "globex", 40);
+
+	private static final Instant CREATED = Instant.parse("2026-01-15T09:00:00Z");
+
+	private static final Instant LAST_LOGIN = Instant.parse("2026-12-18T08:15:00Z");
 
 	/**
 	 * A short trail for the tenant, written through the audit module so the entries are hashed and

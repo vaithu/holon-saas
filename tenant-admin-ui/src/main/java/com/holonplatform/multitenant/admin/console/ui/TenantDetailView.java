@@ -12,11 +12,13 @@ import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.ton
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
+import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
@@ -33,6 +35,7 @@ import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.DetailList;
 import com.iyensoft.vaadin.flow.components.EntityFormMode;
 import com.iyensoft.vaadin.flow.components.HeroStrip;
+import com.iyensoft.vaadin.flow.components.Highlight.AccentColor;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
 import com.iyensoft.vaadin.flow.components.Panel;
 import com.iyensoft.vaadin.flow.components.builders.DesktopDetailPresentation;
@@ -64,6 +67,14 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 
 	private final TenantConsoleService service;
 	private final TenantConsoleProperties properties;
+
+	/** One state-to-colour declaration for the quota rows; a state with no entry stays neutral. */
+	private static final Map<QuotaSummary.State, AccentColor> QUOTA_TONES = Map.of(
+			QuotaSummary.State.WITHIN_LIMIT, AccentColor.SUCCESS,
+			QuotaSummary.State.AT_LIMIT, AccentColor.WARNING,
+			QuotaSummary.State.UNLIMITED, AccentColor.INFO,
+			QuotaSummary.State.NOT_CONFIGURED, AccentColor.ERROR,
+			QuotaSummary.State.UNREADABLE, AccentColor.ERROR);
 
 	public TenantDetailView(TenantConsoleService service, TenantConsoleProperties properties) {
 		this.service = service;
@@ -136,6 +147,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.tab("Subscription", tenant -> service.planChangeSupported() || service.billingSupported(),
 							this::subscription)
 					.tab("Audit", tenant -> service.auditSupported(), this::audit)
+					.tab("Quotas", tenant -> service.quotasSupported(), this::quotas)
 						.tab("Features", TenantDetailView::features)
 						.tab("Attributes", TenantDetailView::attributes)
 						.on(PhoneDetailPresentation.<TenantDetails>builder()
@@ -352,6 +364,64 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 
 	private Component audit(TenantDetails tenant) {
 		return TenantAuditPanel.of(service, tenant, properties.getAuditPageSize());
+	}
+
+	/**
+	 * What the tenant uses against the limits its plan sets, one row per registered quota.
+	 *
+	 * <p>Read-only: the limits come from the plan and the usage from the providers the application
+	 * registered, so there is nothing here for an operator to change. A quota the platform could
+	 * not evaluate is a row that says so, next to the ones that are fine.
+	 */
+	private Component quotas(TenantDetails tenant) {
+		List<QuotaSummary> rows;
+		try {
+			rows = service.quotas(tenant.getTenantId());
+		} catch (RuntimeException e) {
+			problem(TenantsListView.message(e));
+			return Components.keyValueList().addItem("Quotas", "They could not be read");
+		}
+
+		KeyValueList list = Components.keyValueList();
+		if (rows.isEmpty()) {
+			list.addItem("No quotas", "This application registered none");
+		}
+		for (QuotaSummary row : rows) {
+			// The sentence and the state side by side, wrapping rather than scrolling: this block has
+			// to read on a phone as well.
+			list.addItem(row.getLabel(), Components.layout(Components.span().text(row.getDetail()).build(),
+					Components.statusBadge(quotaLabel(row.state()), QUOTA_TONES.get(row.state())))
+					.horizontal().spacing().wrap().build());
+		}
+
+		Panel panel = Components.detailPanel("Quotas")
+				.details(Components.span().text(rows.size() + (rows.size() == 1 ? " quota" : " quotas")).build())
+				.content(list)
+				.build();
+
+		return Components.layout(quotaNotice(), panel).vertical().spacing().fullWidth().build();
+	}
+
+	/** What this tab cannot show, said on the tab. */
+	private static Component quotaNotice() {
+		return Components.alert(Alert.Variant.INFO)
+				.icon(LucideIcon.INFO.create())
+				.title("What this shows")
+				.description("The usage each quota reported just now, against the limit the tenant's plan sets. "
+						+ "It is served from a short-lived cache, a quota with no usage provider reads zero, "
+						+ "and a shared ledger can drift until the reconciliation job repairs it.")
+				.build();
+	}
+
+	/** The state as an operator reads it; an enum name would show its underscores. */
+	private static String quotaLabel(QuotaSummary.State state) {
+		return switch (state) {
+			case WITHIN_LIMIT -> "Within limit";
+			case AT_LIMIT -> "At limit";
+			case UNLIMITED -> "Unlimited";
+			case NOT_CONFIGURED -> "Not configured";
+			case UNREADABLE -> "Unreadable";
+		};
 	}
 
 	/**

@@ -11,7 +11,7 @@ authentication — and nothing is registered until the application names its lay
 |---|---|
 | Artifact | `com.holon-platform.multi-tenancy:holon-multi-tenant-admin-ui` (version managed by the BOM) |
 | UI framework | `holon-vaadin-flow` / `iyen-core` screen builders (`entityList`, `entityDetail`, `entityForm`) |
-| Depends on | `tenant-core`, `tenant-admin`, `tenant-onboarding`; **optional**: `tenant-billing`, `tenant-audit` (+ `tenant-permissions`) |
+| Depends on | `tenant-core`, `tenant-admin`, `tenant-onboarding`; **optional**: `tenant-billing`, `tenant-audit` (+ `tenant-permissions`), `tenant-quotas` (+ `tenant-users`) |
 
 ## Adding it to an application
 
@@ -64,7 +64,7 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Screen | What it offers |
 |---|---|
 | List | Every tenant in display-name order, status and plan chips, search by name or id, per-row suspend / activate / terminate, "New tenant" |
-| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), audit with action and severity filters (with audit), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
+| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), audit with action and severity filters (with audit), quotas (with the quota module), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
 | New tenant | The six fields `TenantOnboardingService.onboard` takes; a duplicate id or a provisioning failure comes back as a save error |
 | Edit tenant | The registry fields an operator may correct (name, locale, time zone, theme). The plan and the status are refused here: they are lifecycle state |
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
@@ -89,6 +89,20 @@ It needs only `TenantBillingService`, so an application that keeps plan changes 
 the platform's `SystemPermissionContext` — the billing writes are guarded by a tenant-bound
 permission an operator does not have — and is not offered for a subscription that is already
 cancelled or expired, because those states are terminal.
+
+The quotas tab shows what each registered quota reports for the tenant right now, against the limit
+its plan sets. It is **read-only** and lives on the detail screen rather than in a screen of its own:
+usage is a property of one tenant, and a separate screen would only repeat the tenant list. The
+adapter reads one definition at a time instead of calling the module's `getAllQuotas`, which answers
+every definition in one call and fails as a whole when a single one has no limit for the tenant's
+plan - one misconfigured quota would otherwise turn into an empty screen. A quota the platform
+cannot answer is a row that says so: `Not configured` when the plan has no limit for it, `Unreadable`
+when a usage provider fails. The state follows the platform's own verdict (`exceeded` means usage
+reached the limit); there is no invented "near limit" warning, and the tab adds no history - usage
+over time needs the billing module. Reading a quota runs in the platform's `SystemPermissionContext`,
+because a usage provider may read tenant data through a permission-guarded service (the module's own
+`max_users` provider counts through `TenantUserService`) and an operator holds no tenant-bound
+permission; the console has authorized the operator through its own authorizer first.
 
 The operations screen (`<base>/attention`) is the answer to "what should I look at?". It is an
 `entityList` over a projection of the registry row (`TenantAttention`), so the screen knows nothing
@@ -210,13 +224,20 @@ Every bean backs off when the application declares its own.
   money, so an unpriceable change cannot be confirmed.
 - The list is not sortable: that is deliberate, see above. The audit trail filters by action or by
   severity, never by both, because the audit module answers one at a time.
-- The subscription tab is compiled and unit tested, but it could not be exercised in the development
-  harness: reading a subscription through `tenant-billing` fails there with
-  `UnknownPathException: Could not resolve attribute 'accessible' of Subscription` — Holon's bean
-  model still selects the entity's computed getters (`isTrialing()`, `isAccessible()`) even though
-  `SubscriptionDatastoreHelper` registers the platform's `TenantCoreBeanPropertyFix` first. That is
-  a platform defect in the billing module, not a console one; until it is fixed the harness leaves
-  billing off its classpath and the subscription e2e tests are gated behind `HARNESS_BILLING=1`.
+- The subscription tab is compiled and unit tested, but it has not been exercised in the development
+  harness yet. Reading a subscription through `tenant-billing` used to fail with
+  `UnknownPathException: Could not resolve attribute 'accessible' of Subscription`: Holon keeps one
+  bean introspector per class loader, and the platform's rule that keeps computed getters
+  (`isTrialing()`, `isAccessible()`) out of the bean model was registered only on the introspector
+  of the class loader the application starts with, so a request thread — which runs with the servlet
+  container's class loader — still selected them. That is fixed in `tenant-core`, where the rule is
+  now declared as a `ServiceLoader` service, but the harness still leaves billing off its classpath
+  and the subscription e2e tests stay gated behind `HARNESS_BILLING=1` until the module is wired in
+  and verified there.
+- The quotas tab reports what the quota module says at the moment it is opened: usage is served
+  from the module's short-lived cache, a quota with no usage provider reads zero, and a shared
+  admission ledger can drift until the reconciliation job repairs it. The tab says so in its banner
+  rather than presenting the numbers as exact.
 - The sign-in form's identifier field is the framework's email field, so an operator account is
   identified by an email address. A deep link into the console lands on the console list after
   signing in, not on the record that was asked for.

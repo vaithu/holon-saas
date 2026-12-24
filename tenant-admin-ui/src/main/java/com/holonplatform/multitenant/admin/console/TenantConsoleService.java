@@ -137,6 +137,28 @@ public interface TenantConsoleService {
 		throw new IllegalStateException("This tenant console service does not implement the retention list");
 	}
 
+	// ── quotas and usage (only when tenant-quotas is present) ───────────────────────────
+
+	/** Whether the console can read a tenant's quotas at all. */
+	default boolean quotasSupported() {
+		return false;
+	}
+
+	/**
+	 * Every quota registered for the tenant, in key order, each with the usage the platform
+	 * reported and how it compares with the limit.
+	 *
+	 * <p>A quota the platform cannot evaluate is reported as such rather than left out: an
+	 * operator has to see the quota that is misconfigured next to the ones that are fine.
+	 *
+	 * @throws IllegalStateException when the console cannot read quotas
+	 * @throws IllegalArgumentException when the tenant does not exist
+	 */
+	default List<QuotaSummary> quotas(String tenantId) {
+		throw new IllegalStateException(
+				"The tenant console cannot read quotas: the quota module is not available");
+	}
+
 	// ── provisioning and registry edits ──────────────────────────────────────────────────
 
 	/**

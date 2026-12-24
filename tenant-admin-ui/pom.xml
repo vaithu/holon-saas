@@ -78,6 +78,17 @@
         </dependency>
 
         <!--
+            Optional: the quotas tab needs the quota module. Its checks are evaluated against the
+            tenant bound to the context, and the classes that touch quotas live behind a
+            @ConditionalOnClass auto-configuration so the console itself never loads them.
+        -->
+        <dependency>
+            <groupId>com.holon-platform.multi-tenancy</groupId>
+            <artifactId>holon-multi-tenant-quotas</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!--
             Optional: the operator sign-in (holon.tenant.console.sign-in-enabled). It is off unless
             the application asks for it, and everything that touches Spring Security lives behind a
             @ConditionalOnClass auto-configuration, so the console itself never loads these types.

@@ -27,6 +27,7 @@ import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
+import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantAttention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
@@ -122,12 +123,14 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	private final AuditSupport audit;
 	/** Null when billing is absent. */
 	private final BillingSupport billing;
+	/** Null when the quota module is absent. */
+	private final QuotaSupport quota;
 
 	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
 			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
 			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
 			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
-			BillingSupport billing) {
+			BillingSupport billing, QuotaSupport quota) {
 		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
 		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
 		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
@@ -139,6 +142,7 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		this.planChange = planChange;
 		this.audit = audit;
 		this.billing = billing;
+		this.quota = quota;
 	}
 
 	// ── reading the registry ─────────────────────────────────────────────────────────────
@@ -590,6 +594,28 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		TenantDetails tenant = adminService.findById(tenantId)
 				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
 		return TenantContextTemplate.call(tenant, () -> planChange.change(tenantId, newPlan));
+	}
+
+	// ── quotas and usage ─────────────────────────────────────────────────────────────────
+
+	@Override
+	public boolean quotasSupported() {
+		return quota != null && quota.available();
+	}
+
+	@Override
+	public List<QuotaSummary> quotas(String tenantId) {
+		// Reading what a tenant uses is reading the tenant: there is no separate permission, so an
+		// authorizer that answers the console's read operation keeps working unchanged.
+		authorizer.authorize(READ);
+		if (!quotasSupported()) {
+			throw new IllegalStateException(
+					"The tenant console cannot read quotas: the quota module is not available");
+		}
+		// Bound to the tenant, not to platform scope: a quota is evaluated against the bound
+		// tenant's plan and a usage provider may read the tenant's own schema.
+		return inTenant(tenantId, quota::quotas)
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
 	}
 
 	// ── audit trail ──────────────────────────────────────────────────────────────────────
