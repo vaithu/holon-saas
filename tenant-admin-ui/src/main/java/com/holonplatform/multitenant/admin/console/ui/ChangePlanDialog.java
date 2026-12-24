@@ -14,11 +14,11 @@ import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
 import com.holonplatform.multitenant.admin.console.TenantConsoleService;
 import com.holonplatform.vaadin.flow.components.SingleSelect;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.AlertDialog;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
 import com.iyensoft.vaadin.flow.components.utils.UIUtils;
-import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.data.provider.ListDataProvider;
 
 /**
@@ -50,7 +50,7 @@ final class ChangePlanDialog {
 				.title("Change plan of " + display(tenant))
 				.description("The new plan applies at once, and the features the new plan does not include are "
 						+ "withdrawn from the tenant.")
-				.headerIcon(VaadinIcon.EXCHANGE.create())
+				.headerIcon(LucideIcon.ARROW_LEFT_RIGHT.create())
 				.size(AlertDialog.Size.LG)
 				.footerBackground(true)
 				.fullScreenOnMobile(true)

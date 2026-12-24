@@ -6,10 +6,10 @@ import java.util.function.Consumer;
 
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.vaadin.flow.components.Input;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.Alert;
 import com.iyensoft.vaadin.flow.components.AlertDialog;
 import com.iyensoft.vaadin.flow.components.Components;
-import com.vaadin.flow.component.icon.VaadinIcon;
 
 /**
  * The two suspensions an operator can ask for, each with the reason the platform records.
@@ -52,7 +52,7 @@ final class SuspendTenantDialog {
 		AlertDialog dialog = Components.alertDialog()
 				.title(title)
 				.description(explanation)
-				.headerIcon(VaadinIcon.WARNING.create(), variant)
+				.headerIcon(LucideIcon.TRIANGLE_ALERT.create(), variant)
 				.variant(variant)
 				.bodyContent(reason.getComponent())
 				.cancelText("Cancel")

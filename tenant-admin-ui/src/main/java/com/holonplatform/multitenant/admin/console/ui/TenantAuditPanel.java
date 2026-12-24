@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.admin.console.TenantConsoleService;
 import com.holonplatform.vaadin.flow.components.SingleSelect;
 import com.holonplatform.vaadin.flow.components.support.ColSpan;
 import com.holonplatform.vaadin.flow.components.support.ViewMode;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.Alert;
 import com.iyensoft.vaadin.flow.components.Chip;
 import com.iyensoft.vaadin.flow.components.ChipGroup;
@@ -19,7 +20,6 @@ import com.iyensoft.vaadin.flow.components.Panel;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.Span;
-import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.data.provider.ListDataProvider;
 import com.vaadin.flow.server.streams.DownloadHandler;
 
@@ -55,12 +55,12 @@ final class TenantAuditPanel {
 		// The chain is a state an operator reads, not a table: one alert, replaced in place when the
 		// chain is verified, with the action that verifies it in the panel header.
 		Alert chain = Components.alert(Alert.Variant.INFO)
-				.icon(VaadinIcon.SHIELD.create())
+				.icon(LucideIcon.SHIELD.create())
 				.title("Not verified yet")
 				.description("Verify the chain to confirm that no entry of this trail was altered.")
 				.build();
 		Panel chainPanel = Components.detailPanel("Tamper-evidence chain")
-				.actions(Components.button().text("Verify chain").icon(VaadinIcon.CHECK_CIRCLE)
+				.actions(Components.button().text("Verify chain").icon(LucideIcon.CHECK_CIRCLE)
 						.withClickListener(event -> verify(service, tenantId, chain)).build())
 				.content(chain)
 				.build();
@@ -87,7 +87,7 @@ final class TenantAuditPanel {
 				.<TenantDetails, AuditEntrySummary>detailList("Audit trail", AuditEntrySummary.class,
 						item -> load(service, item.getTenantId(), filter, pageSize))
 				.details(note)
-				.actions(Components.button().text("Export…").icon(VaadinIcon.DOWNLOAD)
+				.actions(Components.button().text("Export…").icon(LucideIcon.DOWNLOAD)
 						.withClickListener(event -> export(service, tenantId)).build())
 				.column(AuditEntrySummary::createdAt, "When")
 				.column(AuditEntrySummary::action, "Action")
@@ -201,7 +201,7 @@ final class TenantAuditPanel {
 			return;
 		}
 		chain.setVariant(result.valid() ? Alert.Variant.SUCCESS : Alert.Variant.DESTRUCTIVE);
-		chain.setIcon((result.valid() ? VaadinIcon.CHECK_CIRCLE : VaadinIcon.WARNING).create());
+		chain.setIcon((result.valid() ? LucideIcon.CHECK_CIRCLE : LucideIcon.TRIANGLE_ALERT).create());
 		chain.setTitle(result.valid() ? "The chain is valid" : "The chain is not valid");
 		chain.setDescription(result.valid()
 				? scanned(result) + " The chain starts at " + TenantsListView.text(result.chainStartPreviousHash()) + "."

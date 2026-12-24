@@ -26,6 +26,7 @@ import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.AccessPolicy;
 import com.iyensoft.vaadin.flow.components.Alert;
 import com.iyensoft.vaadin.flow.components.Components;
@@ -45,7 +46,6 @@ import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.Span;
-import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.server.streams.DownloadHandler;
@@ -139,11 +139,11 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.tab("Features", TenantDetailView::features)
 						.tab("Attributes", TenantDetailView::attributes)
 						.on(PhoneDetailPresentation.<TenantDetails>builder()
-								.tile(VaadinIcon.PAUSE, "Suspend", tenant -> tenant.getStatus() == TenantStatus.ACTIVE,
+								.tile(LucideIcon.PAUSE, "Suspend", tenant -> tenant.getStatus() == TenantStatus.ACTIVE,
 										this::suspend)
-								.tile(VaadinIcon.PLAY, "Activate",
+								.tile(LucideIcon.PLAY, "Activate",
 										tenant -> tenant.getStatus() == TenantStatus.SUSPENDED, this::activate)
-								.tile(VaadinIcon.EXCHANGE, "Change plan",
+								.tile(LucideIcon.ARROW_LEFT_RIGHT, "Change plan",
 										tenant -> service.planChangeSupported()
 												&& tenant.getStatus() != TenantStatus.DELETED,
 										this::changePlan)
@@ -151,22 +151,22 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.on(DesktopDetailPresentation.<TenantDetails>builder().build()))
 				.editFormDefinition(new TenantEditView(service).defineShared())
 				.editFormMode(EntityFormMode.SHEET)
-				.action(ActionType.PRIMARY, "Activate", VaadinIcon.PLAY,
+				.action(ActionType.PRIMARY, "Activate", LucideIcon.PLAY,
 						tenant -> tenant.getStatus() == TenantStatus.SUSPENDED, this::activate)
-				.action("Suspend", VaadinIcon.PAUSE, tenant -> tenant.getStatus() == TenantStatus.ACTIVE,
+				.action("Suspend", LucideIcon.PAUSE, tenant -> tenant.getStatus() == TenantStatus.ACTIVE,
 						this::suspend)
-				.action("Resume provisioning", VaadinIcon.REFRESH,
+				.action("Resume provisioning", LucideIcon.REFRESH_CW,
 						tenant -> tenant.getStatus() == TenantStatus.PROVISIONING, this::resumeProvisioning)
-				.action("Change plan", VaadinIcon.EXCHANGE,
+				.action("Change plan", LucideIcon.ARROW_LEFT_RIGHT,
 						tenant -> service.planChangeSupported() && tenant.getStatus() != TenantStatus.DELETED,
 						this::changePlan)
-				.action(ActionType.MENU, "Begin offboarding", VaadinIcon.STOP, this::canBeginOffboarding,
+				.action(ActionType.MENU, "Begin offboarding", LucideIcon.CIRCLE_STOP, this::canBeginOffboarding,
 						this::beginOffboarding)
-				.action(ActionType.MENU, "Resume termination", VaadinIcon.PLAY_CIRCLE,
+				.action(ActionType.MENU, "Resume termination", LucideIcon.CIRCLE_PLAY,
 						this::isTerminating, this::resumeTermination)
-				.action(ActionType.MENU, "Download export", VaadinIcon.DOWNLOAD, this::hasExport,
+				.action(ActionType.MENU, "Download export", LucideIcon.DOWNLOAD, this::hasExport,
 						this::downloadExport)
-				.action(ActionType.DESTRUCTIVE_MENU, "Terminate…", VaadinIcon.TRASH, this::canTerminate,
+				.action(ActionType.DESTRUCTIVE_MENU, "Terminate…", LucideIcon.TRASH, this::canTerminate,
 						this::terminate);
 	}
 
@@ -378,7 +378,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		// The action belongs to the facts it changes, so it sits in their panel header - disabled
 		// rather than absent when the platform would refuse it.
 		Panel panel = Components.detailPanel("Subscription")
-				.actions(Components.button().text("Cancel subscription").icon(VaadinIcon.CLOSE_CIRCLE)
+				.actions(Components.button().text("Cancel subscription").icon(LucideIcon.CIRCLE_X)
 						.error()
 						.enabled(subscription.isPresent() && cancellable(subscription.get()))
 						.withClickListener(event -> confirmCancel(tenant)).build())
@@ -431,7 +431,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 				.title("Cancel the subscription of " + display(tenant) + "?")
 				.description("The tenant keeps access until the end of the period it has paid for. A cancelled "
 						+ "subscription cannot be resumed: a new one has to be created.")
-				.headerIcon(VaadinIcon.WARNING.create(), Alert.Variant.DESTRUCTIVE)
+				.headerIcon(LucideIcon.TRIANGLE_ALERT.create(), Alert.Variant.DESTRUCTIVE)
 				.variant(Alert.Variant.DESTRUCTIVE)
 				.cancelText("Keep it")
 				.confirmText("Cancel subscription")

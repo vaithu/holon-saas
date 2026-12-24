@@ -15,6 +15,7 @@ import com.holonplatform.multitenant.admin.console.TenantConsoleService;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.AccessPolicy;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.Highlight.AccentColor;
@@ -30,7 +31,6 @@ import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
 import com.vaadin.flow.component.grid.Grid;
-import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.data.renderer.ComponentRenderer;
 import com.vaadin.flow.router.PageTitle;
 
@@ -107,11 +107,11 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 								label(tenant.getStatus()), tone(tenant)))
 						.build())
 				.idOf(TenantDetails::getTenantId)
-				.rowAction(VaadinIcon.PAUSE, "Suspend", tenant -> tenant.getStatus() == TenantStatus.ACTIVE,
+				.rowAction(LucideIcon.PAUSE, "Suspend", tenant -> tenant.getStatus() == TenantStatus.ACTIVE,
 						this::suspend)
-				.rowAction(VaadinIcon.PLAY, "Activate", tenant -> tenant.getStatus() == TenantStatus.SUSPENDED,
+				.rowAction(LucideIcon.PLAY, "Activate", tenant -> tenant.getStatus() == TenantStatus.SUSPENDED,
 						this::activate)
-				.destructiveRowAction(VaadinIcon.TRASH, "Terminate…",
+				.destructiveRowAction(LucideIcon.TRASH, "Terminate…",
 						tenant -> tenant.getStatus() != TenantStatus.DELETED, this::terminate)
 				.create("New tenant", TenantProvisioningView.class);
 	}

@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.harness.ui;
 
 import com.holonplatform.multitenant.admin.console.ui.TenantsListView;
 import com.holonplatform.multitenant.harness.ui.views.OverviewView;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.SideNavModel;
 import com.iyensoft.vaadin.flow.enums.MaterialAppBarVariant;
@@ -10,7 +11,6 @@ import com.vaadin.flow.component.applayout.AppLayout;
 import com.vaadin.flow.component.applayout.DrawerToggle;
 import com.vaadin.flow.component.avatar.Avatar;
 import com.vaadin.flow.component.html.Span;
-import com.vaadin.flow.component.icon.VaadinIcon;
 
 /**
  * The application shell: the layout every console screen is routed into.
@@ -28,7 +28,7 @@ public final class HarnessLayout extends AppLayout {
 	 * model resolves its URLs through {@code RouteConfiguration}.
 	 */
 	private static final SideNavModel MENU = SideNavModel.builder()
-			.item("Overview", OverviewView.class, VaadinIcon.HOME)
+			.item("Overview", OverviewView.class, LucideIcon.HOME)
 			// The console's views carry no @Route: the module registers them at service init under the
 			// prefix the application configured, so the entry names that prefix. A class-based entry
 			// would be resolved while this class initialises, before any route is registered.
@@ -60,10 +60,10 @@ public final class HarnessLayout extends AppLayout {
 		setPrimarySection(AppLayout.Section.DRAWER);
 		// On phones the bottom tab bar replaces the app bar in this navbar (hidden on desktop).
 		var tabBar = Components.bottomTabBar()
-				.exactTab(VaadinIcon.HOME, "Overview", OverviewView.class)
+				.exactTab(LucideIcon.HOME, "Overview", OverviewView.class)
 				// Not exact: the tenant detail and the tenant forms belong to this tab too. The link
 				// resolves the view's route when it renders, by which time the module has registered it.
-				.tab(VaadinIcon.USERS, "Tenants", TenantsListView.class);
+				.tab(LucideIcon.USERS, "Tenants", TenantsListView.class);
 		addToNavbar(true, appBar, tabBar);
 		addToDrawer(nav);
 	}

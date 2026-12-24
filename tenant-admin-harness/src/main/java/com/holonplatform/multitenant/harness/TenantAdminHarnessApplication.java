@@ -24,8 +24,10 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 @StyleSheet(Aura.STYLESHEET)
 @StyleSheet("context://vaadin-shell-theme.css")
 // The shell theme derives its palette from a brand file; without one every --brand-* token is
-// undefined and primary buttons render white on transparent. The enterprise brand is the console's.
-@StyleSheet("context://brand-aura-enterprise.css")
+// undefined and primary buttons render white on transparent. Acme is the framework's own business
+// brand: a cool grey canvas, hairlines, one blue accent and compact type, which is what an operator
+// console wants. (The enterprise brand the harness used before was removed from the framework.)
+@StyleSheet("context://brand-aura-acme.css")
 @StyleSheet("context://app-shell.css")
 public class TenantAdminHarnessApplication implements AppShellConfigurator {
 

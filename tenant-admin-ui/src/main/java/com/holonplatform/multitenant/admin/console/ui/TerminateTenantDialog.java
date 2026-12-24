@@ -14,11 +14,11 @@ import com.holonplatform.multitenant.lifecycle.DataDisposition;
 import com.holonplatform.multitenant.lifecycle.ExportFormat;
 import com.holonplatform.vaadin.flow.components.Input;
 import com.holonplatform.vaadin.flow.components.SingleSelect;
+import com.holonplatform.vaadin.flow.util.LucideIcon;
 import com.iyensoft.vaadin.flow.components.Alert;
 import com.iyensoft.vaadin.flow.components.AlertDialog;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.vaadin.flow.component.Component;
-import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.data.provider.ListDataProvider;
 
 /**
@@ -79,7 +79,7 @@ final class TerminateTenantDialog {
 				.description("Termination cannot be undone: the tenant is tombstoned and its id can never be "
 						+ "used again. Its data is exported first; once the retention window has passed, the "
 						+ "data is deleted or anonymised as chosen below.")
-				.headerIcon(VaadinIcon.WARNING.create(), Alert.Variant.DESTRUCTIVE)
+				.headerIcon(LucideIcon.TRIANGLE_ALERT.create(), Alert.Variant.DESTRUCTIVE)
 				.variant(Alert.Variant.DESTRUCTIVE)
 				.size(AlertDialog.Size.XL)
 				.footerBackground(true)
@@ -116,7 +116,7 @@ final class TerminateTenantDialog {
 			return fields;
 		}
 		Component handOff = Components.alert(Alert.Variant.INFO)
-				.icon(VaadinIcon.INFO_CIRCLE.create())
+				.icon(LucideIcon.INFO.create())
 				.title("The export stays on the server")
 				.description("It is written to " + defaults.exportDirectory() + ". This application has no download "
 						+ "hand-off, so it has to be collected there.")
