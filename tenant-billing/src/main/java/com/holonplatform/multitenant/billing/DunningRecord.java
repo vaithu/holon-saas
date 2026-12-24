@@ -26,7 +26,12 @@ import java.util.Objects;
  * the next retry time, while {@link DunningState#GRACE} it equals {@code graceEndsAt}. Keeping a
  * single non-null timestamp avoids nullable-column CAS updates in the datastore helper.
  */
-@Entity(name = "billingdunningrecord")
+// The entity name is the one Holon's bean datastore derives from the class (the simple name,
+// lower-cased). A custom name is not honoured on that path: every BeanDatastoreHelper query on
+// this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
+// knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
+// is what keeps it out of a consuming application's way.
+@Entity(name = "dunningrecord")
 @Table(name = "tenant_billing_dunning", indexes = {
         @Index(name = "idx_tenant_billing_dunning_state", columnList = "STATE, NEXT_ACTION_AT")
 })

@@ -18,7 +18,12 @@ import java.util.Objects;
  * the sequence gap-free. An application that needs platform-wide numbering supplies its own
  * {@code InvoiceNumberGenerator} bean.
  */
-@Entity(name = "billinginvoicesequence")
+// The entity name is the one Holon's bean datastore derives from the class (the simple name,
+// lower-cased). A custom name is not honoured on that path: every BeanDatastoreHelper query on
+// this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
+// knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
+// is what keeps it out of a consuming application's way.
+@Entity(name = "invoicenumbersequence")
 @Table(name = "tenant_billing_invoice_sequence")
 public class InvoiceNumberSequence {
 

@@ -22,7 +22,12 @@ import java.util.Objects;
  * every bean property in one query and an empty collection join table silently drops the parent
  * row.
  */
-@Entity(name = "billinginvoicelineitem")
+// The entity name is the one Holon's bean datastore derives from the class (the simple name,
+// lower-cased). A custom name is not honoured on that path: every BeanDatastoreHelper query on
+// this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
+// knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
+// is what keeps it out of a consuming application's way.
+@Entity(name = "invoicelineitem")
 @Table(name = "tenant_billing_invoice_line_item", indexes = {
         @Index(name = "idx_tenant_billing_line_item_invoice", columnList = "INVOICE_ID"),
         @Index(name = "idx_tenant_billing_line_item_tenant", columnList = "TENANT_ID")

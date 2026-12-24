@@ -25,7 +25,12 @@ import java.util.UUID;
  * JPA and for Holon's reflective {@code JpaSave}; every persistent field has JavaBean getters and
  * setters for Holon's bean introspection.
  */
-@Entity(name = "billingusagerecord")
+// The entity name is the one Holon's bean datastore derives from the class (the simple name,
+// lower-cased). A custom name is not honoured on that path: every BeanDatastoreHelper query on
+// this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
+// knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
+// is what keeps it out of a consuming application's way.
+@Entity(name = "usagerecord")
 @Table(name = "tenant_billing_usage_record", indexes = {
         @Index(name = "idx_tenant_billing_usage_tenant", columnList = "TENANT_ID"),
         @Index(name = "idx_tenant_billing_usage_period", columnList = "TENANT_ID, STATUS, OCCURRED_AT"),

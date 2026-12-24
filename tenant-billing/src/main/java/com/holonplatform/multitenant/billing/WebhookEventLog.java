@@ -23,7 +23,12 @@ import java.util.Objects;
  * {@code occurredAt} so an out-of-order delivery can be recognised and recorded as
  * {@link WebhookEventStatus#IGNORED_STALE} instead of reverting newer state.
  */
-@Entity(name = "billingwebhookevent")
+// The entity name is the one Holon's bean datastore derives from the class (the simple name,
+// lower-cased). A custom name is not honoured on that path: every BeanDatastoreHelper query on
+// this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
+// knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
+// is what keeps it out of a consuming application's way.
+@Entity(name = "webhookeventlog")
 @Table(name = "tenant_billing_webhook_event", indexes = {
         @Index(name = "uq_tenant_billing_webhook_event", columnList = "PROVIDER_ID, EVENT_ID", unique = true),
         @Index(name = "idx_tenant_billing_webhook_tenant", columnList = "TENANT_ID, RESOURCE_ID, OCCURRED_AT")
