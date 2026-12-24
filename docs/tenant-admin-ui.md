@@ -72,10 +72,12 @@ a closed set of filters (the status and plan chips) and refuses anything else, a
 `QuerySort` cannot be read back — a sort that was ignored would be a list that lies about its order.
 
 The audit tab narrows the trail by **action or by severity, one at a time**: that is what the audit
-module can answer, and it counts a severity but not an action. Choosing one filter clears the other,
-the service refuses a combination rather than answering it from a page whose size nobody knows, and
-an action filter says so instead of showing a total it cannot compute. The names in the two filters
-come from the audit module itself, so the screen never carries a copy of its enums.
+module can answer, and it counts a severity but not an action. Severity is a short closed set, so it
+is a chip row; an action is one of thirty-two, so it stays a select. Choosing one filter puts the
+other control back to "all", the service refuses a combination rather than answering it from a page
+whose size nobody knows, and the trail panel's header says "cannot be counted" instead of showing a
+total it cannot compute. The names in the two filters come from the audit module itself, so the
+screen never carries a copy of its enums.
 
 The subscription tab shows the subscription, one bounded page of its invoices, and the cancellation.
 It needs only `TenantBillingService`, so an application that keeps plan changes to tenant admins
@@ -83,6 +85,12 @@ It needs only `TenantBillingService`, so an application that keeps plan changes 
 the platform's `SystemPermissionContext` — the billing writes are guarded by a tenant-bound
 permission an operator does not have — and is not offered for a subscription that is already
 cancelled or expired, because those states are terminal.
+
+Every view is composed from the UI framework's own components and shipped CSS - detail panels with
+header details and actions, key-value lists, chip groups, input builders, alerts and the
+confirmation dialog - and adds no stylesheet of its own. Each list states in its panel header what
+it is showing and what it cannot count, and each irreversible decision runs through the framework's
+confirmation dialog with its action disabled until the decision is complete.
 
 ## Authorization
 

@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.admin.console.ui;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.display;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.function.Consumer;
 
 import com.holonplatform.multitenant.TenantDetails;
@@ -11,14 +12,14 @@ import com.holonplatform.multitenant.admin.console.TenantConsoleService;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
 import com.holonplatform.multitenant.lifecycle.DataDisposition;
 import com.holonplatform.multitenant.lifecycle.ExportFormat;
-import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.component.button.ButtonVariant;
-import com.vaadin.flow.component.dialog.Dialog;
-import com.vaadin.flow.component.html.Paragraph;
-import com.vaadin.flow.component.select.Select;
-import com.vaadin.flow.component.textfield.IntegerField;
-import com.vaadin.flow.component.textfield.TextArea;
-import com.vaadin.flow.component.textfield.TextField;
+import com.holonplatform.vaadin.flow.components.Input;
+import com.holonplatform.vaadin.flow.components.SingleSelect;
+import com.iyensoft.vaadin.flow.components.Alert;
+import com.iyensoft.vaadin.flow.components.AlertDialog;
+import com.iyensoft.vaadin.flow.components.Components;
+import com.vaadin.flow.component.Component;
+import com.vaadin.flow.component.icon.VaadinIcon;
+import com.vaadin.flow.data.provider.ListDataProvider;
 
 /**
  * Termination, as a decision an operator has to make deliberately.
@@ -40,57 +41,86 @@ final class TerminateTenantDialog {
 	static void open(TenantDetails tenant, TenantConsoleService service, Consumer<TenantOffboardingRequest> onConfirm) {
 		LifecycleDefaults defaults = service.lifecycleDefaults();
 
-		Dialog dialog = new Dialog();
-		dialog.setHeaderTitle("Terminate " + display(tenant));
+		Input<String> reason = Components.input.stringArea()
+				.label("Reason")
+				.required()
+				.fullWidth()
+				.build();
 
-		TextArea reason = new TextArea("Reason");
-		reason.setRequiredIndicatorVisible(true);
-		reason.setWidthFull();
-
-		Select<DataDisposition> disposition = new Select<>();
-		disposition.setLabel("Data disposition");
-		disposition.setItems(DataDisposition.values());
+		SingleSelect<DataDisposition> disposition = Components.input.singleSimpleSelect(DataDisposition.class)
+				.label("Data disposition")
+				.dataSource(new ListDataProvider<>(List.of(DataDisposition.values())))
+				.itemLabelGenerator(TenantsListView::label)
+				.fullWidth()
+				.build();
 		disposition.setValue(defaults.disposition());
 
-		IntegerField retention = new IntegerField("Retention (days)");
-		retention.setMin(0);
-		retention.setStepButtonsVisible(true);
+		Input<Integer> retention = Components.input.number(Integer.class)
+				.label("Retention (days)")
+				.fullWidth()
+				.build();
 		retention.setValue((int) defaults.retention().toDays());
 
-		Select<ExportFormat> format = new Select<>();
-		format.setLabel("Export format");
-		format.setItems(ExportFormat.values());
+		SingleSelect<ExportFormat> format = Components.input.singleSimpleSelect(ExportFormat.class)
+				.label("Export format")
+				.dataSource(new ListDataProvider<>(List.of(ExportFormat.values())))
+				.itemLabelGenerator(TenantsListView::label)
+				.fullWidth()
+				.build();
 		format.setValue(defaults.exportFormat());
 
-		TextField confirmation = new TextField("Type " + tenant.getTenantId() + " to confirm");
-		confirmation.setWidthFull();
+		Input<String> confirmation = Components.input.string()
+				.label("Type " + tenant.getTenantId() + " to confirm")
+				.fullWidth()
+				.build();
 
-		Paragraph consequences = new Paragraph("Termination cannot be undone: the tenant is tombstoned and its id can "
-				+ "never be used again. Its data is exported first; once the retention window has passed, the "
-				+ "data is deleted or anonymised as chosen above.");
-		Paragraph handOff = new Paragraph(service.exportHandOffAvailable()
-				? "The export can be downloaded from the tenant afterwards."
-				: "The export is written to " + defaults.exportDirectory() + " on the server. This application has no "
-						+ "download hand-off, so it has to be collected there.");
+		AlertDialog dialog = Components.alertDialog()
+				.title("Terminate " + display(tenant))
+				.description("Termination cannot be undone: the tenant is tombstoned and its id can never be "
+						+ "used again. Its data is exported first; once the retention window has passed, the "
+						+ "data is deleted or anonymised as chosen below.")
+				.headerIcon(VaadinIcon.WARNING.create(), Alert.Variant.DESTRUCTIVE)
+				.variant(Alert.Variant.DESTRUCTIVE)
+				.size(AlertDialog.Size.XL)
+				.footerBackground(true)
+				.fullScreenOnMobile(true)
+				.bodyContent(body(service, defaults, reason, disposition, retention, format, confirmation))
+				.cancelText("Cancel")
+				.confirmText("Terminate")
+				.onConfirm(() -> onConfirm.accept(TenantOffboardingRequest.builder(tenant.getTenantId())
+						.reason(reason.getValue() == null ? "" : reason.getValue().trim())
+						.disposition(disposition.getValue())
+						.retention(retention.getValue() == null ? null : Duration.ofDays(retention.getValue()))
+						.exportFormat(format.getValue())
+						.build()))
+				.build();
 
-		Button confirm = new Button("Terminate", event -> {
-			dialog.close();
-			onConfirm.accept(TenantOffboardingRequest.builder(tenant.getTenantId())
-					.reason(reason.getValue().trim())
-					.disposition(disposition.getValue())
-					.retention(retention.getValue() == null ? null : Duration.ofDays(retention.getValue()))
-					.exportFormat(format.getValue())
-					.build());
-		});
-		confirm.addThemeVariants(ButtonVariant.PRIMARY, ButtonVariant.ERROR);
-		confirm.setEnabled(false);
-		Runnable revalidate = () -> confirm.setEnabled(!reason.getValue().isBlank()
-				&& tenant.getTenantId().equals(confirmation.getValue().trim()));
+		// The decision is complete only when the reason is written and the tenant id was typed.
+		dialog.getActionButton().setEnabled(false);
+		Runnable revalidate = () -> dialog.getActionButton().setEnabled(!TenantsListView.blank(reason.getValue())
+				&& tenant.getTenantId().equals(confirmation.getValue() == null ? "" : confirmation.getValue().trim()));
 		reason.addValueChangeListener(event -> revalidate.run());
 		confirmation.addValueChangeListener(event -> revalidate.run());
-
-		dialog.add(consequences, handOff, reason, disposition, retention, format, confirmation);
-		dialog.getFooter().add(new Button("Cancel", event -> dialog.close()), confirm);
 		dialog.open();
+	}
+
+	/** The fields, and - when the application cannot hand the export over - where it ends up. */
+	private static Component body(TenantConsoleService service, LifecycleDefaults defaults, Input<String> reason,
+			SingleSelect<DataDisposition> disposition, Input<Integer> retention, SingleSelect<ExportFormat> format,
+			Input<String> confirmation) {
+		Component fields = Components.layout(reason.getComponent(), disposition.getComponent(),
+				retention.getComponent(), format.getComponent(), confirmation.getComponent())
+				.vertical().spacing().fullWidth().build();
+
+		if (service.exportHandOffAvailable()) {
+			return fields;
+		}
+		Component handOff = Components.alert(Alert.Variant.INFO)
+				.icon(VaadinIcon.INFO_CIRCLE.create())
+				.title("The export stays on the server")
+				.description("It is written to " + defaults.exportDirectory() + ". This application has no download "
+						+ "hand-off, so it has to be collected there.")
+				.build();
+		return Components.layout(handOff, fields).vertical().spacing().fullWidth().build();
 	}
 }

@@ -10,7 +10,6 @@ import com.iyensoft.vaadin.flow.components.EntityFormDefinition;
 import com.iyensoft.vaadin.flow.components.EntityFormMode;
 import com.iyensoft.vaadin.flow.components.builders.EntityFormBuilder;
 import com.iyensoft.vaadin.flow.internal.components.entity.EntityFormView;
-import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.router.PageTitle;
 
 /**
@@ -72,8 +71,8 @@ public final class TenantProvisioningView extends EntityFormView<TenantProvision
 			if (result.hasListenerFailures()) {
 				// The tenant is active; what failed is a listener of the completion event, which the
 				// operator has to know about rather than discover later.
-				Notification.show("The tenant is active, but " + result.listenerFailures().size()
-						+ " completion listener(s) failed.", 8000, Notification.Position.MIDDLE);
+				TenantsListView.problem("The tenant is active, but " + result.listenerFailures().size()
+						+ " completion listener(s) failed.");
 			}
 			return null;
 		} catch (RuntimeException e) {

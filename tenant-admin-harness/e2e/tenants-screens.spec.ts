@@ -81,7 +81,7 @@ test.describe('tenants desktop', () => {
     await expect(page.getByText('Not verified yet').first()).toBeVisible();
 
     await page.getByRole('button', { name: 'Verify chain' }).click();
-    await expect(page.getByText('Valid', { exact: true })).toBeVisible();
+    await expect(page.getByText('The chain is valid').first()).toBeVisible();
     await shot(page, 'tenants-desktop-audit');
 
     await page.getByRole('button', { name: 'Export…' }).click();
@@ -96,21 +96,23 @@ test.describe('tenants desktop', () => {
     await page.getByRole('tab', { name: 'Audit' }).click();
     await expect(trail(page, 'TENANT_SUSPENDED')).toBeVisible();
 
-    // The two filters are the audit module's own sets, offered one at a time.
-    const filters = page.locator('vaadin-select');
-    await expect(filters).toHaveCount(2);
+    // Severity is a chip row and an action is a select: the audit module's own sets, one at a time.
+    const actions = page.locator('vaadin-select');
+    await expect(actions).toHaveCount(1);
 
-    await filters.nth(0).click();
-    await page.getByRole('option', { name: 'WARNING', exact: true }).click();
-    await expect(page.getByText(/for severity WARNING/)).toBeVisible();
+    await page.getByRole('button', { name: 'WARNING', exact: true }).click();
+    await expect(page.getByText(/entry · WARNING/)).toBeVisible();
     await shot(page, 'tenants-desktop-audit-severity');
 
     // Choosing an action clears the severity: a combination would be a page nobody can count.
-    await filters.nth(1).click();
+    await actions.first().click();
     await page.getByRole('option', { name: 'LOGIN', exact: true }).click();
-    await expect(page.getByText(/cannot count this filter/)).toBeVisible();
+    await expect(page.getByText(/cannot be counted/)).toBeVisible();
     await expect(trail(page, 'Operator signed in')).toBeVisible();
-    await expect(filters.nth(0)).toHaveJSProperty('value', '');
+    await expect(page.getByRole('button', { name: 'All severities', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
     await shot(page, 'tenants-desktop-audit-action');
   });
 
@@ -124,7 +126,7 @@ test.describe('tenants desktop', () => {
     await expect(page.getByText('ops@massive.example').first()).toBeVisible({ timeout: 60_000 });
 
     await page.getByRole('tab', { name: 'Subscription' }).click();
-    await expect(page.getByText('2 invoices.')).toBeVisible();
+    await expect(page.getByText('2 invoices').first()).toBeVisible();
     await expect(trail(page, 'inv-massive-1')).toBeVisible();
     await shot(page, 'tenants-desktop-subscription');
 
@@ -133,7 +135,7 @@ test.describe('tenants desktop', () => {
     const cancel = page.getByRole('button', { name: 'Cancel subscription' }).first();
     if (await cancel.isEnabled()) {
       await cancel.click();
-      const dialog = page.getByRole('dialog');
+      const dialog = page.getByRole('alertdialog');
       await expect(dialog.getByText(/cannot be resumed/)).toBeVisible();
       await dialog.getByRole('button', { name: 'Cancel subscription', exact: true }).click();
       await expect(page.getByText('Massive Dynamic subscription cancelled')).toBeVisible({ timeout: 30_000 });
@@ -155,7 +157,7 @@ test.describe('tenants desktop', () => {
     await page.locator('vaadin-menu-bar-item[aria-label="More actions"]:visible').first().click();
     await page.getByRole('menuitem', { name: /Terminate/ }).first().click();
 
-    const dialog = page.getByRole('dialog');
+    const dialog = page.getByRole('alertdialog');
     await expect(dialog.getByText(/cannot be undone/)).toBeVisible();
     const confirm = dialog.getByRole('button', { name: 'Terminate', exact: true });
     await expect(confirm).toBeDisabled();
@@ -215,7 +217,7 @@ test.describe('tenants phone', () => {
     await open(page, '/tenants/acme');
     await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
     await page.getByRole('tab', { name: 'Subscription' }).click();
-    await expect(page.getByText('2 invoices.')).toBeVisible();
+    await expect(page.getByText('2 invoices').first()).toBeVisible();
     await shot(page, 'tenants-phone-subscription');
   });
 
@@ -225,9 +227,8 @@ test.describe('tenants phone', () => {
     await page.getByRole('tab', { name: 'Audit' }).click();
     await expect(trail(page, 'TENANT_SUSPENDED')).toBeVisible();
 
-    await page.locator('vaadin-select').nth(0).click();
-    await page.getByRole('option', { name: 'WARNING', exact: true }).click();
-    await expect(page.getByText(/for severity WARNING/)).toBeVisible();
+    await page.getByRole('button', { name: 'WARNING', exact: true }).click();
+    await expect(page.getByText(/entry · WARNING/)).toBeVisible();
     await shot(page, 'tenants-phone-audit-filter');
   });
 });
@@ -279,7 +280,7 @@ test.describe('tenants flows', () => {
     await expect(page.getByText('Initech').first()).toBeVisible({ timeout: 60_000 });
 
     await page.getByRole('button', { name: 'Suspend', exact: true }).first().click();
-    const dialog = page.getByRole('dialog');
+    const dialog = page.getByRole('alertdialog');
     await dialog.getByLabel('Reason').fill('unpaid invoice');
     await dialog.getByLabel('Reason').press('Tab');
     await dialog.getByRole('button', { name: 'Suspend', exact: true }).click();

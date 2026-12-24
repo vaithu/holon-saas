@@ -30,9 +30,7 @@ import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
 import com.vaadin.flow.component.grid.Grid;
-import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.icon.VaadinIcon;
-import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.data.renderer.ComponentRenderer;
 import com.vaadin.flow.router.PageTitle;
 
@@ -77,8 +75,8 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 				.advancedFilters(false)
 				.header(total -> Components.materialHeader()
 						.breadcrumb(new BreadcrumbsItem("Tenants"))
-						.headline("Tenants", new Span(total + " total"))
-						.subtitle(new Span(summary(service)))
+						.headline("Tenants", Components.span().text(total + " total").build())
+						.subtitle(Components.span().text(summary(service)).build())
 						.build())
 				.chips("All", null)
 				.chips("Active", TenantConsoleFilter.status(TenantStatus.ACTIVE))
@@ -168,11 +166,26 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	static void run(String success, Runnable action) {
 		try {
 			action.run();
-			Notification.show(success);
+			notice(success);
 			UI.getCurrent().getPage().reload();
 		} catch (RuntimeException e) {
-			Notification.show(message(e), 8000, Notification.Position.MIDDLE);
+			problem(message(e));
 		}
+	}
+
+	/** A confirmation, in the framework's own notification. */
+	static void notice(String text) {
+		Components.notification().text(text).success().duration(5000).bottomEnd().build().open();
+	}
+
+	/** A refusal or a failure: shown in the middle of the screen until it is dismissed. */
+	static void problem(String text) {
+		Components.notification().text(text).error().duration(8000).middle().closeButton(true).build().open();
+	}
+
+	/** Whether an operator has written nothing yet. */
+	static boolean blank(String value) {
+		return value == null || value.isBlank();
 	}
 
 	// ── this screen's own handlers ──────────────────────────────────────────────────────
@@ -189,7 +202,7 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	private void terminate(TenantDetails tenant) {
 		TerminateTenantDialog.open(tenant, service, request -> {
 			TenantLifecycleResult result = terminate(service, request);
-			Notification.show(result.message(), 8000, Notification.Position.MIDDLE);
+			show(result);
 			UI.getCurrent().getPage().reload();
 		});
 	}
@@ -213,6 +226,15 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	record TenantLifecycleResult(TenantLifecycleSnapshot snapshot, String message) {
 	}
 
+	/** A termination that produced no snapshot is a refusal; anything else is an outcome to read. */
+	static void show(TenantLifecycleResult result) {
+		if (result.snapshot() == null) {
+			problem(result.message());
+		} else {
+			notice(result.message());
+		}
+	}
+
 	private static String summary(TenantConsoleService service) {
 		return service.countByStatus(TenantStatus.ACTIVE) + " active · "
 				+ service.countByStatus(TenantStatus.PROVISIONING) + " provisioning · "
@@ -233,7 +255,8 @@ public final class TenantsListView extends EntityListView<TenantDetails> {
 	}
 
 	private static Component tile(String label, long value, String detail, AccentColor accent) {
-		return Components.highlight(label, String.valueOf(value)).details(new Span(detail)).accentColor(accent).build();
+		return Components.highlight(label, String.valueOf(value))
+				.details(Components.span().text(detail).build()).accentColor(accent).build();
 	}
 
 	private static void styleColumns(List<? extends Grid.Column<TenantDetails>> columns) {

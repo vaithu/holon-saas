@@ -4,6 +4,8 @@ import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.adm
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.display;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.effectiveFeatures;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.label;
+import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.notice;
+import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.problem;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.run;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.text;
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.tone;
@@ -24,13 +26,14 @@ import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
-import com.holonplatform.vaadin.flow.components.support.ViewMode;
 import com.iyensoft.vaadin.flow.components.AccessPolicy;
+import com.iyensoft.vaadin.flow.components.Alert;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.DetailList;
 import com.iyensoft.vaadin.flow.components.EntityFormMode;
 import com.iyensoft.vaadin.flow.components.HeroStrip;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
+import com.iyensoft.vaadin.flow.components.Panel;
 import com.iyensoft.vaadin.flow.components.builders.DesktopDetailPresentation;
 import com.iyensoft.vaadin.flow.components.builders.EntityDetailBuilder;
 import com.iyensoft.vaadin.flow.components.builders.EntityDetailBuilder.MasterRow;
@@ -40,15 +43,9 @@ import com.iyensoft.vaadin.flow.internal.components.entity.EntityDetailView;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
-import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.component.button.ButtonVariant;
-import com.vaadin.flow.component.dialog.Dialog;
 import com.vaadin.flow.component.html.Anchor;
-import com.vaadin.flow.component.html.Div;
-import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.icon.VaadinIcon;
-import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.server.streams.DownloadHandler;
@@ -110,7 +107,8 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.header(tenant -> Components.materialHeader()
 								.media(Components.avatar(display(tenant)).build())
 								.headline(display(tenant))
-								.subtitle(new Span(tenant.getTenantId() + " · " + label(tenant.getPlan()) + " plan"))
+								.subtitle(Components.span()
+										.text(tenant.getTenantId() + " · " + label(tenant.getPlan()) + " plan").build())
 								.tags(Components.statusBadge(label(tenant.getStatus()), tone(tenant)))
 								.trailing()
 								.build())
@@ -209,8 +207,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	private void changePlan(TenantDetails tenant) {
 		ChangePlanDialog.open(tenant, service, outcome -> {
 			String invoice = outcome.invoiceId() == null ? "" : " Invoice " + outcome.invoiceId() + " was raised.";
-			Notification.show(display(tenant) + " moved to " + label(outcome.plan()) + "." + invoice, 8000,
-					Notification.Position.MIDDLE);
+			notice(display(tenant) + " moved to " + label(outcome.plan()) + "." + invoice);
 			UI.getCurrent().getPage().reload();
 		});
 	}
@@ -218,7 +215,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	private void terminate(TenantDetails tenant) {
 		TerminateTenantDialog.open(tenant, service, request -> {
 			TenantsListView.TenantLifecycleResult result = TenantsListView.terminate(service, request);
-			Notification.show(result.message(), 8000, Notification.Position.MIDDLE);
+			TenantsListView.show(result);
 			UI.getCurrent().getPage().reload();
 		});
 	}
@@ -226,22 +223,25 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	private void downloadExport(TenantDetails tenant) {
 		Optional<TenantLifecycleSnapshot> snapshot = lifecycle(tenant);
 		if (snapshot.isEmpty() || snapshot.get().exportPath() == null) {
-			Notification.show("No export was written for this tenant");
+			problem("No export was written for this tenant");
 			return;
 		}
 		Optional<DownloadHandler> resource = service.exportResource(tenant.getTenantId(),
 				snapshot.get().exportFormat(), Path.of(snapshot.get().exportPath()));
 		if (resource.isEmpty()) {
-			Notification.show("The export is on the server at " + snapshot.get().exportPath()
-					+ " — this application has no download hand-off.", 10000, Notification.Position.MIDDLE);
+			problem("The export is on the server at " + snapshot.get().exportPath()
+					+ " — this application has no download hand-off.");
 			return;
 		}
-		Dialog dialog = new Dialog();
-		dialog.setHeaderTitle("Export of " + display(tenant));
 		// A download handler serves the file as an attachment, so no download attribute is needed.
-		Anchor link = new Anchor(resource.get(), "Download the export");
-		dialog.add(link);
-		dialog.open();
+		Components.alertDialog()
+				.title("Export of " + display(tenant))
+				.description("The file was written when this tenant was terminated.")
+				.bodyContent(new Anchor(resource.get(), "Download the export"))
+				.withCancelButton(false)
+				.confirmText("Done")
+				.alertRole(false)
+				.open();
 	}
 
 	// ── what the actions depend on ───────────────────────────────────────────────────────
@@ -356,44 +356,46 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 
 	/**
 	 * What the tenant subscribes to, what it was billed, and the one action an operator may take
-	 * here: cancelling the subscription. The invoices are paged in the database, so the tab shows
-	 * one bounded page and says how many there are.
+	 * here: cancelling the subscription. The invoices are paged in the database, so the panel shows
+	 * one bounded page and says in its header how many there are.
 	 */
 	private Component subscription(TenantDetails tenant) {
 		String tenantId = tenant.getTenantId();
 
-		KeyValueList list = Components.keyValueList();
+		KeyValueList facts = Components.keyValueList().asFields();
 		Optional<SubscriptionSummary> subscription = service.subscription(tenantId);
 		if (subscription.isEmpty()) {
-			list.addItem("No subscription", "This tenant has none");
+			facts.addItem("No subscription", "This tenant has none");
 		} else {
 			SubscriptionSummary summary = subscription.get();
-			list.addItem("Plan", label(summary.plan()));
-			list.addItem("Status", summary.status());
-			list.addItem("Period", text(summary.periodStart()) + " → " + text(summary.periodEnd()));
-			list.addItem("Trial ends", text(summary.trialEnd()));
-			list.addItem("Cancelled at", text(summary.cancelledAt()));
+			facts.addItem("Plan", label(summary.plan()));
+			facts.addItem("Status", summary.status());
+			facts.addItem("Period", text(summary.periodStart()) + " → " + text(summary.periodEnd()));
+			facts.addItem("Trial ends", text(summary.trialEnd()));
+			facts.addItem("Cancelled at", text(summary.cancelledAt()));
 		}
 
-		Button cancel = new Button("Cancel subscription", event -> confirmCancel(tenant));
-		cancel.setEnabled(subscription.isPresent() && cancellable(subscription.get()));
-		cancel.setWidthFull();
-		// A row is a twelve-column grid and a bare child takes one column: the action declares its
-		// own span, half the width below the desktop breakpoint and a quarter of it above.
-		Div actions = Components.row()
-				.add(Components.column().span(6).at(ViewMode.DESKTOP, 4).add(cancel).build())
+		// The action belongs to the facts it changes, so it sits in their panel header - disabled
+		// rather than absent when the platform would refuse it.
+		Panel panel = Components.detailPanel("Subscription")
+				.actions(Components.button().text("Cancel subscription").icon(VaadinIcon.CLOSE_CIRCLE)
+						.error()
+						.enabled(subscription.isPresent() && cancellable(subscription.get()))
+						.withClickListener(event -> confirmCancel(tenant)).build())
+				.content(facts)
 				.build();
 
 		int pageSize = properties.getInvoicePageSize();
 		long total = service.invoiceCount(tenantId);
-		Paragraph note = new Paragraph(total > pageSize
-				? "Showing the newest " + pageSize + " of " + total + " invoices."
-				: total + (total == 1 ? " invoice." : " invoices."));
+		Span note = Components.span().text(total > pageSize
+				? "Newest " + pageSize + " of " + total + " invoices"
+				: total + (total == 1 ? " invoice" : " invoices")).build();
 
 		// The type witness matters: without it the row loader's parameter is inferred as Object.
 		DetailList<TenantDetails, InvoiceSummary> invoices = Components
 				.<TenantDetails, InvoiceSummary>detailList("Invoices", InvoiceSummary.class,
 						item -> invoices(item.getTenantId(), pageSize))
+				.details(note)
 				.column(InvoiceSummary::issuedAt, "Issued")
 				.column(InvoiceSummary::invoiceId, "Invoice")
 				.column(InvoiceSummary::status, "Status")
@@ -403,7 +405,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 				.build();
 		invoices.onItemSelected(tenant);
 
-		return Components.column().add(list, actions, note, invoices).build();
+		return Components.layout(panel, invoices).vertical().spacing().fullWidth().build();
 	}
 
 	/** One page of invoices; a refusal is shown and the list is left empty. */
@@ -411,7 +413,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		try {
 			return service.invoices(tenantId, 0, pageSize);
 		} catch (RuntimeException e) {
-			Notification.show(TenantsListView.message(e), 8000, Notification.Position.MIDDLE);
+			problem(TenantsListView.message(e));
 			return List.of();
 		}
 	}
@@ -425,20 +427,17 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	}
 
 	private void confirmCancel(TenantDetails tenant) {
-		Dialog dialog = new Dialog();
-		dialog.setHeaderTitle("Cancel the subscription of " + display(tenant));
-		dialog.add(new Paragraph("The tenant keeps access until the end of the period it has paid for. A cancelled "
-				+ "subscription cannot be resumed: a new one has to be created."));
-
-		Button confirm = new Button("Cancel subscription", event -> {
-			dialog.close();
-			run(display(tenant) + " subscription cancelled",
-					() -> service.cancelSubscription(tenant.getTenantId()));
-		});
-		confirm.addThemeVariants(ButtonVariant.ERROR);
-
-		dialog.getFooter().add(new Button("Keep it", event -> dialog.close()), confirm);
-		dialog.open();
+		Components.alertDialog()
+				.title("Cancel the subscription of " + display(tenant) + "?")
+				.description("The tenant keeps access until the end of the period it has paid for. A cancelled "
+						+ "subscription cannot be resumed: a new one has to be created.")
+				.headerIcon(VaadinIcon.WARNING.create(), Alert.Variant.DESTRUCTIVE)
+				.variant(Alert.Variant.DESTRUCTIVE)
+				.cancelText("Keep it")
+				.confirmText("Cancel subscription")
+				.onConfirm(() -> run(display(tenant) + " subscription cancelled",
+						() -> service.cancelSubscription(tenant.getTenantId())))
+				.open();
 	}
 
 	private static Component features(TenantDetails tenant) {

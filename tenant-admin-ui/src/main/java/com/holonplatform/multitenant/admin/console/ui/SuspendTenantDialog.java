@@ -5,18 +5,18 @@ import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.dis
 import java.util.function.Consumer;
 
 import com.holonplatform.multitenant.TenantDetails;
-import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.component.button.ButtonVariant;
-import com.vaadin.flow.component.dialog.Dialog;
-import com.vaadin.flow.component.html.Paragraph;
-import com.vaadin.flow.component.textfield.TextField;
+import com.holonplatform.vaadin.flow.components.Input;
+import com.iyensoft.vaadin.flow.components.Alert;
+import com.iyensoft.vaadin.flow.components.AlertDialog;
+import com.iyensoft.vaadin.flow.components.Components;
+import com.vaadin.flow.component.icon.VaadinIcon;
 
 /**
  * The two suspensions an operator can ask for, each with the reason the platform records.
  *
  * <p>They are not the same decision. A suspension blocks access and can be undone; an offboarding
- * suspension is the first step of a termination and cannot. The dialog says which one it is, and
- * requires a reason for both.
+ * suspension is the first step of a termination and cannot. The dialog says which one it is, asks
+ * for the reason both record, and keeps its action disabled until a reason is written.
  */
 final class SuspendTenantDialog {
 
@@ -29,7 +29,7 @@ final class SuspendTenantDialog {
 				"The tenant's users lose access at once and its data is kept. The reason is recorded on the "
 						+ "tenant and cleared when it is activated again. To suspend a tenant for offboarding, "
 						+ "which cannot be undone, use Begin offboarding instead.",
-				"Suspend", tenant, onConfirm);
+				"Suspend", Alert.Variant.WARNING, tenant, onConfirm);
 	}
 
 	/** An offboarding suspension: access is blocked and termination is the only way forward. */
@@ -38,28 +38,32 @@ final class SuspendTenantDialog {
 				"Access is blocked at once and the tenant's data is kept until it is terminated. An "
 						+ "offboarding suspension cannot be undone: the only way forward from here is "
 						+ "termination, which exports the data first.",
-				"Begin offboarding", tenant, onConfirm);
+				"Begin offboarding", Alert.Variant.DESTRUCTIVE, tenant, onConfirm);
 	}
 
-	private static void open(String title, String explanation, String confirmLabel, TenantDetails tenant,
-			Consumer<String> onConfirm) {
-		Dialog dialog = new Dialog();
-		dialog.setHeaderTitle(title);
+	private static void open(String title, String explanation, String confirmLabel, Alert.Variant variant,
+			TenantDetails tenant, Consumer<String> onConfirm) {
+		Input<String> reason = Components.input.string()
+				.label("Reason")
+				.required()
+				.fullWidth()
+				.build();
 
-		TextField reason = new TextField("Reason");
-		reason.setRequiredIndicatorVisible(true);
-		reason.setWidthFull();
+		AlertDialog dialog = Components.alertDialog()
+				.title(title)
+				.description(explanation)
+				.headerIcon(VaadinIcon.WARNING.create(), variant)
+				.variant(variant)
+				.bodyContent(reason.getComponent())
+				.cancelText("Cancel")
+				.confirmText(confirmLabel)
+				.onConfirm(() -> onConfirm.accept(reason.getValue().trim()))
+				.build();
 
-		Button confirm = new Button(confirmLabel, event -> {
-			dialog.close();
-			onConfirm.accept(reason.getValue());
-		});
-		confirm.addThemeVariants(ButtonVariant.PRIMARY);
-		confirm.setEnabled(false);
-		reason.addValueChangeListener(event -> confirm.setEnabled(!event.getValue().isBlank()));
-
-		dialog.add(new Paragraph(explanation), reason);
-		dialog.getFooter().add(new Button("Cancel", event -> dialog.close()), confirm);
+		// The platform records the reason, so the action stays disabled until there is one.
+		dialog.getActionButton().setEnabled(false);
+		reason.addValueChangeListener(event -> dialog.getActionButton()
+				.setEnabled(event.getValue() != null && !event.getValue().isBlank()));
 		dialog.open();
 	}
 }

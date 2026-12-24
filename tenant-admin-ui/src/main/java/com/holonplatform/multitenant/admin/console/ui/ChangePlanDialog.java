@@ -4,6 +4,7 @@ import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.dis
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.label;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -12,14 +13,13 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
 import com.holonplatform.multitenant.admin.console.TenantConsoleService;
+import com.holonplatform.vaadin.flow.components.SingleSelect;
+import com.iyensoft.vaadin.flow.components.AlertDialog;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
 import com.iyensoft.vaadin.flow.components.utils.UIUtils;
-import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.component.button.ButtonVariant;
-import com.vaadin.flow.component.dialog.Dialog;
-import com.vaadin.flow.component.html.Paragraph;
-import com.vaadin.flow.component.select.Select;
+import com.vaadin.flow.component.icon.VaadinIcon;
+import com.vaadin.flow.data.provider.ListDataProvider;
 
 /**
  * A plan change with the money shown before it is committed.
@@ -27,7 +27,7 @@ import com.vaadin.flow.component.select.Select;
  * <p>The platform refuses to prorate without a price for both plans, and returns a negative net
  * amount for a downgrade instead of inventing a refund. The dialog therefore shows the credit, the
  * charge and the net for the rest of the period, and can only be confirmed when the platform could
- * actually price the change.
+ * actually price the change. A refusal leaves the dialog open so the operator can pick another plan.
  */
 final class ChangePlanDialog {
 
@@ -35,27 +35,45 @@ final class ChangePlanDialog {
 	}
 
 	static void open(TenantDetails tenant, TenantConsoleService service, Consumer<PlanChangeOutcome> onConfirm) {
-		Dialog dialog = new Dialog();
-		dialog.setHeaderTitle("Change plan of " + display(tenant));
+		List<TenantPlan> others = Arrays.stream(TenantPlan.values()).filter(plan -> plan != tenant.getPlan()).toList();
 
-		Select<TenantPlan> plans = new Select<>();
-		plans.setLabel("New plan");
-		plans.setItems(Arrays.stream(TenantPlan.values()).filter(plan -> plan != tenant.getPlan()).toList());
+		SingleSelect<TenantPlan> plans = Components.input.singleSimpleSelect(TenantPlan.class)
+				.label("New plan")
+				.dataSource(new ListDataProvider<>(others))
+				.itemLabelGenerator(TenantsListView::label)
+				.fullWidth()
+				.build();
 
 		KeyValueList preview = Components.keyValueList();
-		Paragraph note = new Paragraph("The new plan applies at once, and the features the new plan does not "
-				+ "include are withdrawn from the tenant.");
 
-		Button confirm = new Button("Change plan", event -> {
-			dialog.close();
-			onConfirm.accept(service.changePlan(tenant.getTenantId(), plans.getValue()));
-		});
-		confirm.addThemeVariants(ButtonVariant.PRIMARY);
-		confirm.setEnabled(false);
+		AlertDialog dialog = Components.alertDialog()
+				.title("Change plan of " + display(tenant))
+				.description("The new plan applies at once, and the features the new plan does not include are "
+						+ "withdrawn from the tenant.")
+				.headerIcon(VaadinIcon.EXCHANGE.create())
+				.size(AlertDialog.Size.LG)
+				.footerBackground(true)
+				.fullScreenOnMobile(true)
+				.bodyContent(plans.getComponent(), preview)
+				.cancelText("Cancel")
+				.confirmText("Change plan")
+				.alertRole(false)
+				.onConfirm(() -> {
+					try {
+						onConfirm.accept(service.changePlan(tenant.getTenantId(), plans.getValue()));
+						return true;
+					} catch (RuntimeException e) {
+						// The dialog stays open: the operator can read the refusal and choose again.
+						TenantsListView.problem(TenantsListView.message(e));
+						return false;
+					}
+				})
+				.build();
 
+		dialog.getActionButton().setEnabled(false);
 		plans.addValueChangeListener(event -> {
 			preview.clearItems();
-			confirm.setEnabled(false);
+			dialog.getActionButton().setEnabled(false);
 			if (event.getValue() == null) {
 				return;
 			}
@@ -78,11 +96,8 @@ final class ChangePlanDialog {
 					UIUtils.formatMoney(proration.charge(), proration.currency()));
 			preview.addItem(proration.netDue().signum() < 0 ? "Credit owed to the tenant" : "Net due",
 					UIUtils.formatMoney(proration.netDue(), proration.currency()));
-			confirm.setEnabled(true);
+			dialog.getActionButton().setEnabled(true);
 		});
-
-		dialog.add(note, plans, preview);
-		dialog.getFooter().add(new Button("Cancel", event -> dialog.close()), confirm);
 		dialog.open();
 	}
 }
