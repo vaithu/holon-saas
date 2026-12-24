@@ -27,6 +27,8 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
+import com.holonplatform.multitenant.admin.console.InvoiceSummary;
+import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantProvisioningForm;
@@ -437,6 +439,44 @@ class DefaultTenantConsoleServiceTest {
 	}
 
 	@Test
+	void audit_narrowsTheTrailWithOneFilterAndSaysWhenTheTotalIsUnknown() {
+		RecordingAudit audit = new RecordingAudit();
+		console(operation -> {
+		}, audit, fixture -> {
+			when(fixture.admin().findById("acme")).thenReturn(Optional.of(
+					tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE)));
+
+			// The names come from the audit module rather than from a copy of its enums.
+			assertThat(fixture.service().auditSeverities()).containsExactly("INFO", "WARNING", "CRITICAL");
+			assertThat(fixture.service().auditActions()).contains("LOGIN");
+
+			assertThat(fixture.service().auditEntries("acme", "WARNING", null, 0, 5)).hasSize(1);
+			assertThat(fixture.service().auditEntryCount("acme", "WARNING", null)).contains(7L);
+			// The audit module cannot count an action: the console reports the total as unknown
+			// rather than answering with the whole trail's count.
+			assertThat(fixture.service().auditEntryCount("acme", null, "LOGIN")).isEmpty();
+
+			assertThat(audit.asked).contains("entries:acme:WARNING:null:0:5", "count:acme:WARNING:null",
+					"count:acme:null:LOGIN");
+		});
+	}
+
+	@Test
+	void audit_asksTheAuthorizerBeforeAFilteredRead() {
+		RecordingAudit audit = new RecordingAudit();
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, audit, fixture -> {
+			assertThatThrownBy(() -> fixture.service().auditEntries("acme", "WARNING", null, 0, 10))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().auditEntryCount("acme", null, "LOGIN"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().auditActions()).isInstanceOf(SecurityException.class);
+			assertThat(audit.asked).isEmpty();
+		});
+	}
+
+	@Test
 	void audit_asksTheAuthorizerFirst() {
 		RecordingAudit audit = new RecordingAudit();
 		console(operation -> {
@@ -493,6 +533,32 @@ class DefaultTenantConsoleServiceTest {
 		}
 
 		@Override
+		public List<String> actionNames() {
+			return List.of("TENANT_SUSPENDED", "LOGIN");
+		}
+
+		@Override
+		public List<String> severityNames() {
+			return List.of("INFO", "WARNING", "CRITICAL");
+		}
+
+		@Override
+		public List<AuditEntrySummary> entries(String tenantId, String severity, String action, int offset,
+				int limit) {
+			asked.add("entries:" + tenantId + ":" + severity + ":" + action + ":" + offset + ":" + limit);
+			return List.of(new AuditEntrySummary(1L, "TENANT_SUSPENDED", "WARNING", "ops@acme.example", "Tenant",
+					tenantId, "Suspended for an unpaid invoice", "10.0.0.1",
+					Instant.parse("2026-01-01T00:00:00Z"), true));
+		}
+
+		@Override
+		public Optional<Long> count(String tenantId, String severity, String action) {
+			asked.add("count:" + tenantId + ":" + severity + ":" + action);
+			// The audit module counts a severity, not an action.
+			return action != null ? Optional.empty() : Optional.of(7L);
+		}
+
+		@Override
 		public AuditVerificationSummary verify(String tenantId) {
 			asked.add("verify:" + tenantId);
 			return new AuditVerificationSummary(true, 7L, 7L, 0L, null, null, "GENESIS");
@@ -506,6 +572,92 @@ class DefaultTenantConsoleServiceTest {
 		}
 	}
 
+	// ── subscription and invoices ────────────────────────────────────────────────────────
+
+	@Test
+	void billing_readsTheInvoicesAndCancelsTheSubscriptionOfTheTenantItIsAskedFor() {
+		RecordingBilling billing = new RecordingBilling();
+		console(operation -> {
+		}, null, billing, fixture -> {
+			when(fixture.admin().findById("acme")).thenReturn(Optional.of(
+					tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE)));
+
+			assertThat(fixture.service().billingSupported()).isTrue();
+			assertThat(fixture.service().invoices("acme", 0, 5)).singleElement()
+					.satisfies(invoice -> assertThat(invoice.status()).isEqualTo("OPEN"));
+			assertThat(fixture.service().invoiceCount("acme")).isEqualTo(2L);
+			assertThat(fixture.service().cancelSubscription("acme").status()).isEqualTo("CANCELLED");
+
+			// Every call names the tenant the console was asked about: subscriptions and invoices
+			// live in the tenant's own schema.
+			assertThat(billing.asked).containsExactly("invoices:acme:0:5", "count:acme", "cancel:acme");
+		});
+	}
+
+	@Test
+	void billing_isAbsentWhenTheModuleIsMissing() {
+		console(operation -> {
+		}, fixture -> {
+			assertThat(fixture.service().billingSupported()).isFalse();
+			assertThat(fixture.service().invoices("acme", 0, 10)).isEmpty();
+			assertThat(fixture.service().invoiceCount("acme")).isZero();
+			assertThatThrownBy(() -> fixture.service().cancelSubscription("acme"))
+					.isInstanceOf(IllegalStateException.class);
+		});
+	}
+
+	@Test
+	void billing_asksTheAuthorizerBeforeItCancels() {
+		RecordingBilling billing = new RecordingBilling();
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, null, billing, fixture -> {
+			assertThatThrownBy(() -> fixture.service().cancelSubscription("acme"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().invoices("acme", 0, 10))
+					.isInstanceOf(SecurityException.class);
+			assertThat(billing.asked).isEmpty();
+		});
+	}
+
+	/** A billing module that records what it was asked, so the console's translation can be checked. */
+	private static final class RecordingBilling implements BillingSupport {
+
+		private final List<String> asked = new ArrayList<>();
+
+		@Override
+		public boolean available() {
+			return true;
+		}
+
+		@Override
+		public Optional<SubscriptionSummary> subscription(String tenantId) {
+			asked.add("subscription:" + tenantId);
+			return Optional.of(new SubscriptionSummary(tenantId, TenantPlan.PROFESSIONAL, "ACTIVE", null, null, null,
+					null));
+		}
+
+		@Override
+		public List<InvoiceSummary> invoices(String tenantId, int offset, int limit) {
+			asked.add("invoices:" + tenantId + ":" + offset + ":" + limit);
+			return List.of(new InvoiceSummary("inv-1", tenantId, new java.math.BigDecimal("49.00"), "EUR", "OPEN",
+					Instant.parse("2026-01-01T00:00:00Z"), null, "ext-1"));
+		}
+
+		@Override
+		public long invoiceCount(String tenantId) {
+			asked.add("count:" + tenantId);
+			return 2L;
+		}
+
+		@Override
+		public SubscriptionSummary cancel(String tenantId) {
+			asked.add("cancel:" + tenantId);
+			return new SubscriptionSummary(tenantId, TenantPlan.PROFESSIONAL, "CANCELLED", null, null, null,
+					Instant.parse("2026-02-01T00:00:00Z"));
+		}
+	}
+
 	// ── support ──────────────────────────────────────────────────────────────────────────
 
 	private record Fixture(DefaultTenantConsoleService service, TenantAdminService admin,
@@ -514,10 +666,15 @@ class DefaultTenantConsoleServiceTest {
 
 	/** Runs the test body against a real H2 registry, inside the context that owns it. */
 	private static void console(TenantConsoleAuthorizer authorizer, Consumer<Fixture> body) {
-		console(authorizer, null, body);
+		console(authorizer, null, null, body);
 	}
 
 	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, Consumer<Fixture> body) {
+		console(authorizer, audit, null, body);
+	}
+
+	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, BillingSupport billing,
+			Consumer<Fixture> body) {
 		SimpleDriverDataSource dataSource = new SimpleDriverDataSource();
 		dataSource.setDriverClass(org.h2.Driver.class);
 		dataSource.setUrl("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
@@ -546,7 +703,7 @@ class DefaultTenantConsoleServiceTest {
 					TenantOnboardingService onboarding = mock(TenantOnboardingService.class);
 					TenantOffboardingService offboarding = mock(TenantOffboardingService.class);
 					body.accept(new Fixture(new DefaultTenantConsoleService(entityManager, admin, onboarding, offboarding,
-							new TenantLifecycleProperties(), authorizer, null, null, audit), admin, onboarding,
+							new TenantLifecycleProperties(), authorizer, null, null, audit, billing), admin, onboarding,
 							offboarding));
 				});
 	}

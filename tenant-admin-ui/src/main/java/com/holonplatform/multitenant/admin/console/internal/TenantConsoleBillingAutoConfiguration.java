@@ -40,4 +40,16 @@ public class TenantConsoleBillingAutoConfiguration {
 		RoundingMode rounding = properties != null ? properties.getRoundingMode() : RoundingMode.HALF_UP;
 		return new BillingPlanChangeSupport(billingService, lifecycleService, priceProvider.getIfAvailable(), rounding);
 	}
+
+	/**
+	 * The subscription and invoice half of the console. It needs only {@code TenantBillingService},
+	 * so an application that keeps plan changes to tenant admins (and switches the console's plan
+	 * change off) still gets the subscription panel, its invoices and the cancellation.
+	 */
+	@Bean
+	@ConditionalOnMissingBean(BillingSupport.class)
+	@ConditionalOnBean(TenantBillingService.class)
+	public BillingSupport tenantBillingSupport(TenantBillingService billingService) {
+		return new TenantBillingSupport(billingService);
+	}
 }

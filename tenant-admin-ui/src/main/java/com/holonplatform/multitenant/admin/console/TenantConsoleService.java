@@ -157,6 +157,36 @@ public interface TenantConsoleService {
 	 */
 	PlanChangeOutcome changePlan(String tenantId, TenantPlan newPlan);
 
+	// ── subscription and invoices (only when billing is on the classpath) ────────────────
+
+	/**
+	 * Whether the console can read a subscription and its invoices at all. Unlike
+	 * {@link #planChangeSupported()}, this does not depend on the plan change being enabled: an
+	 * application that keeps plan changes to tenant admins still gets the invoices.
+	 */
+	default boolean billingSupported() {
+		return false;
+	}
+
+	/** One page of the tenant's invoices, newest first. Empty when billing is absent. */
+	default List<InvoiceSummary> invoices(String tenantId, int offset, int limit) {
+		return List.of();
+	}
+
+	/** How many invoices the tenant has; zero when billing is absent. */
+	default long invoiceCount(String tenantId) {
+		return 0L;
+	}
+
+	/**
+	 * Cancels the tenant's subscription. Access continues until the end of the paid period.
+	 *
+	 * @throws IllegalStateException when the console cannot change a subscription
+	 */
+	default SubscriptionSummary cancelSubscription(String tenantId) {
+		throw new IllegalStateException("The tenant console cannot cancel a subscription: billing is not available");
+	}
+
 	// ── audit trail (only when tenant-audit is present) ──────────────────────────────────
 
 	/** Whether the console can show a tenant's audit trail at all. */
@@ -170,6 +200,43 @@ public interface TenantConsoleService {
 
 	/** How many audit entries the tenant has; zero when the console has no audit module. */
 	long auditEntryCount(String tenantId);
+
+	/**
+	 * The action names the audit module records, so the audit tab offers the module's own set
+	 * rather than a copy of it. Empty when the console has no audit module.
+	 */
+	default List<String> auditActions() {
+		return List.of();
+	}
+
+	/** The severity names the audit module records. Empty when the console has no audit module. */
+	default List<String> auditSeverities() {
+		return List.of();
+	}
+
+	/**
+	 * One page of the tenant's audit entries narrowed by one filter, newest first.
+	 *
+	 * <p>The audit module narrows a trail by action <em>or</em> by severity, so a combination is
+	 * refused rather than answered from a page whose size nobody knows.
+	 *
+	 * @param severity the severity to keep, or null for every severity
+	 * @param action   the action to keep, or null for every action
+	 * @throws IllegalArgumentException when both filters are given, or a name is not one the audit
+	 *         module records
+	 */
+	default List<AuditEntrySummary> auditEntries(String tenantId, String severity, String action, int offset,
+			int limit) {
+		return List.of();
+	}
+
+	/**
+	 * How many entries the filter selects, or empty when the audit module cannot count it - which
+	 * is the case for an action filter. The console reports an unknown total as unknown.
+	 */
+	default Optional<Long> auditEntryCount(String tenantId, String severity, String action) {
+		return Optional.empty();
+	}
 
 	/**
 	 * Verifies the tenant's tamper-evidence chain.

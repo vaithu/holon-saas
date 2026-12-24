@@ -3,12 +3,17 @@ package com.holonplatform.multitenant.admin.console.internal;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
 
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
+import com.holonplatform.multitenant.audit.AuditAction;
 import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditExportFormat;
+import com.holonplatform.multitenant.audit.AuditSeverity;
 import com.holonplatform.multitenant.audit.AuditExportService;
 import com.holonplatform.multitenant.audit.AuditIntegrityService;
 import com.holonplatform.multitenant.audit.AuditIntegrityVerification;
@@ -61,6 +66,101 @@ class TenantAuditSupport implements AuditSupport {
 	@Override
 	public long count(String tenantId) {
 		return SystemPermissionContext.callAsSystem(() -> auditService.count(tenantId));
+	}
+
+	@Override
+	public List<String> actionNames() {
+		return Arrays.stream(AuditAction.values()).map(Enum::name).toList();
+	}
+
+	@Override
+	public List<String> severityNames() {
+		return Arrays.stream(AuditSeverity.values()).map(Enum::name).toList();
+	}
+
+	@Override
+	public List<AuditEntrySummary> entries(String tenantId, String severity, String action, int offset, int limit) {
+		// The filters are resolved before anything is read: a refused filter must not cost a query.
+		rejectBoth(severity, action);
+		AuditSeverity severityFilter = severity(severity);
+		AuditAction actionFilter = action(action);
+		return SystemPermissionContext.callAsSystem(() -> {
+			List<AuditEntry> found;
+			if (severityFilter != null) {
+				found = auditService.findByTenantAndSeverity(tenantId, severityFilter, offset, limit);
+			} else if (actionFilter != null) {
+				found = auditService.findByTenantAndAction(tenantId, actionFilter, offset, limit);
+			} else {
+				found = auditService.findByTenant(tenantId, offset, limit);
+			}
+			return found.stream().map(TenantAuditSupport::summary).toList();
+		});
+	}
+
+	@Override
+	public Optional<Long> count(String tenantId, String severity, String action) {
+		rejectBoth(severity, action);
+		AuditSeverity severityFilter = severity(severity);
+		AuditAction actionFilter = action(action);
+		if (actionFilter != null) {
+			// The audit module counts a severity, not an action: saying "0" or "the whole trail"
+			// would both be wrong, so the console reports the total as unknown.
+			return Optional.empty();
+		}
+		return Optional.of(SystemPermissionContext.callAsSystem(() -> severityFilter == null
+				? auditService.count(tenantId)
+				: auditService.countBySeverity(tenantId, severityFilter)));
+	}
+
+	/**
+	 * Refuses a combination the audit module cannot answer.
+	 *
+	 * <p>It narrows a trail by action or by severity, and counts a severity but not an action. A
+	 * page narrowed by both would be a page whose size nobody knows, so the console refuses the
+	 * combination instead of showing one filter's rows and the other filter's claim.
+	 */
+	private static void rejectBoth(String severity, String action) {
+		if (isSet(severity) && isSet(action)) {
+			throw new IllegalArgumentException("The audit module narrows a trail by action or by severity, not by "
+					+ "both: the console shows one filter at a time, so the page it shows is the page it counted");
+		}
+	}
+
+	private static boolean isSet(String value) {
+		return value != null && !value.isBlank();
+	}
+
+	/**
+	 * The severity a filter names, or null when it names none.
+	 *
+	 * @throws IllegalArgumentException when the name is not a severity the audit module records
+	 */
+	private static AuditSeverity severity(String name) {
+		if (!isSet(name)) {
+			return null;
+		}
+		try {
+			return AuditSeverity.valueOf(name.trim().toUpperCase(Locale.ROOT));
+		} catch (RuntimeException e) {
+			throw new IllegalArgumentException("The audit module records the severities "
+					+ Arrays.toString(AuditSeverity.values()) + ", not '" + name + "'");
+		}
+	}
+
+	/**
+	 * The action a filter names, or null when it names none.
+	 *
+	 * @throws IllegalArgumentException when the name is not an action the audit module records
+	 */
+	private static AuditAction action(String name) {
+		if (!isSet(name)) {
+			return null;
+		}
+		try {
+			return AuditAction.valueOf(name.trim().toUpperCase(Locale.ROOT));
+		} catch (RuntimeException e) {
+			throw new IllegalArgumentException("The audit module does not record an action '" + name + "'");
+		}
 	}
 
 	@Override

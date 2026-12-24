@@ -105,6 +105,13 @@
         </dependency>
 
         <!--
+            Billing is deliberately absent: the console's subscription panel is compiled and unit
+            tested against it, but reading a subscription through the billing module fails in this
+            environment (Holon's bean model still selects Subscription's computed getters, see
+            docs/tenant-admin-ui.md), so the harness does not put a broken tab on screen.
+        -->
+
+        <!--
             JPA for the tenant registry, as saas-demo wires it: the Holon JPA auto-configuration
             registers the EntityManagerFactory the platform modules and the console service read
             the registry through, and Spring Data provides the repository proxy.

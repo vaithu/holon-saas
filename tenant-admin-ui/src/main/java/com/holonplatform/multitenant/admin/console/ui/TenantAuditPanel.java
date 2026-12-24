@@ -23,12 +23,17 @@ import com.vaadin.flow.component.select.Select;
 import com.vaadin.flow.server.streams.DownloadHandler;
 
 /**
- * The tenant's audit trail: the newest entries, the state of the tamper-evidence chain, and the
- * export an auditor asks for.
+ * The tenant's audit trail: the newest entries, narrowed by the one filter the audit module can
+ * answer, the state of the tamper-evidence chain, and the export an auditor asks for.
  *
  * <p>Nothing here decides anything: every block is a service call that authorizes itself, and a
  * refusal is shown rather than swallowed. The trail is paged in the database, so the tab shows one
  * bounded page and says so - the export is what contains everything.
+ *
+ * <h2>Why one filter at a time</h2>
+ * <p>The audit module narrows a trail by action or by severity, and counts a severity but not an
+ * action. Offering both at once would show a page whose size nobody knows, so choosing one clears
+ * the other and the service refuses the combination as well.
  */
 final class TenantAuditPanel {
 
@@ -40,7 +45,11 @@ final class TenantAuditPanel {
 
 	static Component of(TenantConsoleService service, TenantDetails tenant, int pageSize) {
 		String tenantId = tenant.getTenantId();
-		long total = service.auditEntryCount(tenantId);
+
+		Select<String> severity = filter("Severity", "All severities", service.auditSeverities());
+		Select<String> action = filter("Action", "All actions", service.auditActions());
+
+		Paragraph note = new Paragraph();
 
 		KeyValueList chain = Components.keyValueList().asFields();
 		chain.addItem("Chain", "Not verified yet");
@@ -53,14 +62,10 @@ final class TenantAuditPanel {
 		verify.setWidthFull();
 		export.setWidthFull();
 
-		Paragraph note = new Paragraph(total > pageSize
-				? "Showing the newest " + pageSize + " of " + total + " entries. The export contains all of them."
-				: total + (total == 1 ? " entry." : " entries."));
-
 		// The type witness matters: without it the row loader's parameter is inferred as Object.
 		DetailList<TenantDetails, AuditEntrySummary> entries = Components
 				.<TenantDetails, AuditEntrySummary>detailList("Audit trail", AuditEntrySummary.class,
-						item -> service.auditEntries(item.getTenantId(), 0, pageSize))
+						item -> load(service, item.getTenantId(), severity.getValue(), action.getValue(), pageSize))
 				.column(AuditEntrySummary::createdAt, "When")
 				.column(AuditEntrySummary::action, "Action")
 				.column(AuditEntrySummary::actor, "Actor")
@@ -68,17 +73,88 @@ final class TenantAuditPanel {
 				.column(AuditEntrySummary::description, "Description")
 				.emptyState("No audit entries", "Nothing was recorded for this tenant.")
 				.build();
-		entries.onItemSelected(tenant);
+
+		Runnable reload = () -> {
+			note.setText(note(service, tenantId, severity.getValue(), action.getValue(), pageSize));
+			entries.onItemSelected(tenant);
+		};
+
+		severity.addValueChangeListener(event -> {
+			if (event.getValue() != null && action.getValue() != null) {
+				// One filter at a time: the other one is cleared rather than combined with it.
+				action.clear();
+			}
+			reload.run();
+		});
+		action.addValueChangeListener(event -> {
+			if (event.getValue() != null && severity.getValue() != null) {
+				severity.clear();
+			}
+			reload.run();
+		});
 
 		// A row is a twelve-column grid and a bare child takes one column, which is narrower than a
-		// label: each action therefore declares its own span - half the width below the desktop
+		// label: each control therefore declares its own span - half the width below the desktop
 		// breakpoint, a quarter of it above.
+		Div filters = Components.row()
+				.add(Components.column().span(6).at(ViewMode.DESKTOP, 4).add(severity).build(),
+						Components.column().span(6).at(ViewMode.DESKTOP, 4).add(action).build())
+				.build();
 		Div actions = Components.row()
 				.add(Components.column().span(6).at(ViewMode.DESKTOP, 4).add(verify).build(),
 						Components.column().span(6).at(ViewMode.DESKTOP, 4).add(export).build())
 				.build();
 
-		return Components.column().add(actions, note, chain, entries).build();
+		reload.run();
+
+		return Components.column().add(filters, actions, note, chain, entries).build();
+	}
+
+	private static Select<String> filter(String label, String emptyCaption, List<String> items) {
+		Select<String> select = new Select<>();
+		select.setLabel(label);
+		select.setItems(items);
+		select.setEmptySelectionAllowed(true);
+		select.setEmptySelectionCaption(emptyCaption);
+		select.setWidthFull();
+		return select;
+	}
+
+	/** One page of the filtered trail; a refusal is shown and the list is left empty. */
+	private static List<AuditEntrySummary> load(TenantConsoleService service, String tenantId, String severity,
+			String action, int pageSize) {
+		try {
+			return service.auditEntries(tenantId, severity, action, 0, pageSize);
+		} catch (RuntimeException e) {
+			Notification.show(TenantsListView.message(e), 8000, Notification.Position.MIDDLE);
+			return List.of();
+		}
+	}
+
+	/**
+	 * What the page shows, stated honestly: a count when the audit module can count the filter, and
+	 * "the export contains everything" when it cannot.
+	 */
+	private static String note(TenantConsoleService service, String tenantId, String severity, String action,
+			int pageSize) {
+		Optional<Long> total;
+		try {
+			total = service.auditEntryCount(tenantId, severity, action);
+		} catch (RuntimeException e) {
+			return TenantsListView.message(e);
+		}
+		String narrowed = action != null ? " for action " + action
+				: severity != null ? " for severity " + severity : "";
+		if (total.isEmpty()) {
+			return "Showing the newest " + pageSize + " entries" + narrowed
+					+ ". The audit module cannot count this filter, and the export contains the whole trail.";
+		}
+		long count = total.get();
+		if (count > pageSize) {
+			return "Showing the newest " + pageSize + " of " + count + " entries" + narrowed
+					+ ". The export contains all of them.";
+		}
+		return count + (count == 1 ? " entry" : " entries") + narrowed + ".";
 	}
 
 	private static void verify(TenantConsoleService service, String tenantId, KeyValueList chain) {

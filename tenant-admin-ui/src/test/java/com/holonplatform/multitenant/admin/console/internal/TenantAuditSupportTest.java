@@ -3,9 +3,12 @@ package com.holonplatform.multitenant.admin.console.internal;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.OutputStream;
@@ -96,6 +99,55 @@ class TenantAuditSupportTest {
 				.isInstanceOf(IllegalArgumentException.class)
 				.hasMessageContaining("JSONL");
 		org.mockito.Mockito.verifyNoInteractions(exportService);
+	}
+
+	@Test
+	void aSeverityFilterReadsTheFilteredTrailAndCountsIt() {
+		when(auditService.findByTenantAndSeverity("acme", AuditSeverity.WARNING, 0, 2)).thenReturn(List.of(
+				AuditEntry.builder("acme", AuditAction.TENANT_SUSPENDED).actor("ops@acme.example")
+						.severity(AuditSeverity.WARNING).build()));
+		when(auditService.countBySeverity("acme", AuditSeverity.WARNING)).thenReturn(3L);
+
+		assertThat(support.entries("acme", "warning", null, 0, 2)).hasSize(1);
+		assertThat(support.count("acme", "warning", null)).contains(3L);
+	}
+
+	@Test
+	void anActionFilterReadsTheFilteredTrailAndHasNoCount() {
+		when(auditService.findByTenantAndAction("acme", AuditAction.LOGIN, 0, 2)).thenReturn(List.of(
+				AuditEntry.builder("acme", AuditAction.LOGIN).actor("ops@acme.example").build()));
+
+		assertThat(support.entries("acme", null, "LOGIN", 0, 2)).hasSize(1);
+		// The audit module counts a severity, not an action: an unknown total stays unknown.
+		assertThat(support.count("acme", null, "LOGIN")).isEmpty();
+		verify(auditService, never()).count(anyString());
+	}
+
+	@Test
+	void bothFiltersAreRefusedBeforeAnythingIsRead() {
+		assertThatThrownBy(() -> support.entries("acme", "WARNING", "LOGIN", 0, 2))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("not by both");
+		assertThatThrownBy(() -> support.count("acme", "WARNING", "LOGIN"))
+				.isInstanceOf(IllegalArgumentException.class);
+		verifyNoInteractions(auditService);
+	}
+
+	@Test
+	void aFilterTheAuditModuleDoesNotRecordIsRefused() {
+		assertThatThrownBy(() -> support.entries("acme", "FATAL", null, 0, 2))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("INFO");
+		assertThatThrownBy(() -> support.entries("acme", null, "NOPE", 0, 2))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("NOPE");
+		verifyNoInteractions(auditService);
+	}
+
+	@Test
+	void theFilterNamesComeFromTheAuditModule() {
+		assertThat(support.severityNames()).containsExactly("INFO", "WARNING", "CRITICAL");
+		assertThat(support.actionNames()).contains("LOGIN", "TENANT_SUSPENDED");
 	}
 
 	@Test

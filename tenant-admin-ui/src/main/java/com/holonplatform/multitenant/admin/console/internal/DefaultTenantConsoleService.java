@@ -23,6 +23,7 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
+import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
@@ -90,6 +91,8 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	static final String RESUME = "console.resume";
 	static final String EXPORT = "console.export";
 	static final String PLAN_CHANGE = "console.planchange";
+	static final String BILLING = "console.billing";
+	static final String CANCEL_SUBSCRIPTION = "console.cancel-subscription";
 	static final String AUDIT = "console.audit";
 
 	private static final String SELECT = "select t from tenantdetails t";
@@ -110,11 +113,14 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	private final PlanChangeSupport planChange;
 	/** Null when the audit module is absent. */
 	private final AuditSupport audit;
+	/** Null when billing is absent. */
+	private final BillingSupport billing;
 
 	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
 			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
 			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
-			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit) {
+			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
+			BillingSupport billing) {
 		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
 		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
 		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
@@ -125,6 +131,7 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		this.exportHandler = exportHandler;
 		this.planChange = planChange;
 		this.audit = audit;
+		this.billing = billing;
 	}
 
 	// ── reading the registry ─────────────────────────────────────────────────────────────
@@ -369,10 +376,56 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	@Override
 	public Optional<SubscriptionSummary> subscription(String tenantId) {
 		authorizer.authorize(READ);
-		if (!planChangeSupported()) {
-			return Optional.empty();
+		if (planChangeSupported()) {
+			return withTenant(tenantId, planChange::subscription);
 		}
-		return withTenant(tenantId, planChange::subscription);
+		// A console that may not change a plan still shows the subscription it cannot change.
+		if (billingSupported()) {
+			return withTenant(tenantId, billing::subscription);
+		}
+		return Optional.empty();
+	}
+
+	// ── subscription and invoices ────────────────────────────────────────────────────────
+
+	@Override
+	public boolean billingSupported() {
+		return billing != null && billing.available();
+	}
+
+	@Override
+	public List<InvoiceSummary> invoices(String tenantId, int offset, int limit) {
+		authorizer.authorize(BILLING);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		if (!billingSupported()) {
+			return List.of();
+		}
+		return inTenant(tenantId, id -> billing.invoices(id, offset, limit)).orElse(List.of());
+	}
+
+	@Override
+	public long invoiceCount(String tenantId) {
+		authorizer.authorize(BILLING);
+		if (!billingSupported()) {
+			return 0L;
+		}
+		return inTenant(tenantId, billing::invoiceCount).orElse(0L);
+	}
+
+	@Override
+	public SubscriptionSummary cancelSubscription(String tenantId) {
+		authorizer.authorize(CANCEL_SUBSCRIPTION);
+		if (!billingSupported()) {
+			throw new IllegalStateException("The tenant console cannot cancel a subscription: billing is not "
+					+ "available");
+		}
+		return inTenant(tenantId, billing::cancel)
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
 	}
 
 	@Override
@@ -427,6 +480,45 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 			return 0L;
 		}
 		return inTenant(tenantId, audit::count).orElse(0L);
+	}
+
+	@Override
+	public List<String> auditActions() {
+		authorizer.authorize(AUDIT);
+		return auditSupported() ? audit.actionNames() : List.of();
+	}
+
+	@Override
+	public List<String> auditSeverities() {
+		authorizer.authorize(AUDIT);
+		return auditSupported() ? audit.severityNames() : List.of();
+	}
+
+	@Override
+	public List<AuditEntrySummary> auditEntries(String tenantId, String severity, String action, int offset,
+			int limit) {
+		authorizer.authorize(AUDIT);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		if (!auditSupported()) {
+			return List.of();
+		}
+		return inTenant(tenantId, id -> audit.entries(id, severity, action, offset, limit)).orElse(List.of());
+	}
+
+	@Override
+	public Optional<Long> auditEntryCount(String tenantId, String severity, String action) {
+		authorizer.authorize(AUDIT);
+		if (!auditSupported()) {
+			return Optional.empty();
+		}
+		// withTenant rather than inTenant: the adapter already answers "unknown" with an empty
+		// optional, and wrapping it again would turn a known answer into a missing one.
+		return withTenant(tenantId, id -> audit.count(id, severity, action));
 	}
 
 	@Override

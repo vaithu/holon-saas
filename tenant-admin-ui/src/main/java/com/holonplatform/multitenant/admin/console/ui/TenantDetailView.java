@@ -14,6 +14,7 @@ import java.util.Optional;
 
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
@@ -23,8 +24,10 @@ import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
+import com.holonplatform.vaadin.flow.components.support.ViewMode;
 import com.iyensoft.vaadin.flow.components.AccessPolicy;
 import com.iyensoft.vaadin.flow.components.Components;
+import com.iyensoft.vaadin.flow.components.DetailList;
 import com.iyensoft.vaadin.flow.components.EntityFormMode;
 import com.iyensoft.vaadin.flow.components.HeroStrip;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
@@ -37,8 +40,12 @@ import com.iyensoft.vaadin.flow.internal.components.entity.EntityDetailView;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
+import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.dialog.Dialog;
 import com.vaadin.flow.component.html.Anchor;
+import com.vaadin.flow.component.html.Div;
+import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.component.notification.Notification;
@@ -128,7 +135,8 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.panel("Preferences", TenantDetailView::preferences)
 						.tab("Provisioning", this::provisioning)
 						.tab("Offboarding", this::offboarding)
-						.tab("Subscription", tenant -> service.planChangeSupported(), this::subscription)
+						.tab("Subscription", tenant -> service.planChangeSupported() || service.billingSupported(),
+							this::subscription)
 					.tab("Audit", tenant -> service.auditSupported(), this::audit)
 						.tab("Features", TenantDetailView::features)
 						.tab("Attributes", TenantDetailView::attributes)
@@ -346,20 +354,91 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		return TenantAuditPanel.of(service, tenant, properties.getAuditPageSize());
 	}
 
+	/**
+	 * What the tenant subscribes to, what it was billed, and the one action an operator may take
+	 * here: cancelling the subscription. The invoices are paged in the database, so the tab shows
+	 * one bounded page and says how many there are.
+	 */
 	private Component subscription(TenantDetails tenant) {
+		String tenantId = tenant.getTenantId();
+
 		KeyValueList list = Components.keyValueList();
-		Optional<SubscriptionSummary> subscription = service.subscription(tenant.getTenantId());
+		Optional<SubscriptionSummary> subscription = service.subscription(tenantId);
 		if (subscription.isEmpty()) {
 			list.addItem("No subscription", "This tenant has none");
-			return list;
+		} else {
+			SubscriptionSummary summary = subscription.get();
+			list.addItem("Plan", label(summary.plan()));
+			list.addItem("Status", summary.status());
+			list.addItem("Period", text(summary.periodStart()) + " → " + text(summary.periodEnd()));
+			list.addItem("Trial ends", text(summary.trialEnd()));
+			list.addItem("Cancelled at", text(summary.cancelledAt()));
 		}
-		SubscriptionSummary summary = subscription.get();
-		list.addItem("Plan", label(summary.plan()));
-		list.addItem("Status", summary.status());
-		list.addItem("Period", text(summary.periodStart()) + " → " + text(summary.periodEnd()));
-		list.addItem("Trial ends", text(summary.trialEnd()));
-		list.addItem("Cancelled at", text(summary.cancelledAt()));
-		return list;
+
+		Button cancel = new Button("Cancel subscription", event -> confirmCancel(tenant));
+		cancel.setEnabled(subscription.isPresent() && cancellable(subscription.get()));
+		cancel.setWidthFull();
+		// A row is a twelve-column grid and a bare child takes one column: the action declares its
+		// own span, half the width below the desktop breakpoint and a quarter of it above.
+		Div actions = Components.row()
+				.add(Components.column().span(6).at(ViewMode.DESKTOP, 4).add(cancel).build())
+				.build();
+
+		int pageSize = properties.getInvoicePageSize();
+		long total = service.invoiceCount(tenantId);
+		Paragraph note = new Paragraph(total > pageSize
+				? "Showing the newest " + pageSize + " of " + total + " invoices."
+				: total + (total == 1 ? " invoice." : " invoices."));
+
+		// The type witness matters: without it the row loader's parameter is inferred as Object.
+		DetailList<TenantDetails, InvoiceSummary> invoices = Components
+				.<TenantDetails, InvoiceSummary>detailList("Invoices", InvoiceSummary.class,
+						item -> invoices(item.getTenantId(), pageSize))
+				.column(InvoiceSummary::issuedAt, "Issued")
+				.column(InvoiceSummary::invoiceId, "Invoice")
+				.column(InvoiceSummary::status, "Status")
+				.column(InvoiceSummary::amountDue, "Amount")
+				.column(InvoiceSummary::currency, "Currency")
+				.emptyState("No invoices", "Nothing was billed to this tenant.")
+				.build();
+		invoices.onItemSelected(tenant);
+
+		return Components.column().add(list, actions, note, invoices).build();
+	}
+
+	/** One page of invoices; a refusal is shown and the list is left empty. */
+	private List<InvoiceSummary> invoices(String tenantId, int pageSize) {
+		try {
+			return service.invoices(tenantId, 0, pageSize);
+		} catch (RuntimeException e) {
+			Notification.show(TenantsListView.message(e), 8000, Notification.Position.MIDDLE);
+			return List.of();
+		}
+	}
+
+	/**
+	 * A cancelled or expired subscription is terminal: the platform refuses to move it again, so the
+	 * action is not offered rather than offered and refused.
+	 */
+	private static boolean cancellable(SubscriptionSummary summary) {
+		return !"CANCELLED".equals(summary.status()) && !"EXPIRED".equals(summary.status());
+	}
+
+	private void confirmCancel(TenantDetails tenant) {
+		Dialog dialog = new Dialog();
+		dialog.setHeaderTitle("Cancel the subscription of " + display(tenant));
+		dialog.add(new Paragraph("The tenant keeps access until the end of the period it has paid for. A cancelled "
+				+ "subscription cannot be resumed: a new one has to be created."));
+
+		Button confirm = new Button("Cancel subscription", event -> {
+			dialog.close();
+			run(display(tenant) + " subscription cancelled",
+					() -> service.cancelSubscription(tenant.getTenantId()));
+		});
+		confirm.addThemeVariants(ButtonVariant.ERROR);
+
+		dialog.getFooter().add(new Button("Keep it", event -> dialog.close()), confirm);
+		dialog.open();
 	}
 
 	private static Component features(TenantDetails tenant) {

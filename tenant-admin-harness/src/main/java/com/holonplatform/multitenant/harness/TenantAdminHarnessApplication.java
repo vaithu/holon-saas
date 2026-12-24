@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.harness;
 
+import com.holonplatform.multitenant.config.TenantCoreBeanPropertyFix;
 import com.iyensoft.vaadin.flow.utils.responsive.MobileNative;
 import com.vaadin.flow.component.dependency.StyleSheet;
 import com.vaadin.flow.component.page.AppShellConfigurator;
@@ -27,6 +28,15 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 @StyleSheet("context://brand-aura-enterprise.css")
 @StyleSheet("context://app-shell.css")
 public class TenantAdminHarnessApplication implements AppShellConfigurator {
+
+	static {
+		// The platform's rule that keeps computed getters (Subscription#isAccessible(),
+		// Invoice#isPaid()) out of Holon's bean property model has to be in place before anything
+		// introspects an entity: Holon caches a class's property set the first time it sees it, and
+		// registering the rule afterwards is too late for that class. Registering it here, before
+		// the context is built, is the earliest point an application has.
+		TenantCoreBeanPropertyFix.ensureRegistered();
+	}
 
 	public static void main(String[] args) {
 		SpringApplication.run(TenantAdminHarnessApplication.class, args);

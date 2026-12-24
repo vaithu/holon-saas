@@ -28,6 +28,15 @@ async function open(page, path) {
   await page.goto(path, { waitUntil: 'domcontentloaded' });
 }
 
+/**
+ * Text in the audit trail rather than in the filter that offers the same names: the action filter
+ * lists every action the audit module records, so a plain text lookup finds its hidden options
+ * first.
+ */
+function trail(page, text) {
+  return page.locator(`:not(vaadin-select-item):text-is("${text}")`).first();
+}
+
 async function shot(page, name) {
   await page.waitForTimeout(600);
   await noOverflow(page);
@@ -68,7 +77,7 @@ test.describe('tenants desktop', () => {
     await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
 
     await page.getByRole('tab', { name: 'Audit' }).click();
-    await expect(page.getByText('TENANT_ONBOARDED').first()).toBeVisible();
+    await expect(trail(page, 'TENANT_ONBOARDED')).toBeVisible();
     await expect(page.getByText('Not verified yet').first()).toBeVisible();
 
     await page.getByRole('button', { name: 'Verify chain' }).click();
@@ -78,6 +87,64 @@ test.describe('tenants desktop', () => {
     await page.getByRole('button', { name: 'Export…' }).click();
     await page.getByRole('dialog').getByRole('button', { name: 'Export', exact: true }).click();
     await expect(page.getByRole('link', { name: 'Download the export' })).toBeVisible();
+  });
+
+  test('audit tab narrows the trail with one filter at a time', async ({ page }) => {
+    await open(page, '/tenants/hooli');
+    await expect(page.getByText('billing@hooli.example').first()).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole('tab', { name: 'Audit' }).click();
+    await expect(trail(page, 'TENANT_SUSPENDED')).toBeVisible();
+
+    // The two filters are the audit module's own sets, offered one at a time.
+    const filters = page.locator('vaadin-select');
+    await expect(filters).toHaveCount(2);
+
+    await filters.nth(0).click();
+    await page.getByRole('option', { name: 'WARNING', exact: true }).click();
+    await expect(page.getByText(/for severity WARNING/)).toBeVisible();
+    await shot(page, 'tenants-desktop-audit-severity');
+
+    // Choosing an action clears the severity: a combination would be a page nobody can count.
+    await filters.nth(1).click();
+    await page.getByRole('option', { name: 'LOGIN', exact: true }).click();
+    await expect(page.getByText(/cannot count this filter/)).toBeVisible();
+    await expect(trail(page, 'Operator signed in')).toBeVisible();
+    await expect(filters.nth(0)).toHaveJSProperty('value', '');
+    await shot(page, 'tenants-desktop-audit-action');
+  });
+
+  // Billing is not on the harness classpath: reading a subscription through the billing module fails
+  // in this environment (see docs/tenant-admin-ui.md), so these run only against a harness that
+  // has it, with HARNESS_BILLING=1. The condition is checked inside the test: a skip declared in
+  // the describe body would skip every test of the block.
+  test('subscription tab lists the invoices and cancels the subscription', async ({ page }) => {
+    test.skip(!process.env.HARNESS_BILLING, 'the harness has no billing module');
+    await open(page, '/tenants/massive');
+    await expect(page.getByText('ops@massive.example').first()).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole('tab', { name: 'Subscription' }).click();
+    await expect(page.getByText('2 invoices.')).toBeVisible();
+    await expect(trail(page, 'inv-massive-1')).toBeVisible();
+    await shot(page, 'tenants-desktop-subscription');
+
+    // A cancelled subscription is terminal, and the registry is a file that survives a restart, so
+    // a second run finds the action already gone.
+    const cancel = page.getByRole('button', { name: 'Cancel subscription' }).first();
+    if (await cancel.isEnabled()) {
+      await cancel.click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog.getByText(/cannot be resumed/)).toBeVisible();
+      await dialog.getByRole('button', { name: 'Cancel subscription', exact: true }).click();
+      await expect(page.getByText('Massive Dynamic subscription cancelled')).toBeVisible({ timeout: 30_000 });
+
+      await page.getByRole('tab', { name: 'Subscription' }).click();
+      await expect(page.getByText('CANCELLED', { exact: true }).first()).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Cancel subscription' }).first()).toBeDisabled();
+      await shot(page, 'tenants-desktop-subscription-cancelled');
+    } else {
+      await expect(page.getByText('CANCELLED', { exact: true }).first()).toBeVisible();
+    }
   });
 
   test('termination cannot be confirmed until the reason and the tenant id are given', async ({ page }) => {
@@ -139,8 +206,29 @@ test.describe('tenants phone', () => {
     await open(page, '/tenants/acme');
     await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
     await page.getByRole('tab', { name: 'Audit' }).click();
-    await expect(page.getByText('TENANT_ONBOARDED').first()).toBeVisible();
+    await expect(trail(page, 'TENANT_ONBOARDED')).toBeVisible();
     await shot(page, 'tenants-phone-audit');
+  });
+
+  test('subscription tab on a phone', async ({ page }) => {
+    test.skip(!process.env.HARNESS_BILLING, 'the harness has no billing module');
+    await open(page, '/tenants/acme');
+    await expect(page.getByText('ops@acme.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Subscription' }).click();
+    await expect(page.getByText('2 invoices.')).toBeVisible();
+    await shot(page, 'tenants-phone-subscription');
+  });
+
+  test('audit filters on a phone', async ({ page }) => {
+    await open(page, '/tenants/hooli');
+    await expect(page.getByText('billing@hooli.example').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('tab', { name: 'Audit' }).click();
+    await expect(trail(page, 'TENANT_SUSPENDED')).toBeVisible();
+
+    await page.locator('vaadin-select').nth(0).click();
+    await page.getByRole('option', { name: 'WARNING', exact: true }).click();
+    await expect(page.getByText(/for severity WARNING/)).toBeVisible();
+    await shot(page, 'tenants-phone-audit-filter');
   });
 });
 

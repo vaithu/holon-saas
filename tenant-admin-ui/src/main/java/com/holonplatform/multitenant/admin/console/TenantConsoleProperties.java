@@ -41,6 +41,12 @@ public class TenantConsoleProperties {
 	private int auditPageSize = 50;
 
 	/**
+	 * How many of the newest invoices the subscription tab shows. Invoices are paged in the
+	 * database; the tab shows one bounded page and says so.
+	 */
+	private int invoicePageSize = 25;
+
+	/**
 	 * Whether the console ships its own operator sign-in: a sign-in view, a sign-out view and -
 	 * when the application declares no {@code SecurityFilterChain} of its own - a filter chain that
 	 * requires an authenticated caller.
@@ -104,6 +110,14 @@ public class TenantConsoleProperties {
 
 	public void setAuditPageSize(int auditPageSize) {
 		this.auditPageSize = auditPageSize;
+	}
+
+	public int getInvoicePageSize() {
+		return invoicePageSize;
+	}
+
+	public void setInvoicePageSize(int invoicePageSize) {
+		this.invoicePageSize = invoicePageSize;
 	}
 
 	public boolean isSignInEnabled() {

@@ -62,7 +62,7 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Screen | What it offers |
 |---|---|
 | List | Every tenant in display-name order, status and plan chips, search by name or id, per-row suspend / activate / terminate, "New tenant" |
-| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription (with billing), audit (with audit), features and attributes; suspend with a reason, activate, resume provisioning, change plan, begin offboarding, resume termination, download export, terminate |
+| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), audit with action and severity filters (with audit), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
 | New tenant | The six fields `TenantOnboardingService.onboard` takes; a duplicate id or a provisioning failure comes back as a save error |
 | Edit tenant | The registry fields an operator may correct (name, locale, time zone, theme). The plan and the status are refused here: they are lifecycle state |
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
@@ -70,6 +70,19 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 The list declares no sortable column and no advanced filter panel on purpose. The console translates
 a closed set of filters (the status and plan chips) and refuses anything else, and a Holon
 `QuerySort` cannot be read back — a sort that was ignored would be a list that lies about its order.
+
+The audit tab narrows the trail by **action or by severity, one at a time**: that is what the audit
+module can answer, and it counts a severity but not an action. Choosing one filter clears the other,
+the service refuses a combination rather than answering it from a page whose size nobody knows, and
+an action filter says so instead of showing a total it cannot compute. The names in the two filters
+come from the audit module itself, so the screen never carries a copy of its enums.
+
+The subscription tab shows the subscription, one bounded page of its invoices, and the cancellation.
+It needs only `TenantBillingService`, so an application that keeps plan changes to tenant admins
+(`holon.tenant.console.plan-change-enabled=false`) still gets the invoices. Cancellation runs in
+the platform's `SystemPermissionContext` — the billing writes are guarded by a tenant-bound
+permission an operator does not have — and is not offered for a subscription that is already
+cancelled or expired, because those states are terminal.
 
 ## Authorization
 
@@ -157,7 +170,15 @@ Every bean backs off when the application declares its own.
   the panel rather than collapsing into rows; the page itself never overflows.
 - Plan change needs billing on the classpath and a price for both plans; the platform never guesses
   money, so an unpriceable change cannot be confirmed.
-- The list is not sortable and the audit trail has no filters: both are deliberate, see above.
+- The list is not sortable: that is deliberate, see above. The audit trail filters by action or by
+  severity, never by both, because the audit module answers one at a time.
+- The subscription tab is compiled and unit tested, but it could not be exercised in the development
+  harness: reading a subscription through `tenant-billing` fails there with
+  `UnknownPathException: Could not resolve attribute 'accessible' of Subscription` — Holon's bean
+  model still selects the entity's computed getters (`isTrialing()`, `isAccessible()`) even though
+  `SubscriptionDatastoreHelper` registers the platform's `TenantCoreBeanPropertyFix` first. That is
+  a platform defect in the billing module, not a console one; until it is fixed the harness leaves
+  billing off its classpath and the subscription e2e tests are gated behind `HARNESS_BILLING=1`.
 - The sign-in form's identifier field is the framework's email field, so an operator account is
   identified by an email address. A deep link into the console lands on the console list after
   signing in, not on the record that was asked for.
