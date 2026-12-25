@@ -542,6 +542,9 @@ test.describe('jobs desktop', () => {
     // The grid keeps the cells it no longer shows in the DOM, so a row that went away is asserted as
     // not visible rather than as absent.
     await expect(page.getByText('Quota reconciliation').first()).toBeHidden();
+    // The framework shows "Reached end of data" for two seconds when a search narrows the list below a
+    // page; the screenshot waits for that notice to leave so it shows the settled screen.
+    await expect(page.getByText('Reached end of data', { exact: true })).toBeHidden({ timeout: 10_000 });
     await shot(page, 'jobs-desktop-search');
   });
 
