@@ -4,6 +4,8 @@ import com.holonplatform.multitenant.TenantContextTemplate;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.job.JobRun;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.quotas.QuotaDefinition;
 import com.holonplatform.multitenant.quotas.QuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.QuotaUsageProvider;
@@ -13,6 +15,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -64,6 +67,7 @@ public class QuotaReconciliationJob {
     private final Supplier<List<TenantDetails>> tenantSupplier;
     private final Duration lease;
     private final Clock clock;
+    private final JobRunRecorder recorder;
 
     public QuotaReconciliationJob(JobLock jobLock,
                                   TenantQuotaService quotaService,
@@ -81,6 +85,22 @@ public class QuotaReconciliationJob {
                                   Supplier<List<TenantDetails>> tenantSupplier,
                                   Duration lease,
                                   Clock clock) {
+        this(jobLock, quotaService, usageProviders, counterStore, tenantSupplier, lease, clock,
+                JobRunRecorder.noop());
+    }
+
+    /**
+     * @param recorder where a pass leaves word of what it did; a job that records nothing runs
+     *                 exactly as it does without one
+     */
+    public QuotaReconciliationJob(JobLock jobLock,
+                                  TenantQuotaService quotaService,
+                                  List<QuotaUsageProvider> usageProviders,
+                                  QuotaUsageCounterStore counterStore,
+                                  Supplier<List<TenantDetails>> tenantSupplier,
+                                  Duration lease,
+                                  Clock clock,
+                                  JobRunRecorder recorder) {
         this.jobLock = Objects.requireNonNull(jobLock, "jobLock must not be null");
         this.quotaService = Objects.requireNonNull(quotaService, "quotaService must not be null");
         this.usageProviders = usageProviders != null ? List.copyOf(usageProviders) : List.of();
@@ -88,6 +108,7 @@ public class QuotaReconciliationJob {
         this.tenantSupplier = Objects.requireNonNull(tenantSupplier, "tenantSupplier must not be null");
         this.lease = Objects.requireNonNull(lease, "lease must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.recorder = Objects.requireNonNull(recorder, "recorder must not be null");
     }
 
     /**
@@ -96,19 +117,34 @@ public class QuotaReconciliationJob {
      * @return the number of counters that were corrected
      */
     public long run() {
-        Optional<JobLockHandle> acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        Instant startedAt = clock.instant();
+        Optional<JobLockHandle> acquired;
+        try {
+            acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        } catch (RuntimeException e) {
+            // The sweep never started, and an operator still has to see that it was attempted.
+            record(JobRun.failed(LOCK_NAME, startedAt, clock.instant(), e));
+            throw e;
+        }
         if (acquired.isEmpty()) {
             log.debug("Quota reconciliation skipped — '{}' is held by another instance", LOCK_NAME);
+            recordSkipped(startedAt, "the lock is held by another instance");
             return 0L;
         }
         try (JobLockHandle handle = acquired.get()) {
             List<QuotaDefinition> definitions = quotaService.listDefinitions();
+            TenantList tenants = tenants();
             long repaired = 0L;
-            for (TenantDetails tenant : tenants()) {
+            long failed = 0L;
+            boolean stoppedEarly = false;
+            for (TenantDetails tenant : tenants.tenants()) {
                 try {
-                    repaired += TenantContextTemplate.call(tenant,
+                    TenantSweep sweep = TenantContextTemplate.call(tenant,
                             () -> reconcileTenant(tenant.tenantId(), definitions));
+                    repaired += sweep.repaired();
+                    failed += sweep.failed();
                 } catch (RuntimeException e) {
+                    failed++;
                     log.error("Quota reconciliation failed for tenant '{}' — continuing with the rest",
                             tenant.tenantId(), e);
                 }
@@ -117,16 +153,32 @@ public class QuotaReconciliationJob {
                 if (!handle.isHeld()) {
                     log.warn("Quota reconciliation lost lock '{}' (lease expired) — stopping this pass",
                             LOCK_NAME);
+                    stoppedEarly = true;
                     break;
                 }
             }
             log.info("Quota reconciliation corrected {} counters", repaired);
+            // A sweep that stopped early, or could not read the tenant list, did not do what it was
+            // asked to do: that is a partial sweep, never a clean one.
+            boolean clean = failed == 0 && tenants.enumerated() && !stoppedEarly;
+            String detail = "corrected " + repaired + " counter(s) across " + tenants.tenants().size()
+                    + " tenant(s)"
+                    + (tenants.enumerated() ? "" : "; the tenant list could not be read")
+                    + (stoppedEarly ? "; the lease was lost and the sweep stopped early" : "")
+                    + (failed == 0 ? "" : "; " + failed + " unit(s) failed");
+            record(clean
+                    ? JobRun.success(LOCK_NAME, startedAt, clock.instant(), repaired, detail)
+                    : JobRun.partial(LOCK_NAME, startedAt, clock.instant(), repaired, detail));
             return repaired;
+        } catch (RuntimeException e) {
+            record(JobRun.failed(LOCK_NAME, startedAt, clock.instant(), e));
+            throw e;
         }
     }
 
-    private long reconcileTenant(String tenantId, List<QuotaDefinition> definitions) {
+    private TenantSweep reconcileTenant(String tenantId, List<QuotaDefinition> definitions) {
         long repaired = 0L;
+        long failed = 0L;
         for (QuotaDefinition definition : definitions) {
             QuotaUsageProvider provider = providerFor(definition);
             if (provider == null) {
@@ -143,11 +195,12 @@ public class QuotaReconciliationJob {
                             definition.key().key(), tenantId, stored, actual);
                 }
             } catch (RuntimeException e) {
+                failed++;
                 log.error("Could not reconcile quota '{}' for tenant '{}': {}",
                         definition.key().key(), tenantId, e.getMessage(), e);
             }
         }
-        return repaired;
+        return new TenantSweep(repaired, failed);
     }
 
     private QuotaUsageProvider providerFor(QuotaDefinition definition) {
@@ -159,13 +212,42 @@ public class QuotaReconciliationJob {
         return null;
     }
 
-    private List<TenantDetails> tenants() {
+    private TenantList tenants() {
         try {
             List<TenantDetails> found = tenantSupplier.get();
-            return found != null ? found : List.of();
+            return new TenantList(found != null ? found : List.of(), true);
         } catch (RuntimeException e) {
             log.error("Could not enumerate tenants for quota reconciliation — skipping this pass", e);
-            return List.of();
+            return new TenantList(List.of(), false);
         }
+    }
+
+    // Recording must never break a sweep: a run that cannot even be described (or a recorder that
+    // misbehaves) is logged, never thrown at the job that has already finished its work.
+    private void record(JobRun run) {
+        try {
+            recorder.record(run);
+        } catch (RuntimeException e) {
+            log.warn("Could not record the '{}' run", LOCK_NAME, e);
+        }
+    }
+
+    private void recordSkipped(Instant at, String reason) {
+        try {
+            recorder.recordSkipped(LOCK_NAME, at, reason);
+        } catch (RuntimeException e) {
+            log.warn("Could not record that '{}' was skipped", LOCK_NAME, e);
+        }
+    }
+
+    /** What one tenant's sweep corrected, and how many of its keys could not be reconciled. */
+    private record TenantSweep(long repaired, long failed) {
+    }
+
+    /**
+     * The tenants of one pass and whether they could be read at all — an empty list that could not
+     * be read means something different from an empty list that was read.
+     */
+    private record TenantList(List<TenantDetails> tenants, boolean enumerated) {
     }
 }

@@ -19,6 +19,8 @@ import com.holonplatform.multitenant.billing.tax.TaxCalculator;
 import com.holonplatform.multitenant.billing.tax.TaxRule;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.job.JobRun;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
@@ -85,6 +87,7 @@ public class SubscriptionRenewalJob {
     private final Duration renewalPeriod;
     private final Duration lease;
     private final TransactionTemplate transactionTemplate;
+    private final JobRunRecorder recorder;
 
     public SubscriptionRenewalJob(BillingTenantDirectory tenantDirectory, JobLock jobLock,
             TenantBillingService billingService, DunningService dunningService,
@@ -92,6 +95,23 @@ public class SubscriptionRenewalJob {
             InvoiceNumberGenerator invoiceNumberGenerator, InvoiceDatastoreHelper invoiceHelper,
             TaxCalculator taxCalculator, TaxRule taxRule, RoundingMode roundingMode,
             Duration renewalPeriod, Duration lease, TransactionTemplate transactionTemplate) {
+        this(tenantDirectory, jobLock, billingService, dunningService, paymentCollectionService,
+                planPriceProvider, invoiceNumberGenerator, invoiceHelper, taxCalculator, taxRule,
+                roundingMode, renewalPeriod, lease, transactionTemplate, JobRunRecorder.noop());
+    }
+
+    /**
+     * @param recorder where a run leaves word of what it renewed, expired and handed to dunning; a
+     *                 job that records nothing runs exactly as it does without one
+     */
+    public SubscriptionRenewalJob(BillingTenantDirectory tenantDirectory, JobLock jobLock,
+            TenantBillingService billingService, DunningService dunningService,
+            PaymentCollectionService paymentCollectionService, PlanPriceProvider planPriceProvider,
+            InvoiceNumberGenerator invoiceNumberGenerator, InvoiceDatastoreHelper invoiceHelper,
+            TaxCalculator taxCalculator, TaxRule taxRule, RoundingMode roundingMode,
+            Duration renewalPeriod, Duration lease, TransactionTemplate transactionTemplate,
+            JobRunRecorder recorder) {
+        this.recorder = Objects.requireNonNull(recorder, "recorder must not be null");
         this.tenantDirectory = Objects.requireNonNull(tenantDirectory, "tenantDirectory must not be null");
         this.jobLock = Objects.requireNonNull(jobLock, "jobLock must not be null");
         this.billingService = Objects.requireNonNull(billingService, "billingService must not be null");
@@ -144,14 +164,24 @@ public class SubscriptionRenewalJob {
      */
     public RenewalRunReport run(Instant now) {
         Objects.requireNonNull(now, "now must not be null");
-        Optional<JobLockHandle> acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        Instant startedAt = Instant.now();
+        Optional<JobLockHandle> acquired;
+        try {
+            acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        } catch (RuntimeException ex) {
+            // The run never started, and an operator still has to see that it was attempted.
+            record(JobRun.failed(LOCK_NAME, startedAt, Instant.now(), ex));
+            throw ex;
+        }
         if (acquired.isEmpty()) {
             log.debug("Subscription renewal skipped: lock '{}' is held by another instance", LOCK_NAME);
+            recordSkipped(startedAt, "the lock is held by another instance");
             return RenewalRunReport.notRun();
         }
         try (JobLockHandle handle = acquired.get()) {
             if (!handle.isHeld()) {
                 log.warn("Subscription renewal skipped: lock '{}' is not held", LOCK_NAME);
+                recordSkipped(startedAt, "the lock was not held on acquisition");
                 return RenewalRunReport.notRun();
             }
             List<TenantDetails> tenants;
@@ -159,6 +189,9 @@ public class SubscriptionRenewalJob {
                 tenants = listTenants();
             } catch (RuntimeException ex) {
                 log.error("Subscription renewal could not list tenants: {}", ex.getMessage(), ex);
+                // Nothing was renewed because nothing could be looked at: not a clean run.
+                record(JobRun.partial(LOCK_NAME, startedAt, Instant.now(), 0L,
+                        "the tenant list could not be read"));
                 return new RenewalRunReport(0, 0, 0, 0, 1, false);
             }
             long scanned = 0;
@@ -166,10 +199,12 @@ public class SubscriptionRenewalJob {
             long expired = 0;
             long dunningStarted = 0;
             long failures = 0;
+            boolean stoppedEarly = false;
             for (TenantDetails tenant : tenants) {
                 if (!handle.isHeld()) {
                     log.warn("Subscription renewal lock '{}' was lost mid-run; stopping after {} tenant(s)",
                             LOCK_NAME, scanned);
+                    stoppedEarly = true;
                     break;
                 }
                 scanned++;
@@ -199,7 +234,21 @@ public class SubscriptionRenewalJob {
                 log.info("Subscription renewal run: scanned={}, renewed={}, expired={}, dunning={}, failures={}",
                         scanned, renewed, expired, dunningStarted, failures);
             }
+            // A run that stopped early, or lost tenants to failures, did not do what it was asked
+            // to do: that is a partial run, never a clean one.
+            long items = renewed + expired + dunningStarted;
+            boolean clean = failures == 0 && !stoppedEarly;
+            String detail = "renewed " + renewed + ", expired " + expired + " and started dunning for "
+                    + dunningStarted + " subscription(s) across " + scanned + " tenant(s)"
+                    + (stoppedEarly ? "; the lock was lost and the run stopped early" : "")
+                    + (failures == 0 ? "" : "; " + failures + " tenant(s) failed");
+            record(clean
+                    ? JobRun.success(LOCK_NAME, startedAt, Instant.now(), items, detail)
+                    : JobRun.partial(LOCK_NAME, startedAt, Instant.now(), items, detail));
             return new RenewalRunReport(scanned, renewed, expired, dunningStarted, failures, false);
+        } catch (RuntimeException ex) {
+            record(JobRun.failed(LOCK_NAME, startedAt, Instant.now(), ex));
+            throw ex;
         }
     }
 
@@ -315,6 +364,24 @@ public class SubscriptionRenewalJob {
     private List<TenantDetails> listTenants() {
         List<TenantDetails> tenants = TenantContext.callInPlatformScope(tenantDirectory::listTenants);
         return tenants != null ? tenants : List.of();
+    }
+
+    // Recording must never break a run: a run that cannot even be described (or a recorder that
+    // misbehaves) is logged, never thrown at the job that has already finished its work.
+    private void record(JobRun run) {
+        try {
+            recorder.record(run);
+        } catch (RuntimeException e) {
+            log.warn("Could not record the '{}' run", LOCK_NAME, e);
+        }
+    }
+
+    private void recordSkipped(Instant at, String reason) {
+        try {
+            recorder.recordSkipped(LOCK_NAME, at, reason);
+        } catch (RuntimeException e) {
+            log.warn("Could not record that '{}' was skipped", LOCK_NAME, e);
+        }
     }
 
     private <T> T inTransaction(Supplier<T> action) {

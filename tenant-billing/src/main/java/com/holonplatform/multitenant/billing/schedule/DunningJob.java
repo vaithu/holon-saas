@@ -7,6 +7,8 @@ import com.holonplatform.multitenant.billing.DunningRecord;
 import com.holonplatform.multitenant.billing.dunning.DunningService;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.job.JobRun;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
@@ -41,9 +43,21 @@ public class DunningJob {
     private final DunningService dunningService;
     private final Duration lease;
     private final TransactionTemplate transactionTemplate;
+    private final JobRunRecorder recorder;
 
     public DunningJob(BillingTenantDirectory tenantDirectory, JobLock jobLock,
             DunningService dunningService, Duration lease, TransactionTemplate transactionTemplate) {
+        this(tenantDirectory, jobLock, dunningService, lease, transactionTemplate, JobRunRecorder.noop());
+    }
+
+    /**
+     * @param recorder where a run leaves word of what it advanced; a job that records nothing runs
+     *                 exactly as it does without one
+     */
+    public DunningJob(BillingTenantDirectory tenantDirectory, JobLock jobLock,
+            DunningService dunningService, Duration lease, TransactionTemplate transactionTemplate,
+            JobRunRecorder recorder) {
+        this.recorder = Objects.requireNonNull(recorder, "recorder must not be null");
         this.tenantDirectory = Objects.requireNonNull(tenantDirectory, "tenantDirectory must not be null");
         this.jobLock = Objects.requireNonNull(jobLock, "jobLock must not be null");
         this.dunningService = Objects.requireNonNull(dunningService, "dunningService must not be null");
@@ -75,13 +89,23 @@ public class DunningJob {
 
     public DunningRunReport run(Instant now) {
         Objects.requireNonNull(now, "now must not be null");
-        Optional<JobLockHandle> acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        Instant startedAt = Instant.now();
+        Optional<JobLockHandle> acquired;
+        try {
+            acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        } catch (RuntimeException ex) {
+            // The run never started, and an operator still has to see that it was attempted.
+            record(JobRun.failed(LOCK_NAME, startedAt, Instant.now(), ex));
+            throw ex;
+        }
         if (acquired.isEmpty()) {
             log.debug("Dunning job skipped: lock '{}' is held by another instance", LOCK_NAME);
+            recordSkipped(startedAt, "the lock is held by another instance");
             return DunningRunReport.notRun();
         }
         try (JobLockHandle handle = acquired.get()) {
             if (!handle.isHeld()) {
+                recordSkipped(startedAt, "the lock was not held on acquisition");
                 return DunningRunReport.notRun();
             }
             List<TenantDetails> tenants;
@@ -89,6 +113,9 @@ public class DunningJob {
                 tenants = TenantContext.callInPlatformScope(tenantDirectory::listTenants);
             } catch (RuntimeException ex) {
                 log.error("Dunning job could not list tenants: {}", ex.getMessage(), ex);
+                // Nothing was processed because nothing could be looked at: not a clean run.
+                record(JobRun.partial(LOCK_NAME, startedAt, Instant.now(), 0L,
+                        "the tenant list could not be read"));
                 return new DunningRunReport(0, 0, 1, false);
             }
             if (tenants == null) {
@@ -97,10 +124,12 @@ public class DunningJob {
             long scanned = 0;
             long processed = 0;
             long failures = 0;
+            boolean stoppedEarly = false;
             for (TenantDetails tenant : tenants) {
                 if (!handle.isHeld()) {
                     log.warn("Dunning lock '{}' was lost mid-run; stopping after {} tenant(s)",
                             LOCK_NAME, scanned);
+                    stoppedEarly = true;
                     break;
                 }
                 scanned++;
@@ -122,7 +151,37 @@ public class DunningJob {
             if (processed > 0 || failures > 0) {
                 log.info("Dunning run: scanned={}, processedCases={}, failures={}", scanned, processed, failures);
             }
+            // A run that stopped early, or lost tenants to failures, did not do what it was asked
+            // to do: that is a partial run, never a clean one.
+            boolean clean = failures == 0 && !stoppedEarly;
+            String detail = "processed " + processed + " dunning case(s) across " + scanned + " tenant(s)"
+                    + (stoppedEarly ? "; the lock was lost and the run stopped early" : "")
+                    + (failures == 0 ? "" : "; " + failures + " tenant(s) failed");
+            record(clean
+                    ? JobRun.success(LOCK_NAME, startedAt, Instant.now(), processed, detail)
+                    : JobRun.partial(LOCK_NAME, startedAt, Instant.now(), processed, detail));
             return new DunningRunReport(scanned, processed, failures, false);
+        } catch (RuntimeException ex) {
+            record(JobRun.failed(LOCK_NAME, startedAt, Instant.now(), ex));
+            throw ex;
+        }
+    }
+
+    // Recording must never break a run: a run that cannot even be described (or a recorder that
+    // misbehaves) is logged, never thrown at the job that has already finished its work.
+    private void record(JobRun run) {
+        try {
+            recorder.record(run);
+        } catch (RuntimeException e) {
+            log.warn("Could not record the '{}' run", LOCK_NAME, e);
+        }
+    }
+
+    private void recordSkipped(Instant at, String reason) {
+        try {
+            recorder.recordSkipped(LOCK_NAME, at, reason);
+        } catch (RuntimeException e) {
+            log.warn("Could not record that '{}' was skipped", LOCK_NAME, e);
         }
     }
 

@@ -13,6 +13,7 @@ import com.holonplatform.multitenant.admin.lifecycle.export.TenantDataExporter;
 import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantDataPurger;
 import com.holonplatform.multitenant.job.JobLock;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.job.NoOpJobLock;
 import com.holonplatform.multitenant.lifecycle.ApplicationEventTenantCacheInvalidationPublisher;
 import com.holonplatform.multitenant.lifecycle.TenantCacheInvalidationPublisher;
@@ -207,13 +208,15 @@ public class TenantLifecycleAutoConfiguration {
 	public TenantOffboardingReaper tenantOffboardingReaper(
 			TenantOffboardingReconciler reconciler,
 			JobLock jobLock,
-			TenantLifecycleProperties properties) {
+			TenantLifecycleProperties properties,
+			ObjectProvider<JobRunRecorder> jobRunRecorder) {
 		if (!jobLock.isDistributed()) {
 			log.warn("Scheduled tenant offboarding reconciliation is using the single-instance {} "
 					+ "JobLock. In a multi-instance deployment register a distributed JobLock or "
 					+ "disable the reaper with holon.tenant.lifecycle.reaper.enabled=false.",
 					jobLock.getClass().getSimpleName());
 		}
-		return new TenantOffboardingReaper(reconciler, jobLock, properties.getReaper().getLease());
+		return new TenantOffboardingReaper(reconciler, jobLock, properties.getReaper().getLease(),
+				jobRunRecorder.getIfAvailable(JobRunRecorder::noop));
 	}
 }

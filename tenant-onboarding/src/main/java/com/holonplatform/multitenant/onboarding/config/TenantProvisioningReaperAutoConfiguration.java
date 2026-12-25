@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.onboarding.config;
 
 import com.holonplatform.multitenant.data.TenantDataSourceRegistry;
 import com.holonplatform.multitenant.job.JobLock;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.job.NoOpJobLock;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
@@ -60,7 +61,8 @@ public class TenantProvisioningReaperAutoConfiguration {
 			TenantOnboardingService onboardingService,
 			TenantRepository tenantRepository,
 			JobLock jobLock,
-			OnboardingReaperProperties properties) {
+			OnboardingReaperProperties properties,
+			ObjectProvider<JobRunRecorder> jobRunRecorder) {
 		if (!jobLock.isDistributed()) {
 			log.warn("Stale provisioning reaper is using the single-instance {} JobLock. In a "
 					+ "multi-instance deployment register a distributed JobLock or disable the reaper "
@@ -68,7 +70,8 @@ public class TenantProvisioningReaperAutoConfiguration {
 					jobLock.getClass().getSimpleName());
 		}
 		return new StaleProvisioningReaper(onboardingService, tenantRepository, jobLock,
-				properties.getStaleAfter(), properties.getAbandonAfter(), properties.getLease());
+				properties.getStaleAfter(), properties.getAbandonAfter(), properties.getLease(),
+				jobRunRecorder.getIfAvailable(JobRunRecorder::noop));
 	}
 
 	/**

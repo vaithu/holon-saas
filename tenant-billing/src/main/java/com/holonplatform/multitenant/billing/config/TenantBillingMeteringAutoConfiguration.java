@@ -35,6 +35,7 @@ import com.holonplatform.multitenant.billing.webhook.PaymentWebhookEventParser;
 import com.holonplatform.multitenant.billing.webhook.PaymentWebhookService;
 import com.holonplatform.multitenant.billing.webhook.WebhookSignatureVerifier;
 import com.holonplatform.multitenant.job.JobLock;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 
 import jakarta.persistence.EntityManagerFactory;
 
@@ -362,13 +363,15 @@ public class TenantBillingMeteringAutoConfiguration {
             ObjectProvider<TaxRule> taxRule,
             TenantBillingProperties properties,
             ObjectProvider<TransactionTemplate> transactionTemplateProvider,
-            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
+            ObjectProvider<JobRunRecorder> jobRunRecorderProvider) {
         TenantBillingProperties.Renewal renewal = properties.getRenewal();
         return new SubscriptionRenewalJob(tenantDirectory, jobLock, billingService, dunningService,
                 paymentCollectionServiceProvider.getIfAvailable(), priceProvider.getIfAvailable(),
                 invoiceNumberGenerator, invoiceHelper, taxCalculator, taxRule.getIfAvailable(),
                 properties.getRoundingMode(), renewal.getPeriod(), renewal.getLease(),
-                transactionTemplate(transactionTemplateProvider, transactionManagerProvider));
+                transactionTemplate(transactionTemplateProvider, transactionManagerProvider),
+                jobRunRecorderProvider.getIfAvailable(JobRunRecorder::noop));
     }
 
     @Bean
@@ -382,10 +385,12 @@ public class TenantBillingMeteringAutoConfiguration {
             DunningService dunningService,
             TenantBillingProperties properties,
             ObjectProvider<TransactionTemplate> transactionTemplateProvider,
-            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
+            ObjectProvider<JobRunRecorder> jobRunRecorderProvider) {
         return new DunningJob(tenantDirectory, jobLock, dunningService,
                 properties.getDunning().getLease(),
-                transactionTemplate(transactionTemplateProvider, transactionManagerProvider));
+                transactionTemplate(transactionTemplateProvider, transactionManagerProvider),
+                jobRunRecorderProvider.getIfAvailable(JobRunRecorder::noop));
     }
 
     @Bean
@@ -402,11 +407,13 @@ public class TenantBillingMeteringAutoConfiguration {
             InvoiceDatastoreHelper invoiceHelper,
             TenantBillingProperties properties,
             ObjectProvider<TransactionTemplate> transactionTemplateProvider,
-            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
+            ObjectProvider<JobRunRecorder> jobRunRecorderProvider) {
         return new UsageReconciliationJob(tenantDirectory, jobLock, billingService,
                 usageInvoiceService, usageHelper, invoiceHelper,
                 properties.getUsage().getReconciliation().getLease(),
-                transactionTemplate(transactionTemplateProvider, transactionManagerProvider));
+                transactionTemplate(transactionTemplateProvider, transactionManagerProvider),
+                jobRunRecorderProvider.getIfAvailable(JobRunRecorder::noop));
     }
 
     /**

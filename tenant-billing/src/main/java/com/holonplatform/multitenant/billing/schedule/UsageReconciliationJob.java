@@ -12,6 +12,8 @@ import com.holonplatform.multitenant.billing.internal.UsageRecordDatastoreHelper
 import com.holonplatform.multitenant.billing.metering.UsageInvoiceService;
 import com.holonplatform.multitenant.job.JobLock;
 import com.holonplatform.multitenant.job.JobLock.JobLockHandle;
+import com.holonplatform.multitenant.job.JobRun;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 
 import org.slf4j.Logger;
@@ -63,11 +65,25 @@ public class UsageReconciliationJob {
     private final InvoiceDatastoreHelper invoiceHelper;
     private final Duration lease;
     private final TransactionTemplate transactionTemplate;
+    private final JobRunRecorder recorder;
 
     public UsageReconciliationJob(BillingTenantDirectory tenantDirectory, JobLock jobLock,
             TenantBillingService billingService, UsageInvoiceService usageInvoiceService,
             UsageRecordDatastoreHelper usageHelper, InvoiceDatastoreHelper invoiceHelper,
             Duration lease, TransactionTemplate transactionTemplate) {
+        this(tenantDirectory, jobLock, billingService, usageInvoiceService, usageHelper, invoiceHelper,
+                lease, transactionTemplate, JobRunRecorder.noop());
+    }
+
+    /**
+     * @param recorder where a run leaves word of the invoices it issued and the orphans it reset; a
+     *                 job that records nothing runs exactly as it does without one
+     */
+    public UsageReconciliationJob(BillingTenantDirectory tenantDirectory, JobLock jobLock,
+            TenantBillingService billingService, UsageInvoiceService usageInvoiceService,
+            UsageRecordDatastoreHelper usageHelper, InvoiceDatastoreHelper invoiceHelper,
+            Duration lease, TransactionTemplate transactionTemplate, JobRunRecorder recorder) {
+        this.recorder = Objects.requireNonNull(recorder, "recorder must not be null");
         this.tenantDirectory = Objects.requireNonNull(tenantDirectory, "tenantDirectory must not be null");
         this.jobLock = Objects.requireNonNull(jobLock, "jobLock must not be null");
         this.billingService = Objects.requireNonNull(billingService, "billingService must not be null");
@@ -103,13 +119,23 @@ public class UsageReconciliationJob {
 
     public UsageReconciliationReport run(Instant now) {
         Objects.requireNonNull(now, "now must not be null");
-        Optional<JobLockHandle> acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        Instant startedAt = Instant.now();
+        Optional<JobLockHandle> acquired;
+        try {
+            acquired = jobLock.tryAcquire(LOCK_NAME, lease);
+        } catch (RuntimeException ex) {
+            // The run never started, and an operator still has to see that it was attempted.
+            record(JobRun.failed(LOCK_NAME, startedAt, Instant.now(), ex));
+            throw ex;
+        }
         if (acquired.isEmpty()) {
             log.debug("Usage reconciliation skipped: lock '{}' is held by another instance", LOCK_NAME);
+            recordSkipped(startedAt, "the lock is held by another instance");
             return UsageReconciliationReport.notRun();
         }
         try (JobLockHandle handle = acquired.get()) {
             if (!handle.isHeld()) {
+                recordSkipped(startedAt, "the lock was not held on acquisition");
                 return UsageReconciliationReport.notRun();
             }
             List<TenantDetails> tenants;
@@ -117,6 +143,9 @@ public class UsageReconciliationJob {
                 tenants = TenantContext.callInPlatformScope(tenantDirectory::listTenants);
             } catch (RuntimeException ex) {
                 log.error("Usage reconciliation could not list tenants: {}", ex.getMessage(), ex);
+                // Nothing was reconciled because nothing could be looked at: not a clean run.
+                record(JobRun.partial(LOCK_NAME, startedAt, Instant.now(), 0L,
+                        "the tenant list could not be read"));
                 return new UsageReconciliationReport(0, 0, 0, 1, false);
             }
             if (tenants == null) {
@@ -126,10 +155,12 @@ public class UsageReconciliationJob {
             long invoicesIssued = 0;
             long orphansReset = 0;
             long failures = 0;
+            boolean stoppedEarly = false;
             for (TenantDetails tenant : tenants) {
                 if (!handle.isHeld()) {
                     log.warn("Usage reconciliation lock '{}' was lost mid-run; stopping after {} tenant(s)",
                             LOCK_NAME, scanned);
+                    stoppedEarly = true;
                     break;
                 }
                 scanned++;
@@ -155,7 +186,21 @@ public class UsageReconciliationJob {
                 log.info("Usage reconciliation run: scanned={}, invoicesIssued={}, orphansReset={}, failures={}",
                         scanned, invoicesIssued, orphansReset, failures);
             }
+            // A run that stopped early, or lost tenants to failures, did not do what it was asked
+            // to do: that is a partial run, never a clean one.
+            long items = invoicesIssued + orphansReset;
+            boolean clean = failures == 0 && !stoppedEarly;
+            String detail = "issued " + invoicesIssued + " invoice(s) and reset " + orphansReset
+                    + " orphaned usage record(s) across " + scanned + " tenant(s)"
+                    + (stoppedEarly ? "; the lock was lost and the run stopped early" : "")
+                    + (failures == 0 ? "" : "; " + failures + " tenant(s) failed");
+            record(clean
+                    ? JobRun.success(LOCK_NAME, startedAt, Instant.now(), items, detail)
+                    : JobRun.partial(LOCK_NAME, startedAt, Instant.now(), items, detail));
             return new UsageReconciliationReport(scanned, invoicesIssued, orphansReset, failures, false);
+        } catch (RuntimeException ex) {
+            record(JobRun.failed(LOCK_NAME, startedAt, Instant.now(), ex));
+            throw ex;
         }
     }
 
@@ -210,6 +255,24 @@ public class UsageReconciliationJob {
                     reset, tenantId);
         }
         return new TenantResult(invoiceIssued, reset);
+    }
+
+    // Recording must never break a run: a run that cannot even be described (or a recorder that
+    // misbehaves) is logged, never thrown at the job that has already finished its work.
+    private void record(JobRun run) {
+        try {
+            recorder.record(run);
+        } catch (RuntimeException e) {
+            log.warn("Could not record the '{}' run", LOCK_NAME, e);
+        }
+    }
+
+    private void recordSkipped(Instant at, String reason) {
+        try {
+            recorder.recordSkipped(LOCK_NAME, at, reason);
+        } catch (RuntimeException e) {
+            log.warn("Could not record that '{}' was skipped", LOCK_NAME, e);
+        }
     }
 
     private <T> T inTransaction(Supplier<T> action) {

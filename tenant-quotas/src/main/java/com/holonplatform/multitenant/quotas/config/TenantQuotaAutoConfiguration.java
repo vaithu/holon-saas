@@ -6,6 +6,7 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantDetailsRepository;
 import com.holonplatform.multitenant.TenantDetailsRepositoryFactory;
 import com.holonplatform.multitenant.job.JobLock;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.quotas.QuotaEnforcementPolicy;
 import com.holonplatform.multitenant.quotas.QuotaMetricsRecorder;
 import com.holonplatform.multitenant.quotas.QuotaUsageCounterStore;
@@ -36,6 +37,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.time.Clock;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -214,9 +216,12 @@ public class TenantQuotaAutoConfiguration {
             QuotaUsageCounterStore counterStore,
             ObjectProvider<TenantDetailsRepository> tenantDetailsRepository,
             ObjectProvider<EntityManagerFactory> entityManagerFactory,
-            BeanFactory beanFactory) {
+            BeanFactory beanFactory,
+            ObjectProvider<JobRunRecorder> jobRunRecorder) {
         return new QuotaReconciliationJob(jobLock, tenantQuotaService, usageProviders, counterStore,
-                tenantsSupplier(tenantDetailsRepository, entityManagerFactory, beanFactory));
+                tenantsSupplier(tenantDetailsRepository, entityManagerFactory, beanFactory),
+                QuotaReconciliationJob.DEFAULT_LEASE, Clock.systemUTC(),
+                jobRunRecorder.getIfAvailable(JobRunRecorder::noop));
     }
 
     /**

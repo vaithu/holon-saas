@@ -19,6 +19,7 @@ import com.holonplatform.multitenant.audit.TenantAuditService;
 import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.audit.internal.*;
 import com.holonplatform.multitenant.job.JobLock;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.persistence.EntityManagerFactory;
 import org.springframework.beans.factory.BeanFactory;
@@ -35,6 +36,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.transaction.PlatformTransactionManager;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.function.Supplier;
@@ -260,10 +262,12 @@ public class TenantAuditAutoConfiguration {
             ObjectProvider<TenantDetailsRepository> tenantDetailsRepository,
             ObjectProvider<EntityManagerFactory> entityManagerFactory,
             BeanFactory beanFactory,
+            ObjectProvider<JobRunRecorder> jobRunRecorder,
             @Value("${holon.tenant.audit.retention.period:P90D}") String retentionPeriod) {
         return new AuditRetentionJob(jobLock, auditRetentionService,
                 tenantsSupplier(tenantDetailsRepository, entityManagerFactory, beanFactory),
-                parseRetentionPeriod(retentionPeriod));
+                parseRetentionPeriod(retentionPeriod), AuditRetentionJob.DEFAULT_LEASE, Clock.systemUTC(),
+                jobRunRecorder.getIfAvailable(JobRunRecorder::noop));
     }
 
     /**

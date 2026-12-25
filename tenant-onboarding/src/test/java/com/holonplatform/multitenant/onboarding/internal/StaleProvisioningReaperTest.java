@@ -5,6 +5,10 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.job.JobLock;
+import com.holonplatform.multitenant.job.JobRun;
+import com.holonplatform.multitenant.job.JobRunOutcome;
+import com.holonplatform.multitenant.job.JobRunRecorder;
+import com.holonplatform.multitenant.job.JobRunState;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.TenantRepository;
@@ -14,6 +18,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
@@ -172,5 +178,99 @@ class StaleProvisioningReaperTest {
 				.attribute(TenantOnboardingService.PROVISIONING_STARTED_AT_ATTRIBUTE,
 						Long.toString(startedAtMillis))
 				.build();
+	}
+
+	/** Captures what the reaper recorded; the read side is not exercised here. */
+	static final class CapturingRecorder implements JobRunRecorder {
+		final List<JobRun> runs = new ArrayList<>();
+		final List<String> skips = new ArrayList<>();
+
+		@Override public void record(JobRun run) { runs.add(run); }
+		@Override public void recordSkipped(String jobName, Instant at, String reason) { skips.add(reason); }
+		@Override public List<JobRunState> latestRuns() { return List.of(); }
+	}
+
+	private StaleProvisioningReaper reaper(JobRunRecorder recorder) {
+		return new StaleProvisioningReaper(onboardingService, tenantRepository, jobLock,
+				STALE_AFTER, ABANDON_AFTER, LEASE, recorder);
+	}
+
+	@Test
+	void reap_recordsACleanRunWithWhatItRecovered() {
+		when(jobLock.tryAcquire(anyString(), any(Duration.class))).thenReturn(Optional.of(handle));
+		when(handle.isHeld()).thenReturn(true);
+		when(tenantRepository.findAll()).thenReturn(List.of(
+				provisioningTenant("stale", System.currentTimeMillis() - Duration.ofHours(2).toMillis())));
+		when(onboardingService.resumeProvisioning("stale")).thenReturn(TenantOnboardingResult.success(
+				TenantDetails.builder("stale").plan(TenantPlan.FREE).status(TenantStatus.ACTIVE).build()));
+		when(onboardingService.cleanupStaleProvisioning(any(Duration.class), any(BooleanSupplier.class)))
+				.thenReturn(0);
+		CapturingRecorder recorder = new CapturingRecorder();
+
+		reaper(recorder).reap();
+
+		assertThat(recorder.runs).hasSize(1);
+		assertThat(recorder.runs.get(0).jobName()).isEqualTo(StaleProvisioningReaper.LOCK_NAME);
+		assertThat(recorder.runs.get(0).outcome()).isEqualTo(JobRunOutcome.SUCCESS);
+		assertThat(recorder.runs.get(0).items()).isEqualTo(1L);
+		assertThat(recorder.skips).isEmpty();
+	}
+
+	@Test
+	void reap_recordsASkipWhenTheLockIsHeldElsewhere() {
+		when(jobLock.tryAcquire(anyString(), any(Duration.class))).thenReturn(Optional.empty());
+		CapturingRecorder recorder = new CapturingRecorder();
+
+		reaper(recorder).reap();
+
+		assertThat(recorder.runs).isEmpty();
+		assertThat(recorder.skips).hasSize(1);
+	}
+
+	@Test
+	void reap_recordsAFailedAttemptWhenTheLockStoreIsUnreachable() {
+		when(jobLock.tryAcquire(anyString(), any(Duration.class)))
+				.thenThrow(new RuntimeException("lock store unreachable"));
+		CapturingRecorder recorder = new CapturingRecorder();
+
+		reaper(recorder).reap();
+
+		assertThat(recorder.runs).hasSize(1);
+		assertThat(recorder.runs.get(0).outcome()).isEqualTo(JobRunOutcome.FAILED);
+		assertThat(recorder.runs.get(0).detail()).isEqualTo("lock store unreachable");
+	}
+
+	@Test
+	void reap_recordsAPartialRunWhenAResumeFails() {
+		when(jobLock.tryAcquire(anyString(), any(Duration.class))).thenReturn(Optional.of(handle));
+		when(handle.isHeld()).thenReturn(true);
+		when(tenantRepository.findAll()).thenReturn(List.of(
+				provisioningTenant("first", System.currentTimeMillis() - Duration.ofHours(2).toMillis())));
+		when(onboardingService.resumeProvisioning("first")).thenThrow(new RuntimeException("migration failed"));
+		when(onboardingService.cleanupStaleProvisioning(any(Duration.class), any(BooleanSupplier.class)))
+				.thenReturn(0);
+		CapturingRecorder recorder = new CapturingRecorder();
+
+		reaper(recorder).reap();
+
+		assertThat(recorder.runs).hasSize(1);
+		assertThat(recorder.runs.get(0).outcome()).isEqualTo(JobRunOutcome.PARTIAL);
+		assertThat(recorder.runs.get(0).detail()).contains("1 resume(s) failed");
+	}
+
+	@Test
+	void reap_recordsAPartialRunWhenTheTenantListCannotBeRead() {
+		when(jobLock.tryAcquire(anyString(), any(Duration.class))).thenReturn(Optional.of(handle));
+		when(handle.isHeld()).thenReturn(true);
+		when(tenantRepository.findAll()).thenThrow(new RuntimeException("platform db down"));
+		when(onboardingService.cleanupStaleProvisioning(any(Duration.class), any(BooleanSupplier.class)))
+				.thenReturn(0);
+		CapturingRecorder recorder = new CapturingRecorder();
+
+		reaper(recorder).reap();
+
+		assertThat(recorder.runs).hasSize(1);
+		assertThat(recorder.runs.get(0).outcome()).isEqualTo(JobRunOutcome.PARTIAL);
+		assertThat(recorder.runs.get(0).detail()).contains("the tenant list could not be read");
 	}
 }
