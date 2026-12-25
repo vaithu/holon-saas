@@ -500,6 +500,81 @@ test.describe('retention phone', () => {
   });
 });
 
+// The scheduled jobs screen: a third static route under the console's prefix. The harness runs one
+// job - audit retention, with a retention period long enough to purge nothing - so the screen has a
+// real recorded run next to the jobs that are switched off here.
+test.describe('jobs desktop', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('every job the platform ships, with the run that was recorded for it', async ({ page }) => {
+    await open(page, '/tenants/jobs');
+    await expect(page.getByText('What this screen shows').first()).toBeVisible({ timeout: 60_000 });
+
+    // Every job the console knows about is listed, whether or not it ran in this deployment.
+    await expect(page.getByText('Stale provisioning reaper').first()).toBeVisible();
+    await expect(page.getByText('Offboarding reaper').first()).toBeVisible();
+    await expect(page.getByText('Quota reconciliation').first()).toBeVisible();
+    await expect(page.getByText('Audit retention').first()).toBeVisible();
+    await expect(page.getByText('Subscription renewals').first()).toBeVisible();
+    await expect(page.getByText('Dunning', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('Usage reconciliation').first()).toBeVisible();
+
+    // The one job this harness runs recorded a real pass; the others were never run here, and the
+    // screen says which of the two reasons nothing is known rather than leaving the row empty.
+    await expect(page.getByText(/purged \d+ entr(y|ies) older than/).first()).toBeVisible();
+    await expect(page.getByText('No run recorded', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText(/No run has been recorded/).first()).toBeVisible();
+
+    await shot(page, 'jobs-desktop');
+  });
+
+  test('a search narrows the jobs to the ones that match', async ({ page }) => {
+    await open(page, '/tenants/jobs');
+    await expect(page.getByText('Audit retention').first()).toBeVisible({ timeout: 60_000 });
+
+    // The prompt is on the field's inner input: the host element carries the same attribute and
+    // cannot be typed into. The framework reads the field when the search is submitted, so Enter is
+    // part of the search rather than an extra step.
+    const search = page.locator('input[placeholder="Search by job, outcome or what it said…"]');
+    await search.fill('dunning');
+    await search.press('Enter');
+    await expect(page.getByText('Dunning', { exact: true }).first()).toBeVisible();
+    // The grid keeps the cells it no longer shows in the DOM, so a row that went away is asserted as
+    // not visible rather than as absent.
+    await expect(page.getByText('Quota reconciliation').first()).toBeHidden();
+    await shot(page, 'jobs-desktop-search');
+  });
+
+  test('the jobs screen is reachable from the navigation', async ({ page }) => {
+    await open(page, '/tenants');
+    await expect(page.getByText('Acme Corporation').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByRole('link', { name: 'Jobs' }).first().click();
+    await expect(page).toHaveURL(/\/tenants\/jobs$/, { timeout: 30_000 });
+    await expect(page.getByText('What this screen shows').first()).toBeVisible();
+  });
+});
+
+test.describe('jobs phone', () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    userAgent: IOS_UA,
+  });
+
+  test('the jobs screen on a phone', async ({ page }) => {
+    await open(page, '/tenants/jobs');
+    await expect(page.getByText('Audit retention').first()).toBeVisible({ timeout: 60_000 });
+    // A row that ran leads its second line with when it ran, and its amount is how long the run took:
+    // a full timestamp is too wide for the amount and would run over the job's name.
+    await expect(page.getByText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC · purged \d+ entr(y|ies) older than/).first())
+      .toBeVisible();
+    await expect(page.getByText(/^\d+(\.\d+)? (ms|s)$/).first()).toBeVisible();
+    await shot(page, 'jobs-phone');
+  });
+});
+
 // Last, because these write to the registry the screenshots above show.
 test.describe('tenants flows', () => {
   test.use({ viewport: { width: 1440, height: 900 } });

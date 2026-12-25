@@ -260,3 +260,18 @@ CREATE TABLE IF NOT EXISTS tenant_billing_dunning (
 );
 CREATE INDEX IF NOT EXISTS idx_tenant_billing_dunning_state
     ON tenant_billing_dunning (STATE, NEXT_ACTION_AT);
+
+-- The platform's job-run record: one row per scheduled job, holding its latest executed run and
+-- its counters. The framework issues no DDL for it (see JobRunEntity), so the deployment creates it.
+CREATE TABLE IF NOT EXISTS tenant_job_run (
+    JOB_NAME    VARCHAR(255) NOT NULL PRIMARY KEY,
+    STARTED_AT  TIMESTAMP    NOT NULL,
+    FINISHED_AT TIMESTAMP    NOT NULL,
+    OUTCOME     VARCHAR(32)  NOT NULL,
+    ITEMS       BIGINT       NOT NULL,
+    DETAIL      VARCHAR(1000),
+    RUNS        BIGINT       NOT NULL,
+    FAILED_RUNS BIGINT       NOT NULL,
+    SKIPS       BIGINT       NOT NULL,
+    UPDATED_AT  TIMESTAMP    NOT NULL
+);

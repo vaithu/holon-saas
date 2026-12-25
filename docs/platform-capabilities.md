@@ -242,7 +242,8 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   Flow module: views only, routed into the application's own layout once
   `holon.tenant.console.layout` names it. List, detail with provisioning / offboarding / subscription /
   audit tabs, provisioning form, suspend and activate, terminate wizard, plan change with proration
-  preview, audit trail with chain verification and export. Every call is authorized through a
+  preview, audit trail with chain verification and export, and the operations, retention and
+  scheduled-jobs screens. Every call is authorized through a
   `TenantConsoleAuthorizer` (delegating to `TenantAdminAuthorizer`, denying everything when absent),
   and the framework's permit-everything `AccessPolicy` default is closed for the console's own
   permissions. See [`tenant-admin-ui.md`](tenant-admin-ui.md).
@@ -262,6 +263,16 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   implementation in `tenant-cache-redis` (`holon.tenant.job-lock.type`; `JDBC` is still accepted
   as a value and now resolves to the JPA lock). Every framework job takes the lock;
   `NoOpJobLock` is single-JVM only and exists so jobs work out of the box.
+- **Job-run record (`tenant-core`)** — `JobRunRecorder` keeps one row per job in the platform-schema
+  `tenant_job_run` table (the deployment creates it; the framework issues no DDL): when the latest
+  run started and ended, how it ended (`SUCCESS` / `PARTIAL` / `FAILED`), what it changed, and the
+  run / not-clean / skip counters. Every framework job records through it — the stale-provisioning
+  reaper, the offboarding reaper, quota reconciliation, audit retention and the three billing jobs.
+  Writing never breaks a job that has already finished its work, while reading propagates so a screen
+  can say that the runs could not be read; a run that did not start because another instance held the
+  lock is counted as a skip and never replaces the last executed run. Without JPA, or with
+  `holon.tenant.job-runs.enabled=false`, the no-op recorder keeps every job running and records
+  nothing. The console's scheduled jobs screen reads it.
 - **Cache invalidation broadcast** — Redis transport in `tenant-cache-redis` for cross-instance
   invalidation.
 

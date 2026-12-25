@@ -24,6 +24,7 @@ import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
+import com.holonplatform.multitenant.admin.console.JobRunSummary;
 import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
@@ -41,6 +42,8 @@ import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingRequest;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
+import com.holonplatform.multitenant.job.JobRunRecorder;
+import com.holonplatform.multitenant.job.JobRunState;
 import com.holonplatform.multitenant.lifecycle.ExportFormat;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
@@ -125,12 +128,24 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	private final BillingSupport billing;
 	/** Null when the quota module is absent. */
 	private final QuotaSupport quota;
+	/** Where the platform records when its scheduled jobs last ran; the no-op recorder when it records nothing. */
+	private final JobRunRecorder jobRunRecorder;
 
 	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
 			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
 			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
 			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
 			BillingSupport billing, QuotaSupport quota) {
+		this(entityManager, adminService, onboardingService, offboardingService, lifecycleProperties, authorizer,
+				exportHandler, planChange, audit, billing, quota, JobRunRecorder.noop());
+	}
+
+	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
+			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
+			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
+			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
+			BillingSupport billing, QuotaSupport quota, JobRunRecorder jobRunRecorder) {
+		this.jobRunRecorder = Objects.requireNonNull(jobRunRecorder, "jobRunRecorder must not be null");
 		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
 		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
 		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
@@ -361,6 +376,99 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 				+ " where t2.tenantId = t.tenantId and key(a) = :tombstoneKey and lower(value(a)) = 'true')");
 		criteria.parameters().put("tombstoneKey", TenantLifecycleAttributes.TOMBSTONE);
 		return criteria;
+	}
+
+	// ── scheduled jobs ───────────────────────────────────────────────────────────────────
+
+	@Override
+	public boolean jobRunsRecorded() {
+		authorizer.authorize(READ);
+		return jobRunRecorder.isPersistent();
+	}
+
+	@Override
+	public Stream<JobRunSummary> jobRuns(int offset, int limit, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		rejectFilter(filter);
+		if (offset < 0) {
+			throw new IllegalArgumentException("offset must not be negative");
+		}
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be greater than zero");
+		}
+		List<JobRunSummary> rows = jobRows(text);
+		return (offset >= rows.size() ? List.<JobRunSummary>of()
+				: rows.subList(offset, Math.min(rows.size(), offset + limit))).stream();
+	}
+
+	@Override
+	public long jobRunCount(QueryFilter filter) {
+		authorizer.authorize(READ);
+		rejectFilter(filter);
+		return jobRows(null).size();
+	}
+
+	@Override
+	public Integer jobRunPositionOf(JobRunSummary item, String text, QueryFilter filter, QuerySort sort) {
+		authorizer.authorize(READ);
+		rejectSort(sort);
+		rejectFilter(filter);
+		if (item == null) {
+			return null;
+		}
+		// The rows are rebuilt on every read, so a position is found by the job's stable name rather
+		// than by identity: the row the screen holds is not the instance this read builds.
+		List<JobRunSummary> rows = jobRows(text);
+		for (int index = 0; index < rows.size(); index++) {
+			if (rows.get(index).getJobName().equals(item.getJobName())) {
+				return index;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * The rows of the jobs screen: the console's own list of jobs, each with the latest run the
+	 * platform recorded. Reading is honest: a recorder that cannot be read throws, so the screen
+	 * says that the runs could not be read instead of showing an empty list that means "nothing ran".
+	 */
+	private List<JobRunSummary> jobRows(String text) {
+		List<JobRunState> recorded;
+		try {
+			recorded = jobRunRecorder.latestRuns();
+		} catch (RuntimeException e) {
+			String reason = e.getMessage() == null || e.getMessage().isBlank() ? e.getClass().getSimpleName()
+					: e.getMessage();
+			throw new IllegalStateException("The recorded job runs could not be read: " + reason, e);
+		}
+		List<JobRunSummary> rows = JobCatalogue.rows(recorded, jobRunRecorder.isPersistent());
+		if (text == null || text.isBlank()) {
+			return rows;
+		}
+		// A search narrows the list and never widens it: a row is kept only when the text is in it.
+		String term = text.trim().toLowerCase(Locale.ROOT);
+		return rows.stream().filter(row -> matches(row, term)).toList();
+	}
+
+	private static boolean matches(JobRunSummary row, String term) {
+		return contains(row.getJob(), term) || contains(row.getJobName(), term) || contains(row.getWhat(), term)
+				|| contains(row.getDetail(), term) || contains(row.getState().name(), term);
+	}
+
+	private static boolean contains(String value, String term) {
+		return value != null && value.toLowerCase(Locale.ROOT).contains(term);
+	}
+
+	/**
+	 * The jobs screen declares no filter, so there is nothing a filter could be translated into:
+	 * answering it from the unfiltered list would show rows the filter did not select.
+	 */
+	private static void rejectFilter(QueryFilter filter) {
+		if (filter != null) {
+			throw new IllegalArgumentException("The tenant console does not filter job runs: the screen declares no "
+					+ "filter, so a filter cannot be honoured: " + filter);
+		}
 	}
 
 	// ── provisioning and registry edits ──────────────────────────────────────────────────

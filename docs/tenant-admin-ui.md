@@ -29,7 +29,7 @@ holon.tenant.console.base-path=tenants
 |---|---|---|
 | `holon.tenant.console.enabled` | `true` | Registers the routes at all; turn off to remove the screens without dropping the dependency |
 | `holon.tenant.console.layout` | — | Fully-qualified name of the application's `RouterLayout`; every console view is routed into it |
-| `holon.tenant.console.base-path` | `tenants` | Route prefix: `<base>`, `<base>/new`, `<base>/attention`, `<base>/retention`, `<base>/:id`, `<base>/:id/edit` |
+| `holon.tenant.console.base-path` | `tenants` | Route prefix: `<base>`, `<base>/new`, `<base>/attention`, `<base>/retention`, `<base>/jobs`, `<base>/:id`, `<base>/:id/edit` |
 | `holon.tenant.console.page-size` | `25` | Rows per page of the desktop list |
 | `holon.tenant.console.plan-change-enabled` | `true` | Offers the plan-change action; the change is still authorized and still refused when billing cannot price it |
 | `holon.tenant.console.audit-page-size` | `50` | How many of the newest audit entries the audit tab shows; the export always contains every entry |
@@ -52,6 +52,7 @@ private static final SideNavModel MENU = SideNavModel.builder()
         .item("Tenants", "tenants", "vaadin:users")             // the console's route prefix
         .item("Attention", "tenants/attention", "vaadin:warning")
         .item("Retention", "tenants/retention", "vaadin:clock")
+        .item("Jobs", "tenants/jobs", "vaadin:cog")
         .build();
 ```
 
@@ -70,6 +71,7 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
 | Needs attention | Every tenant that is not operating normally - provisioning, suspended or deleted - with what its own record says about it, when that was recorded, and the one action that applies: resume provisioning, activate, resume termination |
 | Retention | Every tombstoned tenant, with when it was terminated, how long its data is kept, how far the disposition got, and the evidence offboarding recorded. Read-only |
+| Scheduled jobs | Every job the platform ships, with the latest run it recorded: how it ended, when it started, how long it took, what it changed, and the run / not-clean / skip counters. Read-only |
 
 The list declares no sortable column and no advanced filter panel on purpose. The console translates
 a closed set of filters (the status and plan chips) and refuses anything else, and a Holon
@@ -109,9 +111,9 @@ The operations screen (`<base>/attention`) is the answer to "what should I look 
 about how lifecycle state is stored, and the rows are read in the same declared order as the tenant
 list. Each row states why the tenant is not operating normally and offers at most one action; a row
 whose recorded lifecycle values cannot be parsed says so and offers none, rather than guessing a
-state. The banner says what the screen cannot show: no platform service records when a reaper or a
-reconciler last ran, so an operator is not told here that a stuck tenant is about to be recovered.
-The route is static and registered before the detail route, so `attention` is never read as a
+state. The banner says what the screen cannot show: it cannot say when a stuck tenant will be
+recovered - the scheduled jobs screen shows when a job last ran, and nothing records when one runs
+next. The route is static and registered before the detail route, so `attention` is never read as a
 tenant id.
 
 The retention screen (`<base>/retention`) answers the question a data-retention review starts from:
@@ -126,6 +128,21 @@ cannot be parsed is reported as unreadable rather than guessed. "Evidence…" op
 `PHASE|timestamp|details` entries verbatim, including the tables a purge could not cover. The banner
 says what the screen cannot show: when the reaper will next run, whether the export file written at
 termination still exists, and anything the platform never recorded.
+
+The scheduled jobs screen (`<base>/jobs`) answers the question the other two screens have to leave
+open: when did a job last run, and how did it end. It is an `entityList` over what the platform
+recorded (`JobRunSummary`), so the screen knows nothing about how a run is stored. Every job the
+console knows about is listed whether or not it ran here - a job with no recorded run says so, and a
+deployment with no job-run store says that instead, because "nothing is recorded" and "nothing ran"
+are different answers. A row shows the last outcome (`Succeeded`, `Partial`, `Failed`, `No run
+recorded`), when the run started and how long it took, how many units it changed, how many runs were
+recorded, how many of them did not complete cleanly, and how often the job did not start because
+another instance held its lock. The screen declares no filter and no sortable column, and the
+service refuses both rather than answering from a list that would then be lying about what it shows;
+a recorder that cannot be read is reported by the list itself instead of becoming an empty screen.
+The banner says what the screen cannot show: when a job runs next, and any run before the latest one
+- only the latest run per job is kept, and a skip never replaces it. The route is static and
+registered before the detail route, so `jobs` is never read as a tenant id.
 
 Every view is composed from the UI framework's own components and shipped CSS - detail panels with
 header details and actions, key-value lists, chip groups, input builders, alerts and the
@@ -252,6 +269,11 @@ Every bean backs off when the application declares its own.
   from the module's short-lived cache, a quota with no usage provider reads zero, and a shared
   admission ledger can drift until the reconciliation job repairs it. The tab says so in its banner
   rather than presenting the numbers as exact.
+- The scheduled jobs screen keeps only the latest run of each job, because that is what the platform
+  records: there is no history, and no next-run time. On a phone the row carries the framework's row
+  anatomy: the second line leads with when the run started and is cut at the row's width, and the
+  amount is how long the run took rather than when it started, because a full timestamp is wider
+  than the amount area. The full text is on the desktop screen.
 - The sign-in form's identifier field is the framework's email field, so an operator account is
   identified by an email address. A deep link into the console lands on the console list after
   signing in, not on the record that was asked for.

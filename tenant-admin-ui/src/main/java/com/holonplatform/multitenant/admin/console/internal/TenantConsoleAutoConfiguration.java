@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.admin.lifecycle.TenantLifecycleProperties;
 import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
 import com.holonplatform.multitenant.admin.service.TenantAdminAuthorizer;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingService;
 import com.holonplatform.multitenant.onboarding.config.TenantOnboardingAutoConfiguration;
 import com.iyensoft.vaadin.flow.components.AccessPolicy;
@@ -78,11 +79,13 @@ public class TenantConsoleAutoConfiguration {
 			TenantOffboardingService offboardingService, TenantLifecycleProperties lifecycleProperties,
 			TenantConsoleAuthorizer authorizer, ObjectProvider<TenantConsoleExportHandler> exportHandler,
 			ObjectProvider<PlanChangeSupport> planChange, ObjectProvider<AuditSupport> audit,
-			ObjectProvider<BillingSupport> billing, ObjectProvider<QuotaSupport> quota) {
+			ObjectProvider<BillingSupport> billing, ObjectProvider<QuotaSupport> quota,
+			ObjectProvider<JobRunRecorder> jobRunRecorder) {
 		EntityManager entityManager = SharedEntityManagerCreator.createSharedEntityManager(entityManagerFactory);
 		return new DefaultTenantConsoleService(entityManager, adminService, onboardingService, offboardingService,
 				lifecycleProperties, authorizer, exportHandler.getIfAvailable(), planChange.getIfAvailable(),
-				audit.getIfAvailable(), billing.getIfAvailable(), quota.getIfAvailable());
+				audit.getIfAvailable(), billing.getIfAvailable(), quota.getIfAvailable(),
+				jobRunRecorder.getIfAvailable(JobRunRecorder::noop));
 	}
 
 	/**

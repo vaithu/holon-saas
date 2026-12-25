@@ -137,6 +137,54 @@ public interface TenantConsoleService {
 		throw new IllegalStateException("This tenant console service does not implement the retention list");
 	}
 
+	// ── scheduled jobs ───────────────────────────────────────────────────────────────────
+
+	/**
+	 * Whether this deployment records when the platform's scheduled jobs last ran.
+	 *
+	 * <p>False when there is no job-run store: every job still runs, and nothing about it is
+	 * remembered.
+	 */
+	default boolean jobRunsRecorded() {
+		return false;
+	}
+
+	/**
+	 * One chunk of the scheduled jobs the console lists, in the console's order, each with the
+	 * latest run the platform recorded for it.
+	 *
+	 * <p>The screen declares no filter and no sortable column, so a filter or a sort is refused
+	 * rather than answered from a list that would then be lying about what it shows.
+	 *
+	 * @throws IllegalArgumentException when a filter or a sort is given
+	 * @throws IllegalStateException when the console cannot read job runs, or the recorded runs
+	 *         cannot be read - the screen says so instead of showing an empty list
+	 */
+	default Stream<JobRunSummary> jobRuns(int offset, int limit, String text, QueryFilter filter, QuerySort sort) {
+		throw new IllegalStateException("The tenant console cannot read job runs: the platform records none");
+	}
+
+	/**
+	 * How many jobs the console lists. The search text is not passed here by the framework, so this
+	 * is the whole list.
+	 *
+	 * @throws IllegalArgumentException when a filter is given
+	 * @throws IllegalStateException when the console cannot read job runs
+	 */
+	default long jobRunCount(QueryFilter filter) {
+		throw new IllegalStateException("The tenant console cannot read job runs: the platform records none");
+	}
+
+	/**
+	 * The zero-based position of {@code item} in the jobs list, or null when unknown.
+	 *
+	 * @throws IllegalArgumentException when a filter or a sort is given
+	 * @throws IllegalStateException when the console cannot read job runs
+	 */
+	default Integer jobRunPositionOf(JobRunSummary item, String text, QueryFilter filter, QuerySort sort) {
+		throw new IllegalStateException("The tenant console cannot read job runs: the platform records none");
+	}
+
 	// ── quotas and usage (only when tenant-quotas is present) ───────────────────────────
 
 	/** Whether the console can read a tenant's quotas at all. */

@@ -37,6 +37,8 @@ public final class HarnessLayout extends AppLayout {
 			// the tenant entry is, because the module registers its routes after this class loads.
 			.item("Attention", "tenants/attention", "vaadin:warning")
 			.item("Retention", "tenants/retention", "vaadin:clock")
+			// The scheduled jobs screen: when each platform job last ran, and how it ended.
+			.item("Jobs", "tenants/jobs", "vaadin:cog")
 			.build();
 
 	public HarnessLayout() {

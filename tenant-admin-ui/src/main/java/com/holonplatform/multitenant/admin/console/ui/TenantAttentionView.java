@@ -67,8 +67,8 @@ public final class TenantAttentionView extends EntityListView<TenantAttention> {
 						.icon(LucideIcon.INFO.create())
 						.title("What this screen shows")
 						.description("Every tenant that is provisioning, suspended or deleted, with what its own record "
-								+ "says about it. It cannot show when a recovery job last ran or when it will run "
-								+ "next: nothing records that.")
+								+ "says about it. It cannot say when a stuck tenant will be recovered: the scheduled "
+								+ "jobs screen shows when a job last ran, and nothing records when one runs next.")
 						.build())
 				.header(total -> Components.materialHeader()
 						.breadcrumb(new BreadcrumbsItem("Needs attention"))
