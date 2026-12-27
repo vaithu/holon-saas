@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.admin.console.internal;
 
 import java.io.ByteArrayInputStream;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -23,13 +24,16 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
+import com.holonplatform.multitenant.admin.console.DunningSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceLineSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.JobRunSummary;
 import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
 import com.holonplatform.multitenant.admin.console.PaymentAttemptSummary;
+import com.holonplatform.multitenant.admin.console.PaymentMethodForm;
 import com.holonplatform.multitenant.admin.console.PaymentProfileSummary;
 import com.holonplatform.multitenant.admin.console.PaymentReceiptSummary;
+import com.holonplatform.multitenant.admin.console.PaymentRefundSummary;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
 import com.holonplatform.multitenant.admin.console.PlanUpgradeSummary;
@@ -110,6 +114,9 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	static final String CANCEL_SUBSCRIPTION = "console.cancel-subscription";
 	static final String UPGRADE = "console.upgrade";
 	static final String PAY = "console.pay";
+	static final String PAYMENT_METHOD = "console.payment-method";
+	static final String REFUND = "console.refund";
+	static final String DUNNING = "console.dunning";
 	static final String AUDIT = "console.audit";
 
 	/** What the operations list shows: every tenant that is not operating normally. */
@@ -140,6 +147,10 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	private final QuotaSupport quota;
 	/** Null when billing is absent, or the billing module has no checkout and receipt services. */
 	private final UpgradeCheckoutSupport checkout;
+	/** Null when the billing module records no refunds or has no payment collection service. */
+	private final PaymentOperationsSupport payments;
+	/** Null when the billing module has no dunning service. */
+	private final DunningSupport dunningSupport;
 	/** Where the platform records when its scheduled jobs last ran; the no-op recorder when it records nothing. */
 	private final JobRunRecorder jobRunRecorder;
 
@@ -174,8 +185,28 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
 			BillingSupport billing, QuotaSupport quota, JobRunRecorder jobRunRecorder,
 			UpgradeCheckoutSupport checkout) {
+		this(entityManager, adminService, onboardingService, offboardingService, lifecycleProperties, authorizer,
+				exportHandler, planChange, audit, billing, quota, jobRunRecorder, checkout, null, null);
+	}
+
+	/**
+	 * The console service with every optional port.
+	 *
+	 * <p>Additive constructor: the earlier ones delegate here without the payment-operations and
+	 * dunning ports, so an application or a test that built the service before they existed keeps
+	 * working and simply gets {@link #paymentOperationsSupported()} and
+	 * {@link #dunningSupported()} false.
+	 */
+	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
+			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
+			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
+			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
+			BillingSupport billing, QuotaSupport quota, JobRunRecorder jobRunRecorder,
+			UpgradeCheckoutSupport checkout, PaymentOperationsSupport payments, DunningSupport dunningSupport) {
 		this.jobRunRecorder = Objects.requireNonNull(jobRunRecorder, "jobRunRecorder must not be null");
 		this.checkout = checkout;
+		this.payments = payments;
+		this.dunningSupport = dunningSupport;
 		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
 		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
 		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
@@ -701,6 +732,16 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	}
 
 	@Override
+	public Optional<InvoiceSummary> invoice(String tenantId, String invoiceId) {
+		authorizer.authorize(BILLING);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!billingSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, id -> billing.invoice(id, invoiceId));
+	}
+
+	@Override
 	public SubscriptionSummary cancelSubscription(String tenantId) {
 		authorizer.authorize(CANCEL_SUBSCRIPTION);
 		if (!billingSupported()) {
@@ -835,6 +876,98 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 					new ByteArrayInputStream(document.content()), document.fileName(), document.contentType(),
 					document.content().length));
 		});
+	}
+
+	// ── payment method, refunds and dunning ───────────────────────────────────────────────
+
+	@Override
+	public boolean paymentOperationsSupported() {
+		return payments != null && payments.available();
+	}
+
+	@Override
+	public PaymentProfileSummary registerPaymentCustomer(String tenantId) {
+		authorizer.authorize(PAYMENT_METHOD);
+		if (!paymentOperationsSupported()) {
+			throw new IllegalStateException("The tenant console cannot register a payment customer: billing is not "
+					+ "available, or no payment gateway is configured");
+		}
+		TenantDetails tenant = adminService.findById(tenantId)
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+		// The provider wants a name and an email to show a human; the registry's own values are the
+		// honest ones, and both are optional there.
+		return TenantContextTemplate.call(tenant, () -> payments.registerCustomer(tenantId,
+				tenant.getAttributes().get("adminEmail"), tenant.getName()));
+	}
+
+	@Override
+	public PaymentProfileSummary attachPaymentMethod(String tenantId, PaymentMethodForm form) {
+		authorizer.authorize(PAYMENT_METHOD);
+		Objects.requireNonNull(form, "form must not be null");
+		if (!paymentOperationsSupported()) {
+			throw new IllegalStateException("The tenant console cannot attach a payment method: billing is not "
+					+ "available, or no payment gateway is configured");
+		}
+		return inTenant(tenantId, id -> payments.attachPaymentMethod(id, form))
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+	}
+
+	@Override
+	public List<PaymentRefundSummary> invoiceRefunds(String tenantId, String invoiceId) {
+		authorizer.authorize(BILLING);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!paymentOperationsSupported()) {
+			return List.of();
+		}
+		return inTenant(tenantId, id -> payments.refunds(id, invoiceId)).orElse(List.of());
+	}
+
+	@Override
+	public Optional<BigDecimal> refundableAmount(String tenantId, String invoiceId) {
+		authorizer.authorize(BILLING);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!paymentOperationsSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, id -> payments.refundableAmount(id, invoiceId));
+	}
+
+	@Override
+	public PaymentRefundSummary refundInvoice(String tenantId, String invoiceId, BigDecimal amount, String reason,
+			String idempotencyKey) {
+		authorizer.authorize(REFUND);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		Objects.requireNonNull(amount, "amount must not be null");
+		if (!paymentOperationsSupported()) {
+			throw new IllegalStateException("The tenant console cannot refund: billing is not available, or the "
+					+ "billing module records no refunds");
+		}
+		return inTenant(tenantId, id -> payments.refund(id, invoiceId, amount, idempotencyKey, reason))
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+	}
+
+	@Override
+	public boolean dunningSupported() {
+		return dunningSupport != null && dunningSupport.available();
+	}
+
+	@Override
+	public Optional<DunningSummary> dunning(String tenantId) {
+		authorizer.authorize(BILLING);
+		if (!dunningSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, dunningSupport::dunning);
+	}
+
+	@Override
+	public List<DunningSummary> processDueDunning(String tenantId) {
+		authorizer.authorize(DUNNING);
+		if (!dunningSupported()) {
+			throw new IllegalStateException("The tenant console cannot advance dunning: the billing module has no "
+					+ "dunning service");
+		}
+		return inTenant(tenantId, dunningSupport::processDue).orElse(List.of());
 	}
 
 	@Override

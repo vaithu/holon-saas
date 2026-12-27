@@ -9,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -29,7 +30,11 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
+import com.holonplatform.multitenant.admin.console.DunningSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
+import com.holonplatform.multitenant.admin.console.PaymentMethodForm;
+import com.holonplatform.multitenant.admin.console.PaymentProfileSummary;
+import com.holonplatform.multitenant.admin.console.PaymentRefundSummary;
 import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantAttention;
@@ -44,6 +49,7 @@ import com.holonplatform.multitenant.admin.lifecycle.TenantOffboardingService;
 import com.holonplatform.multitenant.admin.service.TenantAdminService;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
+import com.holonplatform.multitenant.job.JobRunRecorder;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingRequest;
 import com.holonplatform.multitenant.onboarding.TenantOnboardingResult;
@@ -924,6 +930,13 @@ class DefaultTenantConsoleServiceTest {
 		}
 
 		@Override
+		public Optional<InvoiceSummary> invoice(String tenantId, String invoiceId) {
+			asked.add("invoice:" + tenantId + ":" + invoiceId);
+			return Optional.of(new InvoiceSummary(invoiceId, tenantId, new BigDecimal("49.00"), "EUR", "OPEN",
+					Instant.parse("2026-01-01T00:00:00Z"), null, "ext-1"));
+		}
+
+		@Override
 		public SubscriptionSummary cancel(String tenantId) {
 			asked.add("cancel:" + tenantId);
 			return new SubscriptionSummary(tenantId, TenantPlan.PROFESSIONAL, "CANCELLED", null, null, null,
@@ -997,6 +1010,211 @@ class DefaultTenantConsoleServiceTest {
 		}
 	}
 
+	@Test
+	void billing_readsOneInvoiceOfTheTenantItIsAskedFor() {
+		RecordingBilling billing = new RecordingBilling();
+		console(operation -> {
+		}, null, billing, fixture -> {
+			when(fixture.admin().findById("acme")).thenReturn(Optional.of(
+					tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE)));
+
+			assertThat(fixture.service().invoice("acme", "inv-1")).get()
+					.extracting(InvoiceSummary::invoiceId).isEqualTo("inv-1");
+
+			assertThat(billing.asked).containsExactly("invoice:acme:inv-1");
+		});
+	}
+
+	// ── payment method, refunds and dunning ───────────────────────────────────────────────
+
+	@Test
+	void paymentOperationsAndDunning_areAbsentWhenThePortsAreMissing() {
+		console(operation -> {
+		}, fixture -> {
+			assertThat(fixture.service().paymentOperationsSupported()).isFalse();
+			assertThat(fixture.service().invoiceRefunds("acme", "inv-1")).isEmpty();
+			assertThat(fixture.service().refundableAmount("acme", "inv-1")).isEmpty();
+			assertThatThrownBy(() -> fixture.service().registerPaymentCustomer("acme"))
+					.isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> fixture.service().attachPaymentMethod("acme",
+					new PaymentMethodForm("tok_1", "CARD", "4242", 12, 2030)))
+					.isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> fixture.service().refundInvoice("acme", "inv-1", new BigDecimal("10.00"),
+					"duplicate charge", "key-1")).isInstanceOf(IllegalStateException.class);
+
+			assertThat(fixture.service().dunningSupported()).isFalse();
+			assertThat(fixture.service().dunning("acme")).isEmpty();
+			assertThatThrownBy(() -> fixture.service().processDueDunning("acme"))
+					.isInstanceOf(IllegalStateException.class);
+		});
+	}
+
+	@Test
+	void paymentOperations_readAndWriteThroughThePortOfTheTenantTheyAreAskedFor() {
+		RecordingPayments payments = new RecordingPayments();
+		console(operation -> {
+		}, null, null, null, null, payments, null, fixture -> {
+			// The provider customer is created with the registry's own name and admin email, which is
+			// what a provider shows a human.
+			when(fixture.admin().findById("acme")).thenReturn(Optional.of(withAttributes(
+					tenant("acme", "Acme Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE),
+					"adminEmail", "ops@acme.example")));
+
+			assertThat(fixture.service().paymentOperationsSupported()).isTrue();
+			assertThat(fixture.service().registerPaymentCustomer("acme").customerRef()).isEqualTo("sbx_cus_1");
+			assertThat(fixture.service().attachPaymentMethod("acme",
+					new PaymentMethodForm("tok_1", "CARD", "4242", 12, 2030)).getMethodLabel())
+					.isEqualTo("Card •••• 4242");
+			assertThat(fixture.service().invoiceRefunds("acme", "inv-1")).singleElement()
+					.satisfies(refund -> assertThat(refund.isSettled()).isTrue());
+			assertThat(fixture.service().refundableAmount("acme", "inv-1")).contains(new BigDecimal("39.00"));
+
+			PaymentRefundSummary refund = fixture.service().refundInvoice("acme", "inv-1", new BigDecimal("10.00"),
+					"duplicate charge", "key-1");
+
+			assertThat(refund.refundId()).isEqualTo("RFD-inv-1-1");
+			// Every call names the tenant the console was asked about: payment profiles and refunds
+			// live in the tenant's own schema.
+			assertThat(payments.asked).containsExactly("customer:acme:ops@acme.example", "attach:acme:tok_1:CARD",
+					"refunds:acme:inv-1", "refundable:acme:inv-1", "refund:acme:inv-1:10.00:key-1:duplicate charge");
+		});
+	}
+
+	@Test
+	void paymentOperations_askTheAuthorizerFirst() {
+		RecordingPayments payments = new RecordingPayments();
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, null, null, null, null, payments, null, fixture -> {
+			assertThatThrownBy(() -> fixture.service().registerPaymentCustomer("acme"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().attachPaymentMethod("acme",
+					new PaymentMethodForm("tok_1", "CARD", "4242", 12, 2030)))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().invoiceRefunds("acme", "inv-1"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().refundableAmount("acme", "inv-1"))
+					.isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().refundInvoice("acme", "inv-1", new BigDecimal("10.00"),
+					"duplicate charge", "key-1")).isInstanceOf(SecurityException.class);
+			assertThat(payments.asked).isEmpty();
+		});
+	}
+
+	@Test
+	void dunning_readsAndAdvancesTheCaseOfTheTenantItIsAskedFor() {
+		RecordingDunning dunning = new RecordingDunning();
+		console(operation -> {
+		}, null, null, null, null, null, dunning, fixture -> {
+			when(fixture.admin().findById("hooli")).thenReturn(Optional.of(
+					tenant("hooli", "Hooli", TenantPlan.FREE, TenantStatus.SUSPENDED)));
+
+			assertThat(fixture.service().dunningSupported()).isTrue();
+			DunningSummary record = fixture.service().dunning("hooli").orElseThrow();
+			assertThat(record.state()).isEqualTo("RETRYING");
+			assertThat(record.isOpen()).isTrue();
+			// The next retry is a day after the failure: due after it, not before it.
+			assertThat(record.isDueAt(Instant.parse("2026-01-03T00:00:00Z"))).isTrue();
+			assertThat(record.isDueAt(Instant.parse("2026-01-01T12:00:00Z"))).isFalse();
+
+			assertThat(fixture.service().processDueDunning("hooli")).singleElement()
+					.satisfies(advanced -> assertThat(advanced.attempts()).isEqualTo(2));
+			assertThat(dunning.asked).containsExactly("dunning:hooli", "process:hooli");
+		});
+	}
+
+	@Test
+	void dunning_asksTheAuthorizerFirst() {
+		RecordingDunning dunning = new RecordingDunning();
+		console(operation -> {
+			throw new SecurityException("denied: " + operation);
+		}, null, null, null, null, null, dunning, fixture -> {
+			assertThatThrownBy(() -> fixture.service().dunning("hooli")).isInstanceOf(SecurityException.class);
+			assertThatThrownBy(() -> fixture.service().processDueDunning("hooli"))
+					.isInstanceOf(SecurityException.class);
+			assertThat(dunning.asked).isEmpty();
+		});
+	}
+
+	/** A payment-operations port that records what it was asked, so the console's translation can be checked. */
+	private static final class RecordingPayments implements PaymentOperationsSupport {
+
+		private final List<String> asked = new ArrayList<>();
+
+		@Override
+		public boolean available() {
+			return true;
+		}
+
+		@Override
+		public PaymentProfileSummary registerCustomer(String tenantId, String email, String name) {
+			asked.add("customer:" + tenantId + ":" + email);
+			return new PaymentProfileSummary(tenantId, "sandbox", "sbx_cus_1", null, null, null, null, null,
+					Instant.parse("2026-01-01T00:00:00Z"));
+		}
+
+		@Override
+		public PaymentProfileSummary attachPaymentMethod(String tenantId, PaymentMethodForm form) {
+			asked.add("attach:" + tenantId + ":" + form.token() + ":" + form.type());
+			return new PaymentProfileSummary(tenantId, "sandbox", "sbx_cus_1", "sbx_pm_1", form.type(),
+					form.last4(), form.expMonth(), form.expYear(), Instant.parse("2026-01-01T00:00:00Z"));
+		}
+
+		@Override
+		public List<PaymentRefundSummary> refunds(String tenantId, String invoiceId) {
+			asked.add("refunds:" + tenantId + ":" + invoiceId);
+			return List.of(refund(tenantId, invoiceId));
+		}
+
+		@Override
+		public Optional<BigDecimal> refundableAmount(String tenantId, String invoiceId) {
+			asked.add("refundable:" + tenantId + ":" + invoiceId);
+			return Optional.of(new BigDecimal("39.00"));
+		}
+
+		@Override
+		public PaymentRefundSummary refund(String tenantId, String invoiceId, BigDecimal amount, String idempotencyKey,
+				String reason) {
+			asked.add("refund:" + tenantId + ":" + invoiceId + ":" + amount.toPlainString() + ":" + idempotencyKey
+					+ ":" + reason);
+			return refund(tenantId, invoiceId);
+		}
+
+		private static PaymentRefundSummary refund(String tenantId, String invoiceId) {
+			return new PaymentRefundSummary("RFD-" + invoiceId + "-1", tenantId, invoiceId, 1, "sbx_ch_1", "sbx_re_1",
+					new BigDecimal("10.00"), "USD", "SUCCEEDED", "duplicate charge", null,
+					"Sandbox refund succeeded", Instant.parse("2026-01-02T00:00:00Z"),
+					Instant.parse("2026-01-02T00:01:00Z"));
+		}
+	}
+
+	/** A dunning port that records what it was asked, so the console's translation can be checked. */
+	private static final class RecordingDunning implements DunningSupport {
+
+		private final List<String> asked = new ArrayList<>();
+
+		@Override
+		public boolean available() {
+			return true;
+		}
+
+		@Override
+		public Optional<DunningSummary> dunning(String tenantId) {
+			asked.add("dunning:" + tenantId);
+			return Optional.of(new DunningSummary(tenantId, "inv-hooli-1", "RETRYING", 1,
+					Instant.parse("2026-01-02T00:00:00Z"), null, Instant.parse("2026-01-01T00:00:00Z"),
+					Instant.parse("2026-01-01T00:00:00Z"), null, null, "payment failed"));
+		}
+
+		@Override
+		public List<DunningSummary> processDue(String tenantId) {
+			asked.add("process:" + tenantId);
+			return List.of(new DunningSummary(tenantId, "inv-hooli-1", "RETRYING", 2,
+					Instant.parse("2026-01-05T00:00:00Z"), null, Instant.parse("2026-01-01T00:00:00Z"),
+					Instant.parse("2026-01-03T00:00:00Z"), null, null, "DECLINED: card_declined"));
+		}
+	}
+
 	// ── support ──────────────────────────────────────────────────────────────────────────
 
 	private record Fixture(DefaultTenantConsoleService service, TenantAdminService admin,
@@ -1019,6 +1237,13 @@ class DefaultTenantConsoleServiceTest {
 
 	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, BillingSupport billing,
 			QuotaSupport quota, Consumer<Fixture> body) {
+		console(authorizer, audit, billing, quota, null, null, null, body);
+	}
+
+	/** The same fixture, built with the optional ports the console can be given. */
+	private static void console(TenantConsoleAuthorizer authorizer, AuditSupport audit, BillingSupport billing,
+			QuotaSupport quota, UpgradeCheckoutSupport checkout, PaymentOperationsSupport payments,
+			DunningSupport dunning, Consumer<Fixture> body) {
 		SimpleDriverDataSource dataSource = new SimpleDriverDataSource();
 		dataSource.setDriverClass(org.h2.Driver.class);
 		dataSource.setUrl("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
@@ -1047,8 +1272,8 @@ class DefaultTenantConsoleServiceTest {
 					TenantOnboardingService onboarding = mock(TenantOnboardingService.class);
 					TenantOffboardingService offboarding = mock(TenantOffboardingService.class);
 					body.accept(new Fixture(new DefaultTenantConsoleService(entityManager, admin, onboarding, offboarding,
-							new TenantLifecycleProperties(), authorizer, null, null, audit, billing, quota), admin, onboarding,
-							offboarding));
+							new TenantLifecycleProperties(), authorizer, null, null, audit, billing, quota,
+							JobRunRecorder.noop(), checkout, payments, dunning), admin, onboarding, offboarding));
 				});
 	}
 

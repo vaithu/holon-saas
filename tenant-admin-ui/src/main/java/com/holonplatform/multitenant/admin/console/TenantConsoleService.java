@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.admin.console;
 
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -319,6 +320,11 @@ public interface TenantConsoleService {
 		return 0L;
 	}
 
+	/** One invoice of one tenant, or empty when billing is absent or the tenant has no such invoice. */
+	default Optional<InvoiceSummary> invoice(String tenantId, String invoiceId) {
+		return Optional.empty();
+	}
+
 	/**
 	 * Cancels the tenant's subscription. Access continues until the end of the paid period.
 	 *
@@ -401,6 +407,85 @@ public interface TenantConsoleService {
 	 */
 	default Optional<DownloadHandler> receiptDownload(String tenantId, String invoiceId) {
 		return Optional.empty();
+	}
+
+	// ── payment method, refunds and dunning (only when the billing module offers them) ──
+
+	/** Whether the console can attach a payment method and refund at all. */
+	default boolean paymentOperationsSupported() {
+		return false;
+	}
+
+	/**
+	 * Creates the tenant's customer at the payment provider, or returns the one that already
+	 * exists. A tenant needs one before a payment method can be attached.
+	 *
+	 * @throws IllegalStateException when the console cannot reach a payment provider
+	 */
+	default PaymentProfileSummary registerPaymentCustomer(String tenantId) {
+		throw new IllegalStateException("The tenant console cannot register a payment customer: billing is not "
+				+ "available, or no payment gateway is configured");
+	}
+
+	/**
+	 * Attaches a tokenised payment method to the tenant's provider customer and makes it the
+	 * default method invoices are charged to.
+	 *
+	 * @throws IllegalStateException when the console cannot reach a payment provider
+	 */
+	default PaymentProfileSummary attachPaymentMethod(String tenantId, PaymentMethodForm form) {
+		throw new IllegalStateException("The tenant console cannot attach a payment method: billing is not "
+				+ "available, or no payment gateway is configured");
+	}
+
+	/** Every refund of one invoice, in the order they were requested. Empty when refunds are unavailable. */
+	default List<PaymentRefundSummary> invoiceRefunds(String tenantId, String invoiceId) {
+		return List.of();
+	}
+
+	/**
+	 * What can still be refunded for an invoice, or empty when it has no receipt, was settled
+	 * without a provider charge, or refunds are unavailable.
+	 */
+	default Optional<BigDecimal> refundableAmount(String tenantId, String invoiceId) {
+		return Optional.empty();
+	}
+
+	/**
+	 * Refunds part or all of a settled invoice and records the outcome.
+	 *
+	 * <p>A refund returns money: it does not un-pay the invoice, does not rewrite the receipt and
+	 * does not move the tenant back to an earlier plan.
+	 *
+	 * @param idempotencyKey identifies this request, so a retried click replays the same refund
+	 *                       instead of making a second one
+	 * @throws IllegalStateException when the console cannot refund
+	 */
+	default PaymentRefundSummary refundInvoice(String tenantId, String invoiceId, BigDecimal amount, String reason,
+			String idempotencyKey) {
+		throw new IllegalStateException("The tenant console cannot refund: billing is not available, or the "
+				+ "billing module records no refunds");
+	}
+
+	/** Whether the console can read and advance a dunning case at all. */
+	default boolean dunningSupported() {
+		return false;
+	}
+
+	/** The tenant's dunning case, or empty when it has none or dunning is unavailable. */
+	default Optional<DunningSummary> dunning(String tenantId) {
+		return Optional.empty();
+	}
+
+	/**
+	 * Processes what is due for the tenant at this instant. The platform's own schedule decides:
+	 * nothing is forced, and an empty result means nothing was due.
+	 *
+	 * @throws IllegalStateException when the console cannot advance a dunning case
+	 */
+	default List<DunningSummary> processDueDunning(String tenantId) {
+		throw new IllegalStateException("The tenant console cannot advance dunning: the billing module has no "
+				+ "dunning service");
 	}
 
 	/**

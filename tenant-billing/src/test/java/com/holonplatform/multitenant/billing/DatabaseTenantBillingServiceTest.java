@@ -6,6 +6,9 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.billing.internal.DatabaseTenantBillingService;
 import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PaymentReceiptDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PaymentRefundDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PlanUpgradeDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.SubscriptionDatastoreHelper;
 import com.holonplatform.multitenant.event.TenantPlanChangedEvent;
 import com.holonplatform.multitenant.exception.TenantContextException;
@@ -500,6 +503,37 @@ class DatabaseTenantBillingServiceTest {
         verify(invoices).deleteByTenantId("acme");
     }
 
+    @Test
+    @DisplayName("deleteAll also removes the receipts, upgrades and refunds when built with their helpers")
+    void deleteAll_removesTheCheckoutTables() {
+        PaymentReceiptDatastoreHelper receipts = mock(PaymentReceiptDatastoreHelper.class);
+        PlanUpgradeDatastoreHelper upgrades = mock(PlanUpgradeDatastoreHelper.class);
+        PaymentRefundDatastoreHelper refunds = mock(PaymentRefundDatastoreHelper.class);
+        DatabaseTenantBillingService withCheckout = new DatabaseTenantBillingService(subscriptions, invoices,
+                publisher, receipts, upgrades, refunds);
+
+        withCheckout.deleteAll("acme");
+
+        // A receipt whose invoice is gone would be a record of a payment nobody can reconcile.
+        verify(receipts).deleteByTenantId("acme");
+        verify(upgrades).deleteByTenantId("acme");
+        verify(refunds).deleteByTenantId("acme");
+    }
+
+    @Test
+    @DisplayName("findInvoice answers the tenant's own invoice and treats another tenant's as absent")
+    void findInvoice_isTenantScoped() {
+        Invoice own = invoice("inv-1", "acme", InvoiceStatus.OPEN, null);
+        Invoice foreign = invoice("inv-2", "globex", InvoiceStatus.OPEN, null);
+        when(invoices.findById("inv-1")).thenReturn(Optional.of(own));
+        when(invoices.findById("inv-2")).thenReturn(Optional.of(foreign));
+        when(invoices.findById("inv-3")).thenReturn(Optional.empty());
+
+        assertThat(service.findInvoice("acme", "inv-1")).contains(own);
+        assertThat(service.findInvoice("acme", "inv-2")).isEmpty();
+        assertThat(service.findInvoice("acme", "inv-3")).isEmpty();
+    }
+
     // ── Tenant identity ───────────────────────────────────────────────────────
 
     @Test
@@ -523,6 +557,8 @@ class DatabaseTenantBillingServiceTest {
         assertThatThrownBy(() -> service.findInvoices("globex", 0, 10))
                 .isInstanceOf(TenantMismatchException.class);
         assertThatThrownBy(() -> service.countInvoices("globex"))
+                .isInstanceOf(TenantMismatchException.class);
+        assertThatThrownBy(() -> service.findInvoice("globex", "inv-1"))
                 .isInstanceOf(TenantMismatchException.class);
         assertThatThrownBy(() -> service.deleteAll("globex"))
                 .isInstanceOf(TenantMismatchException.class);

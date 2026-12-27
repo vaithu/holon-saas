@@ -227,6 +227,23 @@ public interface TenantBillingService {
      */
     long countInvoices(String tenantId);
 
+    /**
+     * Reads one invoice of one tenant.
+     *
+     * <p>Additive default method: it throws so that an existing custom implementation keeps
+     * compiling, and the framework implementation overrides it. An invoice that belongs to another
+     * tenant is answered as absent rather than refused - this is a read, and a caller asking for
+     * another tenant's invoice simply has no such invoice.
+     *
+     * @param tenantId  tenant; must not be null
+     * @param invoiceId the invoice; must not be null
+     * @return the invoice, or empty when the tenant has no invoice with that id
+     */
+    default Optional<Invoice> findInvoice(String tenantId, String invoiceId) {
+        throw new UnsupportedOperationException(
+                "findInvoice is not implemented by " + getClass().getName());
+    }
+
     // ── Cleanup ───────────────────────────────────────────────────────────────
 
     /**

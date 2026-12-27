@@ -11,12 +11,14 @@ import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.tex
 import static com.holonplatform.multitenant.admin.console.ui.TenantsListView.tone;
 
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.DunningSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceLineSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.PaymentProfileSummary;
@@ -74,12 +76,22 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	private final TenantConsoleService service;
 	private final TenantConsoleProperties properties;
 
-	/** One state-to-colour declaration for the invoice rows; a status with no entry stays neutral. */
-	private static final Map<String, AccentColor> INVOICE_TONES = Map.of(
+	/**
+	 * One state-to-colour declaration for the invoice rows; a status with no entry stays neutral.
+	 * The invoice routes read the same declaration, so an invoice is one colour everywhere.
+	 */
+	static final Map<String, AccentColor> INVOICE_TONES = Map.of(
 			"PAID", AccentColor.SUCCESS,
 			"OPEN", AccentColor.INFO,
 			"PAST_DUE", AccentColor.WARNING,
 			"VOID", AccentColor.ERROR);
+
+	/** One state-to-colour declaration for the dunning rows; a state with no entry stays neutral. */
+	private static final Map<String, AccentColor> DUNNING_TONES = Map.of(
+			"RETRYING", AccentColor.WARNING,
+			"GRACE", AccentColor.WARNING,
+			"SUSPENDED", AccentColor.ERROR,
+			"RECOVERED", AccentColor.SUCCESS);
 
 	/** One state-to-colour declaration for the quota rows; a state with no entry stays neutral. */
 	private static final Map<QuotaSummary.State, AccentColor> QUOTA_TONES = Map.of(
@@ -516,6 +528,9 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		blocks.add(billingNotice());
 		blocks.add(upgradePanel(tenant));
 		blocks.add(paymentMethodPanel(tenant));
+		if (service.dunningSupported()) {
+			blocks.add(dunningPanel(tenant));
+		}
 		blocks.addAll(invoicePanels(tenant));
 		return Components.layout(blocks.toArray(new Component[0])).vertical().spacing().fullWidth().build();
 	}
@@ -574,8 +589,10 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 	}
 
 	private Component paymentMethodPanel(TenantDetails tenant) {
-		Optional<PaymentProfileSummary> profile = service.paymentProfile(tenant.getTenantId());
+		String tenantId = tenant.getTenantId();
+		Optional<PaymentProfileSummary> profile = service.paymentProfile(tenantId);
 		boolean gateway = service.paymentGatewayConfigured();
+		boolean operations = service.paymentOperationsSupported();
 
 		KeyValueList facts = Components.keyValueList().asFields();
 		if (profile.isEmpty()) {
@@ -583,10 +600,126 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		} else {
 			facts.addItem("Provider", text(profile.get().providerId()));
 			facts.addItem("Method", profile.get().getMethodLabel());
-			facts.addItem("Updated", text(profile.get().updatedAt()));
+			facts.addItem("Updated", Timestamps.when(profile.get().updatedAt()));
 		}
 		facts.addItem("Gateway", gateway ? "Configured" : "Not configured — nothing can be charged in this deployment");
-		return Components.detailPanel("Payment method").content(facts).build();
+		if (!operations) {
+			facts.addItem("Attaching a method",
+					"This deployment records no payment operations, so a method cannot be attached from here");
+		}
+
+		// Disabled rather than absent when the platform would refuse: the reason is on the panel.
+		List<Component> actions = new java.util.ArrayList<>();
+		if (profile.isEmpty()) {
+			actions.add(Components.button().text("Create billing customer").icon(LucideIcon.PLUS)
+					.enabled(gateway && operations)
+					.withClickListener(event -> run(display(tenant) + " has a billing customer",
+							() -> service.registerPaymentCustomer(tenantId)))
+					.build());
+		}
+		actions.add(Components.button().text("Attach payment method…").icon(LucideIcon.CREDIT_CARD)
+				.enabled(gateway && operations && profile.isPresent())
+				.withClickListener(event -> PaymentMethodDialog.open(tenant, service,
+						attached -> confirm("A payment method was attached to " + display(tenant) + ": "
+								+ attached.getMethodLabel() + ".")))
+				.build());
+
+		return Components.detailPanel("Payment method")
+				.actions(actions.toArray(new Component[0]))
+				.content(facts)
+				.build();
+	}
+
+	/**
+	 * The tenant's dunning case: what the platform is doing about a payment that failed.
+	 *
+	 * <p>Read-only, with one action that asks the platform to do what its own schedule says is due
+	 * at this instant. Nothing is forced: a retry that has not come due, and a grace period that has
+	 * not run out, are both left alone, and the screen reports "nothing was due" rather than
+	 * pretending it retried something.
+	 */
+	private Component dunningPanel(TenantDetails tenant) {
+		String tenantId = tenant.getTenantId();
+		Optional<DunningSummary> dunning;
+		try {
+			dunning = service.dunning(tenantId);
+		} catch (RuntimeException e) {
+			return Components.detailPanel("Dunning")
+					.content(Components.alert(Alert.Variant.WARNING)
+							.icon(LucideIcon.TRIANGLE_ALERT.create())
+							.title("The dunning case could not be read")
+							.description(TenantsListView.message(e))
+							.build())
+					.build();
+		}
+
+		KeyValueList facts = Components.keyValueList().asFields();
+		if (dunning.isEmpty()) {
+			facts.addItem("No dunning case", "No payment failure is being chased for this tenant");
+			return Components.detailPanel("Dunning").content(facts).build();
+		}
+		DunningSummary record = dunning.get();
+		facts.addItem("State", text(record.state()));
+		facts.addItem("Invoice", text(record.invoiceId()));
+		facts.addItem("Attempts", String.valueOf(record.attempts()));
+		facts.addItem("Next retry", Timestamps.when(record.nextActionAt()));
+		facts.addItem("Grace ends", Timestamps.when(record.graceEndsAt()));
+		facts.addItem("Started", Timestamps.when(record.startedAt()));
+		facts.addItem("Updated", Timestamps.when(record.updatedAt()));
+		facts.addItem("Suspended at", Timestamps.when(record.suspendedAt()));
+		facts.addItem("Resolved at", Timestamps.when(record.resolvedAt()));
+		facts.addItem("Last failure", text(record.lastFailureReason()));
+		facts.addItem("Due now", record.isDueAt(Instant.now())
+				? "Yes — the platform would act on this case now"
+				: "No — the next action is not due yet");
+
+		return Components.detailPanel("Dunning")
+				.details(Components.statusBadge(text(record.state()), DUNNING_TONES.get(record.state())))
+				.actions(Components.button().text("Process due").icon(LucideIcon.REFRESH_CW)
+						.withClickListener(event -> processDue(tenant))
+						.build())
+				.content(facts, dunningNotice())
+				.build();
+	}
+
+	private static Component dunningNotice() {
+		return Components.alert(Alert.Variant.INFO)
+				.icon(LucideIcon.INFO.create())
+				.title("What this panel does")
+				.description("A dunning case is opened when a payment fails: the platform retries on its own "
+						+ "schedule, then grants a grace period, then suspends the tenant. This panel reads the case; "
+						+ "\"Process due\" asks the platform to do what its schedule says is due at this instant, and "
+						+ "nothing else.")
+				.build();
+	}
+
+	private void processDue(TenantDetails tenant) {
+		Components.alertDialog()
+				.title("Process what is due for " + display(tenant) + "?")
+				.description("The platform's own schedule decides: a retry that has not come due and a grace "
+						+ "period that has not run out are both left alone.")
+				.headerIcon(LucideIcon.REFRESH_CW.create())
+				.cancelText("Cancel")
+				.confirmText("Process due")
+				.alertRole(false)
+				.onConfirm(() -> {
+					List<DunningSummary> changed;
+					try {
+						changed = service.processDueDunning(tenant.getTenantId());
+					} catch (RuntimeException e) {
+						TenantsListView.problem(TenantsListView.message(e));
+						return false;
+					}
+					if (changed.isEmpty()) {
+						TenantsListView.notice("Nothing was due for " + display(tenant) + ".");
+						return true;
+					}
+					DunningSummary record = changed.get(0);
+					confirm("Dunning for " + display(tenant) + " is now " + record.state() + " after "
+							+ record.attempts() + " attempts.");
+					return true;
+				})
+				.open();
 	}
 
 	/** One panel per invoice on the page, each with the actions that apply to it. */
@@ -602,9 +735,15 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		}
 		long total = service.invoiceCount(tenantId);
 		List<Component> panels = new java.util.ArrayList<>();
-		panels.add(Components.span().text(total > pageSize
-				? "Newest " + pageSize + " of " + total + " invoices"
-				: total + (total == 1 ? " invoice" : " invoices")).build());
+		panels.add(Components.layout(
+				Components.span().text(total > pageSize
+						? "Newest " + pageSize + " of " + total + " invoices"
+						: total + (total == 1 ? " invoice" : " invoices")).build(),
+				Components.button().text("All invoices").icon(LucideIcon.FILE_TEXT)
+						.withClickListener(event -> UI.getCurrent().navigate(TenantInvoicesView.class,
+								TenantInvoicesView.parameters(tenantId)))
+						.build())
+				.horizontal().spacing().wrap().build());
 		for (InvoiceSummary invoice : invoices) {
 			panels.add(invoicePanel(tenant, invoice));
 		}
@@ -633,6 +772,10 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 		boolean paid = "PAID".equals(invoice.status());
 		boolean hasReceipt = paid && service.paymentReceipt(tenant.getTenantId(), invoice.invoiceId()).isPresent();
 		List<Component> actions = new java.util.ArrayList<>();
+		actions.add(Components.button().text("Open").icon(LucideIcon.ARROW_RIGHT)
+				.withClickListener(event -> UI.getCurrent().navigate(TenantInvoiceView.class,
+						TenantInvoiceView.parameters(tenant.getTenantId(), invoice.invoiceId())))
+				.build());
 		actions.add(Components.button().text("Pay").icon(LucideIcon.CREDIT_CARD).primary()
 				.enabled(!paid && invoice.amountDue() != null && invoice.amountDue().signum() >= 0)
 				.withClickListener(event -> payInvoice(invoice)).build());
@@ -650,8 +793,8 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 				.build();
 	}
 
-	/** One state-to-colour declaration for the invoice rows; a status with no entry stays neutral. */
-	private static AccentColor invoiceTone(String status) {
+	/** The colour an invoice status is shown in; shared with the invoice routes. */
+	static AccentColor invoiceTone(String status) {
 		return INVOICE_TONES.get(status);
 	}
 

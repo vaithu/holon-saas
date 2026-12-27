@@ -16,6 +16,7 @@ import com.holonplatform.multitenant.billing.internal.InvoiceLineItemDatastoreHe
 import com.holonplatform.multitenant.billing.internal.InvoiceNumberSequenceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.PaymentProfileDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.PaymentReceiptDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PaymentRefundDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.PlanUpgradeDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.UsageRecordDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.WebhookEventLogDatastoreHelper;
@@ -29,6 +30,7 @@ import com.holonplatform.multitenant.billing.payment.SandboxPaymentGateway;
 import com.holonplatform.multitenant.billing.pricing.PlanPriceProvider;
 import com.holonplatform.multitenant.billing.pricing.UsagePriceProvider;
 import com.holonplatform.multitenant.billing.receipt.PaymentReceiptService;
+import com.holonplatform.multitenant.billing.refund.PaymentRefundService;
 import com.holonplatform.multitenant.billing.schedule.BillingTenantDirectory;
 import com.holonplatform.multitenant.billing.schedule.DunningJob;
 import com.holonplatform.multitenant.billing.schedule.SubscriptionRenewalJob;
@@ -165,6 +167,12 @@ public class TenantBillingMeteringAutoConfiguration {
         return new PlanUpgradeDatastoreHelper(datastore);
     }
 
+    @Bean
+    @ConditionalOnMissingBean(PaymentRefundDatastoreHelper.class)
+    public PaymentRefundDatastoreHelper paymentRefundDatastoreHelper(Datastore datastore) {
+        return new PaymentRefundDatastoreHelper(datastore);
+    }
+
     // ── Tax and invoice numbering ────────────────────────────────────────────
 
     @Bean
@@ -275,6 +283,26 @@ public class TenantBillingMeteringAutoConfiguration {
     @ConditionalOnMissingBean(PaymentReceiptService.class)
     public PaymentReceiptService paymentReceiptService(PaymentReceiptDatastoreHelper receiptHelper) {
         return new PaymentReceiptService(receiptHelper);
+    }
+
+    /**
+     * Recorded refunds. It needs the payment collection service (the gateway call itself) and the
+     * receipt service's table (what was paid is what bounds a refund), so an application without
+     * them gets no refund service rather than one that cannot work.
+     */
+    @Bean
+    @ConditionalOnMissingBean(PaymentRefundService.class)
+    @ConditionalOnBean({ PaymentCollectionService.class, PaymentReceiptDatastoreHelper.class,
+            InvoiceDatastoreHelper.class })
+    public PaymentRefundService paymentRefundService(
+            PaymentRefundDatastoreHelper refundHelper,
+            InvoiceDatastoreHelper invoiceHelper,
+            PaymentReceiptDatastoreHelper receiptHelper,
+            PaymentCollectionService paymentCollection,
+            ObjectProvider<TransactionTemplate> transactionTemplateProvider,
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        return new PaymentRefundService(refundHelper, invoiceHelper, receiptHelper, paymentCollection,
+                transactionTemplate(transactionTemplateProvider, transactionManagerProvider));
     }
 
     /**

@@ -52,6 +52,11 @@ class TenantBillingSupport implements BillingSupport {
 	}
 
 	@Override
+	public Optional<InvoiceSummary> invoice(String tenantId, String invoiceId) {
+		return billingService.findInvoice(tenantId, invoiceId).map(TenantBillingSupport::summary);
+	}
+
+	@Override
 	public SubscriptionSummary cancel(String tenantId) {
 		return summary(SystemPermissionContext.callAsSystem(() -> billingService.cancel(tenantId)));
 	}

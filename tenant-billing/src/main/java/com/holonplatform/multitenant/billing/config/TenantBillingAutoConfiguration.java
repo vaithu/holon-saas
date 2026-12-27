@@ -4,7 +4,11 @@ import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.billing.TenantBillingService;
 import com.holonplatform.multitenant.billing.internal.DatabaseTenantBillingService;
 import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PaymentReceiptDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PaymentRefundDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PlanUpgradeDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.SubscriptionDatastoreHelper;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.ApplicationEventPublisher;
@@ -41,13 +45,22 @@ public class TenantBillingAutoConfiguration {
         return new InvoiceDatastoreHelper(datastore);
     }
 
+    /**
+     * The helpers of the tables the upgrade checkout added are resolved lazily and may be absent:
+     * they are registered by the metering auto-configuration, which runs after this one, and a
+     * context that registers none of them keeps the behaviour it had before those tables existed.
+     */
     @Bean
     @ConditionalOnMissingBean(TenantBillingService.class)
     public TenantBillingService databaseTenantBillingService(
             SubscriptionDatastoreHelper subscriptionDatastoreHelper,
             InvoiceDatastoreHelper invoiceDatastoreHelper,
-            ApplicationEventPublisher eventPublisher) {
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<PaymentReceiptDatastoreHelper> receiptHelper,
+            ObjectProvider<PlanUpgradeDatastoreHelper> upgradeHelper,
+            ObjectProvider<PaymentRefundDatastoreHelper> refundHelper) {
         return new DatabaseTenantBillingService(subscriptionDatastoreHelper,
-                invoiceDatastoreHelper, eventPublisher);
+                invoiceDatastoreHelper, eventPublisher, receiptHelper.getIfAvailable(),
+                upgradeHelper.getIfAvailable(), refundHelper.getIfAvailable());
     }
 }

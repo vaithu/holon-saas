@@ -6,10 +6,12 @@ import com.holonplatform.multitenant.billing.SubscriptionLifecycleService;
 import com.holonplatform.multitenant.billing.TenantBillingService;
 import com.holonplatform.multitenant.billing.checkout.PlanUpgradeCheckoutService;
 import com.holonplatform.multitenant.billing.config.TenantBillingProperties;
+import com.holonplatform.multitenant.billing.dunning.DunningService;
 import com.holonplatform.multitenant.billing.internal.InvoiceLineItemDatastoreHelper;
 import com.holonplatform.multitenant.billing.payment.PaymentCollectionService;
 import com.holonplatform.multitenant.billing.pricing.PlanPriceProvider;
 import com.holonplatform.multitenant.billing.receipt.PaymentReceiptService;
+import com.holonplatform.multitenant.billing.refund.PaymentRefundService;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -30,7 +32,8 @@ import org.springframework.context.annotation.Bean;
 		"com.holonplatform.multitenant.billing.config.TenantBillingMeteringAutoConfiguration",
 		"com.holonplatform.multitenant.admin.console.internal.TenantConsoleAutoConfiguration" })
 @ConditionalOnClass({ TenantBillingService.class, SubscriptionLifecycleService.class,
-		PlanUpgradeCheckoutService.class, PaymentReceiptService.class })
+		PlanUpgradeCheckoutService.class, PaymentReceiptService.class, PaymentRefundService.class,
+		DunningService.class })
 @ConditionalOnProperty(prefix = "holon.tenant.console", name = "plan-change-enabled", havingValue = "true",
 		matchIfMissing = true)
 public class TenantConsoleBillingAutoConfiguration {
@@ -74,5 +77,29 @@ public class TenantConsoleBillingAutoConfiguration {
 			InvoiceLineItemDatastoreHelper lineItemHelper) {
 		return new BillingUpgradeCheckoutSupport(checkoutService, paymentCollection.getIfAvailable(), receiptService,
 				lineItemHelper);
+	}
+
+	/**
+	 * The payment-method and refund half of the console. It needs the refund service - which is
+	 * itself only registered when a gateway and the receipt table exist - so an application that
+	 * records no refunds gets no refund actions rather than ones that cannot work.
+	 */
+	@Bean
+	@ConditionalOnMissingBean(PaymentOperationsSupport.class)
+	@ConditionalOnBean({ PaymentRefundService.class, PaymentCollectionService.class })
+	public PaymentOperationsSupport billingPaymentOperationsSupport(PaymentCollectionService paymentCollection,
+			PaymentRefundService refundService) {
+		return new BillingPaymentOperationsSupport(paymentCollection, refundService);
+	}
+
+	/**
+	 * The dunning half of the console. Dunning is optional inside billing too: an application that
+	 * switches it off gets no dunning panel rather than an empty one.
+	 */
+	@Bean
+	@ConditionalOnMissingBean(DunningSupport.class)
+	@ConditionalOnBean(DunningService.class)
+	public DunningSupport billingDunningSupport(DunningService dunningService) {
+		return new BillingDunningSupport(dunningService);
 	}
 }

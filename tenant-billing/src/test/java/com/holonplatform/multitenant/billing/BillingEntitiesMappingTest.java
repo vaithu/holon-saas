@@ -28,6 +28,7 @@ class BillingEntitiesMappingTest {
                 PaymentProfile.class,
                 DunningRecord.class,
                 PaymentReceipt.class,
-                PlanUpgrade.class);
+                PlanUpgrade.class,
+                PaymentRefund.class);
     }
 }

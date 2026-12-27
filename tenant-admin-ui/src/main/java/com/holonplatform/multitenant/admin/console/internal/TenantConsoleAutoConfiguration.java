@@ -80,12 +80,14 @@ public class TenantConsoleAutoConfiguration {
 			TenantConsoleAuthorizer authorizer, ObjectProvider<TenantConsoleExportHandler> exportHandler,
 			ObjectProvider<PlanChangeSupport> planChange, ObjectProvider<AuditSupport> audit,
 			ObjectProvider<BillingSupport> billing, ObjectProvider<QuotaSupport> quota,
-			ObjectProvider<JobRunRecorder> jobRunRecorder, ObjectProvider<UpgradeCheckoutSupport> checkout) {
+			ObjectProvider<JobRunRecorder> jobRunRecorder, ObjectProvider<UpgradeCheckoutSupport> checkout,
+			ObjectProvider<PaymentOperationsSupport> payments, ObjectProvider<DunningSupport> dunning) {
 		EntityManager entityManager = SharedEntityManagerCreator.createSharedEntityManager(entityManagerFactory);
 		return new DefaultTenantConsoleService(entityManager, adminService, onboardingService, offboardingService,
 				lifecycleProperties, authorizer, exportHandler.getIfAvailable(), planChange.getIfAvailable(),
 				audit.getIfAvailable(), billing.getIfAvailable(), quota.getIfAvailable(),
-				jobRunRecorder.getIfAvailable(JobRunRecorder::noop), checkout.getIfAvailable());
+				jobRunRecorder.getIfAvailable(JobRunRecorder::noop), checkout.getIfAvailable(),
+				payments.getIfAvailable(), dunning.getIfAvailable());
 	}
 
 	/**

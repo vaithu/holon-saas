@@ -32,7 +32,7 @@ class BillingEntityNamesTest {
 	void everyEntityIsNamedForHolonsBeanDatastore() {
 		List<Class<?>> entities = List.of(Subscription.class, Invoice.class, UsageRecord.class,
 				InvoiceLineItem.class, InvoiceNumberSequence.class, WebhookEventLog.class, PaymentProfile.class,
-				DunningRecord.class, PaymentReceipt.class, PlanUpgrade.class);
+				DunningRecord.class, PaymentReceipt.class, PlanUpgrade.class, PaymentRefund.class);
 		for (Class<?> entity : entities) {
 			Entity annotation = entity.getAnnotation(Entity.class);
 			assertNotNull(annotation, entity.getName() + " is not annotated with @Entity");

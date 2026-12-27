@@ -65,7 +65,7 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Screen | What it offers |
 |---|---|
 | List | Every tenant in display-name order, status and plan chips, search by name or id, per-row suspend / activate / terminate, "New tenant" |
-| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), billing with the upgrade checkout, the payment method and one panel per invoice (with billing and a payment gateway), audit with action and severity filters (with audit), quotas (with the quota module), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
+| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), billing with the upgrade checkout, the payment method (create the provider customer, attach a tokenised method), the dunning case with "process due" and one panel per invoice (with billing and a payment gateway), audit with action and severity filters (with audit), quotas (with the quota module), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
 | New tenant | The six fields `TenantOnboardingService.onboard` takes; a duplicate id or a provisioning failure comes back as a save error |
 | Edit tenant | The registry fields an operator may correct (name, locale, time zone, theme). The plan and the status are refused here: they are lifecycle state |
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
@@ -73,6 +73,8 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Retention | Every tombstoned tenant, with when it was terminated, how long its data is kept, how far the disposition got, and the evidence offboarding recorded. Read-only |
 | Scheduled jobs | Every job the platform ships, with the latest run it recorded: how it ended, when it started, how long it took, what it changed, and the run / not-clean / skip counters. Read-only |
 | Receipt | The stored receipt of one settled invoice (`<base>/:id/receipts/:invoiceId`) with the invoice's own lines, a print action and a standalone HTML download. Read-only |
+| Invoices | One tenant's invoices, newest first, one bounded page at a time with a pager (`<base>/:id/invoices`). No search and no sort, because the platform answers neither over invoices. Each row opens the invoice |
+| Invoice | One invoice (`<base>/:id/invoices/:invoiceId`): its own facts and lines, the receipt a settled invoice was issued (link to the receipt route and the HTML download), and every refund recorded against it, with the refund action (with billing, a gateway and the refund ledger) |
 
 The list declares no sortable column and no advanced filter panel on purpose. The console translates
 a closed set of filters (the status and plan chips) and refuses anything else, and a Holon
@@ -113,6 +115,36 @@ once when the payment was verified — and the invoice's own lines; nothing is r
 receipt that disagreed with its invoice would be worse than no receipt. Print prints the screen, and
 the download is a standalone, fully escaped HTML document with its own print stylesheet, which is the
 one to send to a customer.
+
+The invoice screens are routes of their own: `<base>/:id/invoices` lists the tenant's invoices and
+`<base>/:id/invoices/:invoiceId` shows one. The list is deliberately **not** an `entityList`: that
+component offers a search box, sortable columns and row positions, and the platform answers none of
+them for invoices — it reads a bounded page and counts them. A list that offered a search it could
+not honour would be lying about what it shows, so the screen pages newest-first, says which rows of
+how many it is showing, and offers no search and no sort. The invoice screen shows the invoice's own
+facts and lines, the receipt a settled invoice was issued (with a link to the receipt route and the
+HTML download), and every refund recorded against it.
+
+Refunds are recorded by the platform (`PaymentRefundService`) before the gateway is asked and
+completed with its answer, so a screen that reloads after a refund shows it. "Refund…" shows what was
+paid, what is still refundable and one request key generated when the dialog opens — a retried click
+replays that request instead of making a second refund. A refund returns money: it does not un-pay
+the invoice, does not rewrite the receipt and does not move the tenant back to an earlier plan, and
+the screen says so. An invoice that is not settled, or one settled outside the platform, has no
+provider charge to refund, so the action is disabled and the reason is on the dialog; an amount above
+what is still refundable is refused by the platform in its own words and the dialog stays open.
+
+The payment method panel offers the two steps a tenant needs before anything can be charged:
+"Create billing customer" (the provider customer a method is attached to) and "Attach payment
+method…", where an operator pastes the token a client-side tokenizer produced. The console never sees
+card data and the platform stores only the provider's own references; the last four digits and the
+expiry are what the provider returned with the token, kept so an operator can recognise the method.
+
+The dunning panel reads the tenant's dunning case — state, attempts, when the next retry is due, when
+grace ends, what the last attempt said — and offers one action, "Process due", which asks the platform
+to do what its own schedule says is due at this instant. Nothing is forced: a retry that has not come
+due and a grace period that has not run out are both left alone, and the screen reports "nothing was
+due" rather than pretending it retried something.
 
 The quotas tab shows what each registered quota reports for the tenant right now, against the limit
 its plan sets. It is **read-only** and lives on the detail screen rather than in a screen of its own:
@@ -291,8 +323,10 @@ Every bean backs off when the application declares its own.
   is not offered and the panel says why. The payment method is the one the gateway holds for the
   tenant — the console shows its type, last four digits and expiry, and never its reference. A
   receipt exists for every settled invoice, including one settled by the dunning job or a webhook,
-  so a receipt can be found for an invoice the console never paid. Refunds are not offered yet:
-  `PaymentCollectionService.refund` has no screen.
+  so a receipt can be found for an invoice the console never paid. A refund needs the provider
+  charge the money came from, so an invoice settled outside the platform — or for a zero amount —
+  cannot be refunded from here, and the screen says so instead of offering an action that would be
+  refused. The refund ledger is read per invoice: there is no tenant-wide refund list yet.
 - The upgrade invoice carries two lines — the charge for the new plan and the negated credit for the
   unused part of the old one — and no tax, because the immediate prorated plan change applies none
   either. The lines are written once and never changed, so an invoice raised before a price change
@@ -320,6 +354,7 @@ mvn -pl tenant-admin-ui test                       # module tests: translation, 
 cd tenant-admin-harness && .vaadin/vaadin-dev start # the dev harness, owned by the Vaadin dev-loop daemon
 npx playwright test e2e                            # desktop and phone screens, plus the operator flows
 npx playwright test e2e/billing-checkout.spec.ts  # upgrade checkout, payment, plan switch, receipt
+npx playwright test e2e/billing-operations.spec.ts # payment method, invoice routes, refunds, dunning
 ```
 
 The harness is development-only: it supplies a shell, a platform schema on H2, seed data and an

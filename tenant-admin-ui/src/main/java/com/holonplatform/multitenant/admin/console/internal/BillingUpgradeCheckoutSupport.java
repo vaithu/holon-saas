@@ -103,7 +103,7 @@ class BillingUpgradeCheckoutSupport implements UpgradeCheckoutSupport {
 		if (paymentCollection == null) {
 			return Optional.empty();
 		}
-		return paymentCollection.findProfile(tenantId).map(BillingUpgradeCheckoutSupport::summary);
+		return paymentCollection.findProfile(tenantId).map(BillingSummaries::profile);
 	}
 
 	@Override
@@ -168,12 +168,6 @@ class BillingUpgradeCheckoutSupport implements UpgradeCheckoutSupport {
 		return new InvoiceSummary(invoice.invoiceId(), invoice.tenantId(), invoice.amountDue(), invoice.currency(),
 				invoice.status() == null ? null : invoice.status().name(), invoice.issuedAt(), invoice.paidAt(),
 				invoice.externalRef());
-	}
-
-	private static PaymentProfileSummary summary(PaymentProfile profile) {
-		return new PaymentProfileSummary(profile.tenantId(), profile.providerId(), profile.customerRef(),
-				profile.paymentMethodRef(), profile.methodType() == null ? null : profile.methodType().name(),
-				profile.last4(), profile.expMonth(), profile.expYear(), profile.updatedAt());
 	}
 
 	private static PaymentReceiptSummary summary(PaymentReceipt receipt) {

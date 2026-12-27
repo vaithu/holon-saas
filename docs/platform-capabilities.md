@@ -206,6 +206,7 @@ message, which can only re-evict entries, never authorise new ones.
 | Tax & numbering | `TaxCalculator` (explicit rounding mode), `InvoiceNumberGenerator` (gap-free sequence). |
 | Pricing | `PlanPriceProvider` / `UsagePriceProvider` are application-supplied; their absence **fails** proration, renewal and usage invoicing instead of billing zero. |
 | Upgrade checkout | `PlanUpgradeCheckoutService` (`quote`, `start`, `pendingUpgrade`, `findUpgrades`, `applyPending`) — an upgrade is invoiced first and applied only when its invoice is paid, so a tenant is never on a plan nobody paid for. The pending upgrade is a row keyed by the invoice id (`PENDING` → `APPLIED`, guarded update). It refuses a downgrade (net due ≤ 0), a second pending upgrade and anything it cannot price. |
+| Refunds | `PaymentRefundService` — a refund is recorded (`paymentrefund`, id `RFD-<invoiceId>-<n>`, unique per invoice sequence and per tenant idempotency key) **before** the gateway is asked and completed with its answer, so a refund is visible, countable and bounded. It refuses an invoice that is not paid, has no receipt, or was settled without a provider charge; an amount that is not positive, carries more than two decimals, or exceeds what is still refundable (every refund that is not `FAILED` holds its amount, so a pending or unknown one cannot be refunded twice); and a request without an idempotency key. A replayed key returns the stored refund without calling the gateway. A refund returns money: it does not un-pay the invoice, rewrite the receipt or move the tenant back to an earlier plan. |
 | Payment receipts | `PaymentReceiptService` — one immutable receipt per settled invoice, id `RCP-<invoiceId>`, idempotent, never updated. `InvoicePaidEvent` is published **after commit** whenever a call performs the `OPEN → PAID` transition (console payment, dunning retry, renewal, webhook, replay), and `InvoicePaidListener` applies the pending upgrade and issues the receipt; it fails soft, so a payment is never undone and an upgrade it could not apply stays `PENDING` with no receipt. |
 
 The existing subscription/invoice ledger API is unchanged; `markPastDue`, `reactivate` and
@@ -247,7 +248,9 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   preview, audit trail with chain verification and export, and the operations, retention and
   scheduled-jobs screens. With `tenant-billing` and a payment gateway it also offers the upgrade
   checkout (invoice first, plan switched when the invoice is paid), payment of an open invoice and
-  the printable receipt. Every call is authorized through a
+  the printable receipt. With the refund ledger and a dunning service it also offers the invoice
+  list and invoice screens, refunds, the payment-method token dialog and a dunning panel whose only
+  action asks the platform to process what its own schedule says is due. Every call is authorized through a
   `TenantConsoleAuthorizer` (delegating to `TenantAdminAuthorizer`, denying everything when absent),
   and the framework's permit-everything `AccessPolicy` default is closed for the console's own
   permissions. See [`tenant-admin-ui.md`](tenant-admin-ui.md).

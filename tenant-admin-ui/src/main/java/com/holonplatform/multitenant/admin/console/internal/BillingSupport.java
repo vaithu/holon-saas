@@ -33,6 +33,9 @@ interface BillingSupport {
 	/** How many invoices the tenant has. */
 	long invoiceCount(String tenantId);
 
+	/** One invoice of one tenant, or empty when the tenant has no invoice with that id. */
+	Optional<InvoiceSummary> invoice(String tenantId, String invoiceId);
+
 	/**
 	 * Cancels the tenant's subscription. Access continues until the end of the paid period.
 	 *

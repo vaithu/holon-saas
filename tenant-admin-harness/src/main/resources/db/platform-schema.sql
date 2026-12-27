@@ -310,3 +310,31 @@ CREATE INDEX IF NOT EXISTS idx_tenant_billing_upgrade_tenant
     ON tenant_billing_plan_upgrade (TENANT_ID);
 CREATE INDEX IF NOT EXISTS idx_tenant_billing_upgrade_status
     ON tenant_billing_plan_upgrade (TENANT_ID, STATUS);
+
+-- Recorded refunds: the row that makes a refund visible after the gateway call has returned.
+-- Mirrors V1.9 of the tenant migrations; the framework issues no DDL for it (see PaymentRefund).
+CREATE TABLE IF NOT EXISTS tenant_billing_payment_refund (
+    REFUND_ID           VARCHAR(160)  NOT NULL PRIMARY KEY,
+    TENANT_ID           VARCHAR(100)  NOT NULL,
+    INVOICE_ID          VARCHAR(100)  NOT NULL,
+    SEQUENCE            INT           NOT NULL,
+    PROVIDER_CHARGE_REF VARCHAR(255)  NOT NULL,
+    PROVIDER_REFUND_REF VARCHAR(255),
+    AMOUNT              DECIMAL(12,2) NOT NULL,
+    CURRENCY            VARCHAR(3)    NOT NULL,
+    STATUS              VARCHAR(50)   NOT NULL,
+    REASON              VARCHAR(500),
+    FAILURE_CODE        VARCHAR(100),
+    MESSAGE             VARCHAR(500),
+    IDEMPOTENCY_KEY     VARCHAR(120)  NOT NULL,
+    REQUESTED_AT        TIMESTAMP     NOT NULL,
+    PROCESSED_AT        TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_refund_tenant
+    ON tenant_billing_payment_refund (TENANT_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_refund_invoice
+    ON tenant_billing_payment_refund (INVOICE_ID);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_billing_refund_sequence
+    ON tenant_billing_payment_refund (INVOICE_ID, SEQUENCE);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tenant_billing_refund_idempotency
+    ON tenant_billing_payment_refund (TENANT_ID, IDEMPOTENCY_KEY);

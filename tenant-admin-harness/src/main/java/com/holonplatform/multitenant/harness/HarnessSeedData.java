@@ -18,6 +18,7 @@ import com.holonplatform.multitenant.audit.AuditEntry;
 import com.holonplatform.multitenant.audit.AuditSeverity;
 import com.holonplatform.multitenant.admin.console.TenantSuspensionAttributes;
 import com.holonplatform.multitenant.audit.TenantAuditService;
+import com.holonplatform.multitenant.billing.dunning.DunningService;
 import com.holonplatform.multitenant.billing.payment.PaymentCollectionService;
 import com.holonplatform.multitenant.billing.payment.PaymentMethodType;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleAttributes;
@@ -47,13 +48,15 @@ public class HarnessSeedData implements ApplicationRunner {
 	private final TenantAuditService auditService;
 	private final JdbcTemplate jdbc;
 	private final PaymentCollectionService paymentCollection;
+	private final DunningService dunningService;
 
 	public HarnessSeedData(TenantDetailsRepository repository, TenantAuditService auditService,
-			JdbcTemplate jdbc, PaymentCollectionService paymentCollection) {
+			JdbcTemplate jdbc, PaymentCollectionService paymentCollection, DunningService dunningService) {
 		this.repository = repository;
 		this.auditService = auditService;
 		this.jdbc = jdbc;
 		this.paymentCollection = paymentCollection;
+		this.dunningService = dunningService;
 	}
 
 	@Override
@@ -72,6 +75,7 @@ public class HarnessSeedData implements ApplicationRunner {
 			seedBilling();
 			seedPaymentMethods();
 			seedReceipts();
+			seedDunning();
 			return null;
 		});
 	}
@@ -197,6 +201,34 @@ public class HarnessSeedData implements ApplicationRunner {
 		log.info("Seeded receipts for the paid invoices.");
 	}
 
+	/**
+	 * A dunning case for {@code hooli}, opened through the platform's own service and old enough that
+	 * its first retry is due.
+	 *
+	 * <p>The failure is recorded ten days ago, so the first retry of the default schedule (one day) has
+	 * come due: the console's "Process due" has something real to do, and a second click has nothing -
+	 * which is exactly the difference the screen has to show. The seeded payment method of
+	 * {@code hooli} is one the sandbox declines, so the retry fails and the case advances rather than
+	 * resolving.
+	 */
+	private void seedDunning() {
+		TenantDetails tenant = repository.findById("hooli").orElse(null);
+		if (tenant == null) {
+			return;
+		}
+		TenantContextTemplate.run(tenant, () -> {
+			if (dunningService.findByTenant("hooli").isPresent()) {
+				log.info("Dunning case already seeded for hooli.");
+				return;
+			}
+			// Opening a case is a billing write guarded by a tenant-bound permission, and a seed has no
+			// principal: the platform's sanctioned way to run it here is its system permission scope.
+			SystemPermissionContext.runAsSystem(() -> dunningService.onPaymentFailed("hooli", "inv-hooli-1",
+					Instant.now().minus(Duration.ofDays(10))));
+			log.info("Seeded a due dunning case for hooli.");
+		});
+	}
+
 	/** Null stays null: an open-ended period and an unpaid invoice are both real states. */
 	private static Timestamp timestamp(Instant instant) {
 		return instant == null ? null : Timestamp.from(instant);
@@ -267,6 +299,12 @@ public class HarnessSeedData implements ApplicationRunner {
 			// and no other flow may touch it. The screens that show a tenant's state have their own.
 			tenant("veridian", "Veridian Dynamics", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE, "en-US",
 					"America/Chicago", "ops@veridian.example", List.of("analytics", "api")),
+			// The tenant the payment operations are driven against: it starts with no provider customer
+			// and no payment method, so a spec can create the customer, attach a method, pay an open
+			// invoice and refund it. It owns this tenant's profile, invoices and refunds: no screen test
+			// may assert on them, and no other flow may touch it.
+			tenant("tyrell", "Tyrell Corporation", TenantPlan.PROFESSIONAL, TenantStatus.ACTIVE, "en-US",
+					"America/Los_Angeles", "billing@tyrell.example", List.of("analytics", "api")),
 			// Offboarding is under way and the last attempt failed, so the termination can be resumed.
 			// The lifecycle record is written here directly, exactly as the offboarding service
 			// leaves it: a suspended tenant whose state is TERMINATING.
@@ -300,7 +338,9 @@ public class HarnessSeedData implements ApplicationRunner {
 			new SeedSubscription("piedpiper", "PROFESSIONAL", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
 					"sub_piedpiper_1"),
 			new SeedSubscription("veridian", "PROFESSIONAL", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
-					"sub_veridian_1"));
+					"sub_veridian_1"),
+			new SeedSubscription("tyrell", "PROFESSIONAL", "ACTIVE", PERIOD_START, PERIOD_END, null, null,
+					"sub_tyrell_1"));
 
 	/** The amounts are the ones {@link HarnessPlanPrices} prices the plans at. */
 	private static final List<SeedInvoice> SEED_INVOICES = List.of(
@@ -315,11 +355,22 @@ public class HarnessSeedData implements ApplicationRunner {
 					Instant.parse("2026-11-01T00:00:00Z"), Instant.parse("2026-11-01T14:03:00Z"),
 					"in_massive_2026_11"),
 			new SeedInvoice("inv-massive-2", "massive", "499.00", "USD", "OPEN",
-					Instant.parse("2026-12-01T00:00:00Z"), null, "in_massive_2026_12"));
+					Instant.parse("2026-12-01T00:00:00Z"), null, "in_massive_2026_12"),
+			// The invoice the payment operations pay and refund, and one already settled by an external
+			// billing system: its receipt names no provider charge, so the platform has nothing to refund
+			// and the screen has a real refusal to show.
+			new SeedInvoice("inv-tyrell-1", "tyrell", "149.00", "USD", "OPEN",
+					Instant.parse("2026-12-01T00:00:00Z"), null, "in_tyrell_2026_12"),
+			new SeedInvoice("inv-tyrell-2", "tyrell", "149.00", "USD", "PAID",
+					Instant.parse("2026-11-01T00:00:00Z"), Instant.parse("2026-11-02T08:45:00Z"),
+					"in_tyrell_2026_11"));
 
 	/**
 	 * The payment-method token each subscribed tenant attaches. The sandbox derives the outcome of a
 	 * charge from the token: anything else succeeds, and one containing {@code decline} is refused.
+	 *
+	 * <p>{@code tyrell} is deliberately absent: the payment-operations spec creates its customer and
+	 * attaches its method through the console, which is the only way a profile can be created.
 	 */
 	private static final Map<String, String> SEED_PAYMENT_METHODS = Map.of(
 			"acme", "tok_visa_acme",

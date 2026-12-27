@@ -69,6 +69,14 @@ public class DatabaseTenantBillingService implements TenantBillingService {
     private final SubscriptionDatastoreHelper subscriptionDatastoreHelper;
     private final InvoiceDatastoreHelper invoiceDatastoreHelper;
     private final ApplicationEventPublisher eventPublisher;
+    /**
+     * The tables the checkout added later. Null when the service was built without them (an older
+     * caller, or a context that registers no such helper): {@code deleteAll} then leaves them
+     * alone rather than failing, which is what it did before they existed.
+     */
+    private final PaymentReceiptDatastoreHelper receiptDatastoreHelper;
+    private final PlanUpgradeDatastoreHelper upgradeDatastoreHelper;
+    private final PaymentRefundDatastoreHelper refundDatastoreHelper;
 
     /**
      * Creates a service that never publishes {@link TenantPlanChangedEvent}.
@@ -88,12 +96,31 @@ public class DatabaseTenantBillingService implements TenantBillingService {
     public DatabaseTenantBillingService(SubscriptionDatastoreHelper subscriptionDatastoreHelper,
             InvoiceDatastoreHelper invoiceDatastoreHelper,
             ApplicationEventPublisher eventPublisher) {
+        this(subscriptionDatastoreHelper, invoiceDatastoreHelper, eventPublisher, null, null, null);
+    }
+
+    /**
+     * The service with the helpers of the tables the upgrade checkout added, so that
+     * {@link #deleteAll(String)} removes a tenant's receipts, upgrades and refunds too.
+     *
+     * <p>Additive constructor: the earlier ones delegate here without those helpers, so a caller
+     * that built the service before those tables existed keeps working.
+     */
+    public DatabaseTenantBillingService(SubscriptionDatastoreHelper subscriptionDatastoreHelper,
+            InvoiceDatastoreHelper invoiceDatastoreHelper,
+            ApplicationEventPublisher eventPublisher,
+            PaymentReceiptDatastoreHelper receiptDatastoreHelper,
+            PlanUpgradeDatastoreHelper upgradeDatastoreHelper,
+            PaymentRefundDatastoreHelper refundDatastoreHelper) {
         this.subscriptionDatastoreHelper = Objects.requireNonNull(subscriptionDatastoreHelper,
                 "subscriptionDatastoreHelper must not be null");
         this.invoiceDatastoreHelper = Objects.requireNonNull(invoiceDatastoreHelper,
                 "invoiceDatastoreHelper must not be null");
         this.eventPublisher = Objects.requireNonNull(eventPublisher,
                 "eventPublisher must not be null");
+        this.receiptDatastoreHelper = receiptDatastoreHelper;
+        this.upgradeDatastoreHelper = upgradeDatastoreHelper;
+        this.refundDatastoreHelper = refundDatastoreHelper;
     }
 
     // ── Subscription CRUD ─────────────────────────────────────────────────────
@@ -461,6 +488,20 @@ public class DatabaseTenantBillingService implements TenantBillingService {
         return invoiceDatastoreHelper.countByTenant(tenantId);
     }
 
+    /**
+     * Reads one invoice of one tenant. An invoice of another tenant is answered as absent: a read
+     * says what the tenant has, and the tenant does not have that invoice.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<Invoice> findInvoice(String tenantId, String invoiceId) {
+        Objects.requireNonNull(tenantId, "tenantId must not be null");
+        Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+        TenantContext.requireMatchingTenant(tenantId);
+        return invoiceDatastoreHelper.findById(invoiceId)
+                .filter(invoice -> invoice.tenantId().equals(tenantId));
+    }
+
     // ── Cleanup ───────────────────────────────────────────────────────────────
 
     /**
@@ -475,8 +516,14 @@ public class DatabaseTenantBillingService implements TenantBillingService {
 
         long subscriptions = subscriptionDatastoreHelper.deleteByTenantId(tenantId);
         long invoices = invoiceDatastoreHelper.deleteByTenantId(tenantId);
-        log.info("Deleted {} subscription(s) and {} invoice(s) for tenant '{}'",
-                subscriptions, invoices, tenantId);
+        // The records the checkout added are billing data of the same tenant: leaving them behind
+        // would keep the receipts of payments whose invoices are gone. They are deleted after the
+        // invoices they refer to, and only when this service was built with their helpers.
+        long receipts = receiptDatastoreHelper == null ? 0L : receiptDatastoreHelper.deleteByTenantId(tenantId);
+        long upgrades = upgradeDatastoreHelper == null ? 0L : upgradeDatastoreHelper.deleteByTenantId(tenantId);
+        long refunds = refundDatastoreHelper == null ? 0L : refundDatastoreHelper.deleteByTenantId(tenantId);
+        log.info("Deleted {} subscription(s), {} invoice(s), {} receipt(s), {} upgrade(s) and {} refund(s) "
+                + "for tenant '{}'", subscriptions, invoices, receipts, upgrades, refunds, tenantId);
     }
 
     // ── Internal ──────────────────────────────────────────────────────────────

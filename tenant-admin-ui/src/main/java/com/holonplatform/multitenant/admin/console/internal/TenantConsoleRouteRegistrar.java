@@ -5,6 +5,8 @@ import java.util.Objects;
 import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
 import com.holonplatform.multitenant.admin.console.ui.TenantAttentionView;
 import com.holonplatform.multitenant.admin.console.ui.TenantDetailView;
+import com.holonplatform.multitenant.admin.console.ui.TenantInvoiceView;
+import com.holonplatform.multitenant.admin.console.ui.TenantInvoicesView;
 import com.holonplatform.multitenant.admin.console.ui.TenantJobRunsView;
 import com.holonplatform.multitenant.admin.console.ui.TenantEditView;
 import com.holonplatform.multitenant.admin.console.ui.TenantProvisioningView;
@@ -70,6 +72,10 @@ class TenantConsoleRouteRegistrar implements VaadinServiceInitListener {
 		// The receipt is a route of its own so it can be printed and linked: a dialog cannot be
 		// printed without the screen behind it.
 		ConsoleRoutes.register(service, routes, base + "/:id/receipts/:invoiceId", TenantReceiptView.class, layout);
+		// An invoice has its own list and its own screen: the lines, the receipt and the refunds of
+		// one invoice are too much for a panel on the tenant's billing tab, and a route can be linked.
+		ConsoleRoutes.register(service, routes, base + "/:id/invoices", TenantInvoicesView.class, layout);
+		ConsoleRoutes.register(service, routes, base + "/:id/invoices/:invoiceId", TenantInvoiceView.class, layout);
 		log.info("Tenant console routes registered under '{}' in layout {}", base, layout.getName());
 	}
 
