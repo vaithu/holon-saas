@@ -7,6 +7,7 @@ import com.holonplatform.multitenant.billing.Subscription;
 import com.holonplatform.multitenant.billing.SubscriptionStatus;
 import com.holonplatform.multitenant.billing.TenantBillingException;
 import com.holonplatform.multitenant.billing.TenantBillingService;
+import com.holonplatform.multitenant.billing.event.InvoicePaidEvent;
 import com.holonplatform.multitenant.event.TenantPlanChangedEvent;
 import com.holonplatform.multitenant.permissions.annotation.RequiresPermission;
 import org.slf4j.Logger;
@@ -404,6 +405,21 @@ public class DatabaseTenantBillingService implements TenantBillingService {
     @Transactional
     @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
     public Invoice markInvoicePaid(String tenantId, String invoiceId, Instant paidAt) {
+        return markInvoicePaid(tenantId, invoiceId, paidAt, null);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Publishes an {@link InvoicePaidEvent} after the transaction commits, but only when this
+     * call is the one that moved the invoice to {@code PAID}: a replayed confirmation of an
+     * already-settled invoice changes nothing and must not re-trigger the listeners. The charge
+     * reference is carried through so the receipt can name the provider charge that settled it.
+     */
+    @Override
+    @Transactional
+    @RequiresPermission({"BILLING_MANAGE", "ADMIN"})
+    public Invoice markInvoicePaid(String tenantId, String invoiceId, Instant paidAt, String providerChargeRef) {
         Objects.requireNonNull(tenantId, "tenantId must not be null");
         Objects.requireNonNull(invoiceId, "invoiceId must not be null");
         TenantContext.requireMatchingTenant(tenantId);
@@ -417,7 +433,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
             // Monotonic: already settled, keep the original paidAt.
             return existing;
         }
-        return settle(existing, paidAt != null ? paidAt : Instant.now());
+        return settle(existing, paidAt != null ? paidAt : Instant.now(), providerChargeRef);
     }
 
     /**
@@ -502,7 +518,10 @@ public class DatabaseTenantBillingService implements TenantBillingService {
             return existing; // second confirmation of the same payment — keep the first paidAt
         }
         if (submitted.isPaid()) {
-            return settle(existing, submitted.paidAt() != null ? submitted.paidAt() : Instant.now());
+            // An external billing system replaying a paid invoice settles it here too, so this
+            // path publishes the same event as a gateway payment - without a charge reference,
+            // because none was given.
+            return settle(existing, submitted.paidAt() != null ? submitted.paidAt() : Instant.now(), null);
         }
         if (matchedByExternalRef) {
             // The billing system's reference identifies one invoice; a replayed callback for the
@@ -519,10 +538,11 @@ public class DatabaseTenantBillingService implements TenantBillingService {
     /**
      * Applies the guarded PAID transition.
      */
-    private Invoice settle(Invoice existing, Instant paidAt) {
+    private Invoice settle(Invoice existing, Instant paidAt, String providerChargeRef) {
         long affected = invoiceDatastoreHelper.markPaid(existing.invoiceId(), paidAt);
         if (affected == 0) {
             // Someone else settled it between the read and the update — return their result.
+            // They published the event; publishing it again here would re-run the listeners.
             Invoice settled = invoiceDatastoreHelper.findById(existing.invoiceId()).orElse(existing);
             if (settled.isPaid()) {
                 log.debug("Invoice '{}' was settled concurrently", existing.invoiceId());
@@ -534,6 +554,7 @@ public class DatabaseTenantBillingService implements TenantBillingService {
         }
         Invoice paid = existing.markPaid(paidAt);
         log.info("Invoice '{}' for tenant '{}' marked PAID", paid.invoiceId(), paid.tenantId());
+        publishInvoicePaidAfterCommit(paid.tenantId(), paid.invoiceId(), paid.paidAt(), providerChargeRef);
         return paid;
     }
 
@@ -552,6 +573,27 @@ public class DatabaseTenantBillingService implements TenantBillingService {
     private void publishPlanChangedAfterCommit(String tenantId, TenantPlan previousPlan, TenantPlan newPlan) {
         TenantPlanChangedEvent event =
                 new TenantPlanChangedEvent(this, tenantId, previousPlan, newPlan);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    eventPublisher.publishEvent(event);
+                }
+            });
+        } else {
+            eventPublisher.publishEvent(event);
+        }
+    }
+
+    /**
+     * Publishes {@link InvoicePaidEvent} once the surrounding transaction has committed, so a
+     * listener never reacts to a payment that rolled back. Published immediately when there is
+     * no transaction to wait for.
+     */
+    private void publishInvoicePaidAfterCommit(String tenantId, String invoiceId, Instant paidAt,
+            String providerChargeRef) {
+        InvoicePaidEvent event =
+                new InvoicePaidEvent(this, tenantId, invoiceId, paidAt, providerChargeRef);
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override

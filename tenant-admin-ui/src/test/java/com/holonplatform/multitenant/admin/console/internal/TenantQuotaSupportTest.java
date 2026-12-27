@@ -8,6 +8,7 @@ import com.holonplatform.multitenant.TenantContextTemplate;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.QuotaLimitSummary;
 import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.quotas.QuotaDefinition;
@@ -200,5 +201,29 @@ class TenantQuotaSupportTest {
 
 	private static TenantDetails tenant(TenantPlan plan) {
 		return TenantDetails.builder("acme").name("Acme Corporation").plan(plan).status(TenantStatus.ACTIVE).build();
+	}
+
+	@Test
+	void theLimitsOfAPlanAreReadFromTheDefinitionsAndAGapIsReported() {
+		DefaultTenantQuotaService service = service(usage(QuotaKeys.MAX_USERS, 12L));
+		service.registerQuota(QuotaDefinition.builder(QuotaKeys.MAX_USERS)
+				.limit(TenantPlan.FREE, 3).limit(TenantPlan.STARTER, 10).limit(TenantPlan.PROFESSIONAL, 50)
+				.limit(TenantPlan.ENTERPRISE, -1).build());
+		// Configured for the two smallest plans only: the larger plans get a quota the platform
+		// refuses to evaluate, and the upgrade preview has to say that before anything is switched.
+		service.registerQuota(QuotaDefinition.builder(CONTACTS)
+				.limit(TenantPlan.FREE, 500).limit(TenantPlan.STARTER, 5_000).build());
+
+		List<QuotaLimitSummary> professional = new TenantQuotaSupport(service).limits(TenantPlan.PROFESSIONAL);
+
+		assertThat(professional).extracting(QuotaLimitSummary::getKey).containsExactly("max_contacts", "max_users");
+		assertThat(professional.get(0).isConfigured()).isFalse();
+		assertThat(professional.get(0).getLimitText()).isEqualTo("Not configured for this plan");
+		assertThat(professional.get(1).getLimit()).isEqualTo(50L);
+		assertThat(professional.get(1).getLimitText()).isEqualTo("50");
+
+		List<QuotaLimitSummary> enterprise = new TenantQuotaSupport(service).limits(TenantPlan.ENTERPRISE);
+		assertThat(enterprise.get(1).isUnlimited()).isTrue();
+		assertThat(enterprise.get(1).getLimitText()).isEqualTo("Unlimited");
 	}
 }

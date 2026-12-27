@@ -275,3 +275,38 @@ CREATE TABLE IF NOT EXISTS tenant_job_run (
     SKIPS       BIGINT       NOT NULL,
     UPDATED_AT  TIMESTAMP    NOT NULL
 );
+-- The upgrade checkout: the receipt issued when an invoice is settled, and the pending plan upgrade
+-- an upgrade checkout records until its invoice is paid. Mirrors V1.8 of the tenant migrations; the
+-- framework issues no DDL for them (see PaymentReceipt and PlanUpgrade).
+CREATE TABLE IF NOT EXISTS tenant_billing_payment_receipt (
+    RECEIPT_ID          VARCHAR(120)  NOT NULL PRIMARY KEY,
+    TENANT_ID           VARCHAR(100)  NOT NULL,
+    INVOICE_ID          VARCHAR(100)  NOT NULL,
+    AMOUNT              DECIMAL(12,2) NOT NULL,
+    CURRENCY            VARCHAR(3)    NOT NULL,
+    PAID_AT             TIMESTAMP     NOT NULL,
+    ISSUED_AT           TIMESTAMP     NOT NULL,
+    PROVIDER_ID         VARCHAR(100),
+    PROVIDER_CHARGE_REF VARCHAR(255),
+    DESCRIPTION         VARCHAR(500)  NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_receipt_tenant
+    ON tenant_billing_payment_receipt (TENANT_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_receipt_invoice
+    ON tenant_billing_payment_receipt (INVOICE_ID);
+
+CREATE TABLE IF NOT EXISTS tenant_billing_plan_upgrade (
+    UPGRADE_ID  VARCHAR(100)  NOT NULL PRIMARY KEY,
+    TENANT_ID   VARCHAR(100)  NOT NULL,
+    FROM_PLAN   VARCHAR(50)   NOT NULL,
+    TO_PLAN     VARCHAR(50)   NOT NULL,
+    STATUS      VARCHAR(50)   NOT NULL,
+    NET_DUE     DECIMAL(12,2) NOT NULL,
+    CURRENCY    VARCHAR(3)    NOT NULL,
+    CREATED_AT  TIMESTAMP     NOT NULL,
+    APPLIED_AT  TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_upgrade_tenant
+    ON tenant_billing_plan_upgrade (TENANT_ID);
+CREATE INDEX IF NOT EXISTS idx_tenant_billing_upgrade_status
+    ON tenant_billing_plan_upgrade (TENANT_ID, STATUS);

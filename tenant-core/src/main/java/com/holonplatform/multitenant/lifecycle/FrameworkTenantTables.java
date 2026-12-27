@@ -49,6 +49,8 @@ public final class FrameworkTenantTables {
 			TenantTableDescriptor.of("tenant_billing_webhook_event", "tenant_id", "tenant-billing"),
 			TenantTableDescriptor.of("tenant_billing_payment_profile", "tenant_id", "tenant-billing"),
 			TenantTableDescriptor.of("tenant_billing_dunning", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.of("tenant_billing_payment_receipt", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.of("tenant_billing_plan_upgrade", "tenant_id", "tenant-billing"),
 			TenantTableDescriptor.of("user_invitation", "tenant_id", "tenant-invitations"),
 			TenantTableDescriptor.of("whatsapp_conversation", "tenant_id", "tenant-whatsapp"),
 			TenantTableDescriptor.of("whatsapp_message", "tenant_id", "tenant-whatsapp"),

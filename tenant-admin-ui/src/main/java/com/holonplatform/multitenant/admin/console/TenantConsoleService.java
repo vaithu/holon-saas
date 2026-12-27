@@ -328,6 +328,89 @@ public interface TenantConsoleService {
 		throw new IllegalStateException("The tenant console cannot cancel a subscription: billing is not available");
 	}
 
+	// ── upgrade checkout, payment and receipts (only when billing is on the classpath) ──
+
+	/**
+	 * Whether the console can start an upgrade checkout, pay an invoice and read receipts at all.
+	 */
+	default boolean upgradeCheckoutSupported() {
+		return false;
+	}
+
+	/**
+	 * What an upgrade to {@code newPlan} would cost through the checkout, computed without writing
+	 * anything. Empty when it cannot be priced; a priced change the checkout will not sell (a
+	 * downgrade) comes back with {@link UpgradePreview#payable()} false and a refusal.
+	 */
+	default Optional<UpgradePreview> previewUpgrade(String tenantId, TenantPlan newPlan) {
+		return Optional.empty();
+	}
+
+	/**
+	 * Starts an upgrade checkout: raises the invoice for the prorated upgrade and records the
+	 * pending upgrade. The plan is not changed until that invoice is paid.
+	 *
+	 * @throws IllegalStateException when the console cannot start a checkout
+	 */
+	default UpgradeCheckoutOutcome startUpgrade(String tenantId, TenantPlan newPlan) {
+		throw new IllegalStateException("The tenant console cannot start an upgrade checkout: billing is not available");
+	}
+
+	/** The tenant's upgrade that is waiting for its invoice to be paid, if there is one. */
+	default Optional<PlanUpgradeSummary> pendingUpgrade(String tenantId) {
+		return Optional.empty();
+	}
+
+	/** Whether a payment gateway is configured; without one, nothing can be charged. */
+	default boolean paymentGatewayConfigured() {
+		return false;
+	}
+
+	/** The tenant's payment profile, or empty when it has none or billing is absent. */
+	default Optional<PaymentProfileSummary> paymentProfile(String tenantId) {
+		return Optional.empty();
+	}
+
+	/**
+	 * Attempts to pay an invoice with the tenant's default payment method.
+	 *
+	 * <p>Only a verified charge settles it; every other outcome is reported as such and leaves the
+	 * invoice unpaid. When it does settle, the platform applies a pending upgrade for that invoice
+	 * and issues the receipt.
+	 *
+	 * @throws IllegalStateException when the console cannot pay an invoice
+	 */
+	default PaymentAttemptSummary payInvoice(String tenantId, String invoiceId) {
+		throw new IllegalStateException("The tenant console cannot pay an invoice: billing is not available");
+	}
+
+	/** The receipt of a settled invoice, or empty when none was issued. */
+	default Optional<PaymentReceiptSummary> paymentReceipt(String tenantId, String invoiceId) {
+		return Optional.empty();
+	}
+
+	/** The lines of one invoice, in display order. Empty when billing is absent. */
+	default List<InvoiceLineSummary> invoiceLines(String tenantId, String invoiceId) {
+		return List.of();
+	}
+
+	/**
+	 * A downloadable, printable receipt of a settled invoice.
+	 *
+	 * @return the download, or empty when no receipt was issued for the invoice
+	 */
+	default Optional<DownloadHandler> receiptDownload(String tenantId, String invoiceId) {
+		return Optional.empty();
+	}
+
+	/**
+	 * The limit every registered quota sets for {@code plan}, in key order - what a plan change
+	 * would switch the tenant to. Empty when the quota module is absent.
+	 */
+	default List<QuotaLimitSummary> planQuotaLimits(TenantPlan plan) {
+		return List.of();
+	}
+
 	// ── audit trail (only when tenant-audit is present) ──────────────────────────────────
 
 	/** Whether the console can show a tenant's audit trail at all. */

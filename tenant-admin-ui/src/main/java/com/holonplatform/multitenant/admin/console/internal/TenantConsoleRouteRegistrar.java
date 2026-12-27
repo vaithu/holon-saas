@@ -8,6 +8,7 @@ import com.holonplatform.multitenant.admin.console.ui.TenantDetailView;
 import com.holonplatform.multitenant.admin.console.ui.TenantJobRunsView;
 import com.holonplatform.multitenant.admin.console.ui.TenantEditView;
 import com.holonplatform.multitenant.admin.console.ui.TenantProvisioningView;
+import com.holonplatform.multitenant.admin.console.ui.TenantReceiptView;
 import com.holonplatform.multitenant.admin.console.ui.TenantRetentionView;
 import com.holonplatform.multitenant.admin.console.ui.TenantsListView;
 import com.vaadin.flow.router.RouteConfiguration;
@@ -66,6 +67,9 @@ class TenantConsoleRouteRegistrar implements VaadinServiceInitListener {
 		ConsoleRoutes.register(service, routes, base + "/jobs", TenantJobRunsView.class, layout);
 		ConsoleRoutes.register(service, routes, base + "/:id", TenantDetailView.class, layout);
 		ConsoleRoutes.register(service, routes, base + "/:id/edit", TenantEditView.class, layout);
+		// The receipt is a route of its own so it can be printed and linked: a dialog cannot be
+		// printed without the screen behind it.
+		ConsoleRoutes.register(service, routes, base + "/:id/receipts/:invoiceId", TenantReceiptView.class, layout);
 		log.info("Tenant console routes registered under '{}' in layout {}", base, layout.getName());
 	}
 

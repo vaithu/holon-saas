@@ -4,6 +4,8 @@ import com.holonplatform.core.datastore.Datastore;
 import com.holonplatform.multitenant.TenantDetailsLoader;
 import com.holonplatform.multitenant.billing.SubscriptionLifecycleService;
 import com.holonplatform.multitenant.billing.TenantBillingService;
+import com.holonplatform.multitenant.billing.checkout.InvoicePaidListener;
+import com.holonplatform.multitenant.billing.checkout.PlanUpgradeCheckoutService;
 import com.holonplatform.multitenant.billing.dunning.DunningPolicy;
 import com.holonplatform.multitenant.billing.dunning.DunningService;
 import com.holonplatform.multitenant.billing.internal.DatabaseInvoiceNumberGenerator;
@@ -13,6 +15,8 @@ import com.holonplatform.multitenant.billing.internal.InvoiceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.InvoiceLineItemDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.InvoiceNumberSequenceDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.PaymentProfileDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PaymentReceiptDatastoreHelper;
+import com.holonplatform.multitenant.billing.internal.PlanUpgradeDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.UsageRecordDatastoreHelper;
 import com.holonplatform.multitenant.billing.internal.WebhookEventLogDatastoreHelper;
 import com.holonplatform.multitenant.billing.invoicing.InvoiceNumberFormatter;
@@ -24,6 +28,7 @@ import com.holonplatform.multitenant.billing.payment.PaymentGateway;
 import com.holonplatform.multitenant.billing.payment.SandboxPaymentGateway;
 import com.holonplatform.multitenant.billing.pricing.PlanPriceProvider;
 import com.holonplatform.multitenant.billing.pricing.UsagePriceProvider;
+import com.holonplatform.multitenant.billing.receipt.PaymentReceiptService;
 import com.holonplatform.multitenant.billing.schedule.BillingTenantDirectory;
 import com.holonplatform.multitenant.billing.schedule.DunningJob;
 import com.holonplatform.multitenant.billing.schedule.SubscriptionRenewalJob;
@@ -148,6 +153,18 @@ public class TenantBillingMeteringAutoConfiguration {
         return new DunningRecordDatastoreHelper(datastore);
     }
 
+    @Bean
+    @ConditionalOnMissingBean(PaymentReceiptDatastoreHelper.class)
+    public PaymentReceiptDatastoreHelper paymentReceiptDatastoreHelper(Datastore datastore) {
+        return new PaymentReceiptDatastoreHelper(datastore);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(PlanUpgradeDatastoreHelper.class)
+    public PlanUpgradeDatastoreHelper planUpgradeDatastoreHelper(Datastore datastore) {
+        return new PlanUpgradeDatastoreHelper(datastore);
+    }
+
     // ── Tax and invoice numbering ────────────────────────────────────────────
 
     @Bean
@@ -250,6 +267,58 @@ public class TenantBillingMeteringAutoConfiguration {
         return new SubscriptionLifecycleService(billingService, priceProvider.getIfAvailable(),
                 invoiceNumberGenerator, invoiceHelper, properties.getRoundingMode(),
                 transactionTemplate(transactionTemplateProvider, transactionManagerProvider));
+    }
+
+    // ── Upgrade checkout, receipts and the invoice-paid listener ─────────────
+
+    @Bean
+    @ConditionalOnMissingBean(PaymentReceiptService.class)
+    public PaymentReceiptService paymentReceiptService(PaymentReceiptDatastoreHelper receiptHelper) {
+        return new PaymentReceiptService(receiptHelper);
+    }
+
+    /**
+     * The upgrade checkout: it raises the invoice for a prorated upgrade and records the pending
+     * upgrade the payment will apply, instead of switching the plan before anyone has paid.
+     */
+    @Bean
+    @ConditionalOnMissingBean(PlanUpgradeCheckoutService.class)
+    public PlanUpgradeCheckoutService planUpgradeCheckoutService(
+            TenantBillingService billingService,
+            ObjectProvider<PlanPriceProvider> priceProvider,
+            InvoiceNumberGenerator invoiceNumberGenerator,
+            InvoiceDatastoreHelper invoiceHelper,
+            InvoiceLineItemDatastoreHelper lineItemHelper,
+            PlanUpgradeDatastoreHelper upgradeHelper,
+            TenantBillingProperties properties,
+            ObjectProvider<TransactionTemplate> transactionTemplateProvider,
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        return new PlanUpgradeCheckoutService(billingService, priceProvider.getIfAvailable(),
+                invoiceNumberGenerator, invoiceHelper, lineItemHelper, upgradeHelper,
+                properties.getRoundingMode(),
+                transactionTemplate(transactionTemplateProvider, transactionManagerProvider));
+    }
+
+    /**
+     * Applies a pending upgrade and issues the receipt when an invoice is paid.
+     *
+     * <p>Registered only when a {@link TenantDetailsLoader} bean exists: the listener has to bind
+     * the tenant before its own transaction begins, and it reads the tenant record to do that. An
+     * application with no tenant loader gets no automatic upgrade and no receipt, and the log says
+     * so at startup rather than leaving it to be discovered on the first payment.
+     */
+    @Bean
+    @ConditionalOnMissingBean(InvoicePaidListener.class)
+    @ConditionalOnBean(TenantDetailsLoader.class)
+    public InvoicePaidListener invoicePaidListener(
+            TenantDetailsLoader tenantDetailsLoader,
+            PlanUpgradeCheckoutService checkoutService,
+            PaymentReceiptService receiptService,
+            InvoiceDatastoreHelper invoiceHelper,
+            PaymentProfileDatastoreHelper profileHelper,
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        return new InvoicePaidListener(tenantDetailsLoader, checkoutService, receiptService, invoiceHelper,
+                profileHelper, transactionManagerProvider.getIfAvailable());
     }
 
     /**

@@ -110,6 +110,15 @@ public final class FrameworkReservedTableNames {
 			"tenant_billing_dunning");
 
 	/**
+	 * Tables created by {@code V1.8__billing_receipts_and_upgrades.sql} — the receipt issued when
+	 * an invoice is settled, and the pending plan upgrade an upgrade checkout records until its
+	 * invoice is paid.
+	 */
+	public static final Set<String> CHECKOUT_TABLES = Set.of(
+			"tenant_billing_payment_receipt",
+			"tenant_billing_plan_upgrade");
+
+	/**
 	 * Tables created by {@code V1.6__operations.sql} — the cluster-wide job lock and the
 	 * multi-instance-safe quota usage ledger.
 	 */
@@ -127,12 +136,13 @@ public final class FrameworkReservedTableNames {
 	/**
 	 * The complete set of reserved tenant-schema table names — the union of {@link #BASELINE},
 	 * {@link #MODULE_TABLES}, {@link #IDENTITY_TABLES}, {@link #LIFECYCLE_TABLES},
-	 * {@link #BILLING_TABLES}, {@link #OPERATIONS_TABLES} and {@link #AUDIT_TABLES}. This is the
-	 * set a new application should check its own table names against.
+	 * {@link #BILLING_TABLES}, {@link #CHECKOUT_TABLES}, {@link #OPERATIONS_TABLES} and
+	 * {@link #AUDIT_TABLES}. This is the set a new application should check its own table names
+	 * against.
 	 */
 	public static final Set<String> ALL = java.util.stream.Stream
 			.of(BASELINE, MODULE_TABLES, IDENTITY_TABLES, LIFECYCLE_TABLES, BILLING_TABLES,
-					OPERATIONS_TABLES, AUDIT_TABLES)
+					CHECKOUT_TABLES, OPERATIONS_TABLES, AUDIT_TABLES)
 			.flatMap(Set::stream)
 			.collect(java.util.stream.Collectors.toUnmodifiableSet());
 }

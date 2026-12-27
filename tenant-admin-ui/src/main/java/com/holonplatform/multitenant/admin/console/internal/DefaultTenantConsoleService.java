@@ -23,13 +23,21 @@ import com.holonplatform.multitenant.TenantPlan;
 import com.holonplatform.multitenant.TenantStatus;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
+import com.holonplatform.multitenant.admin.console.InvoiceLineSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
 import com.holonplatform.multitenant.admin.console.JobRunSummary;
 import com.holonplatform.multitenant.admin.console.LifecycleDefaults;
+import com.holonplatform.multitenant.admin.console.PaymentAttemptSummary;
+import com.holonplatform.multitenant.admin.console.PaymentProfileSummary;
+import com.holonplatform.multitenant.admin.console.PaymentReceiptSummary;
 import com.holonplatform.multitenant.admin.console.PlanChangeOutcome;
 import com.holonplatform.multitenant.admin.console.PlanChangePreview;
+import com.holonplatform.multitenant.admin.console.PlanUpgradeSummary;
+import com.holonplatform.multitenant.admin.console.QuotaLimitSummary;
 import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
+import com.holonplatform.multitenant.admin.console.UpgradeCheckoutOutcome;
+import com.holonplatform.multitenant.admin.console.UpgradePreview;
 import com.holonplatform.multitenant.admin.console.TenantAttention;
 import com.holonplatform.multitenant.admin.console.TenantConsoleAuthorizer;
 import com.holonplatform.multitenant.admin.console.TenantRetention;
@@ -100,6 +108,8 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	static final String PLAN_CHANGE = "console.planchange";
 	static final String BILLING = "console.billing";
 	static final String CANCEL_SUBSCRIPTION = "console.cancel-subscription";
+	static final String UPGRADE = "console.upgrade";
+	static final String PAY = "console.pay";
 	static final String AUDIT = "console.audit";
 
 	/** What the operations list shows: every tenant that is not operating normally. */
@@ -128,6 +138,8 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 	private final BillingSupport billing;
 	/** Null when the quota module is absent. */
 	private final QuotaSupport quota;
+	/** Null when billing is absent, or the billing module has no checkout and receipt services. */
+	private final UpgradeCheckoutSupport checkout;
 	/** Where the platform records when its scheduled jobs last ran; the no-op recorder when it records nothing. */
 	private final JobRunRecorder jobRunRecorder;
 
@@ -145,7 +157,25 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
 			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
 			BillingSupport billing, QuotaSupport quota, JobRunRecorder jobRunRecorder) {
+		this(entityManager, adminService, onboardingService, offboardingService, lifecycleProperties, authorizer,
+				exportHandler, planChange, audit, billing, quota, jobRunRecorder, null);
+	}
+
+	/**
+	 * The console service with the upgrade checkout port.
+	 *
+	 * <p>Additive constructor: the earlier ones delegate here with no checkout, so an application
+	 * or a test that built the service before the checkout existed keeps working and simply gets
+	 * {@link #upgradeCheckoutSupported()} false.
+	 */
+	public DefaultTenantConsoleService(EntityManager entityManager, TenantAdminService adminService,
+			TenantOnboardingService onboardingService, TenantOffboardingService offboardingService,
+			TenantLifecycleProperties lifecycleProperties, TenantConsoleAuthorizer authorizer,
+			TenantConsoleExportHandler exportHandler, PlanChangeSupport planChange, AuditSupport audit,
+			BillingSupport billing, QuotaSupport quota, JobRunRecorder jobRunRecorder,
+			UpgradeCheckoutSupport checkout) {
 		this.jobRunRecorder = Objects.requireNonNull(jobRunRecorder, "jobRunRecorder must not be null");
+		this.checkout = checkout;
 		this.entityManager = Objects.requireNonNull(entityManager, "entityManager must not be null");
 		this.adminService = Objects.requireNonNull(adminService, "adminService must not be null");
 		this.onboardingService = Objects.requireNonNull(onboardingService, "onboardingService must not be null");
@@ -702,6 +732,119 @@ public class DefaultTenantConsoleService implements TenantConsoleService {
 		TenantDetails tenant = adminService.findById(tenantId)
 				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
 		return TenantContextTemplate.call(tenant, () -> planChange.change(tenantId, newPlan));
+	}
+
+	// ── upgrade checkout, payment and receipts ───────────────────────────────────────────
+
+	@Override
+	public boolean upgradeCheckoutSupported() {
+		return checkout != null && checkout.available();
+	}
+
+	@Override
+	public Optional<UpgradePreview> previewUpgrade(String tenantId, TenantPlan newPlan) {
+		authorizer.authorize(READ);
+		Objects.requireNonNull(newPlan, "newPlan must not be null");
+		if (!upgradeCheckoutSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, id -> checkout.preview(id, newPlan));
+	}
+
+	@Override
+	public UpgradeCheckoutOutcome startUpgrade(String tenantId, TenantPlan newPlan) {
+		authorizer.authorize(UPGRADE);
+		Objects.requireNonNull(newPlan, "newPlan must not be null");
+		if (!upgradeCheckoutSupported()) {
+			throw new IllegalStateException("The tenant console cannot start an upgrade checkout: billing is not "
+					+ "available, or the billing module has no checkout service");
+		}
+		TenantDetails tenant = adminService.findById(tenantId)
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+		return TenantContextTemplate.call(tenant, () -> checkout.start(tenantId, newPlan));
+	}
+
+	@Override
+	public Optional<PlanUpgradeSummary> pendingUpgrade(String tenantId) {
+		authorizer.authorize(BILLING);
+		if (!upgradeCheckoutSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, checkout::pendingUpgrade);
+	}
+
+	@Override
+	public boolean paymentGatewayConfigured() {
+		authorizer.authorize(READ);
+		return upgradeCheckoutSupported() && checkout.paymentGatewayConfigured();
+	}
+
+	@Override
+	public Optional<PaymentProfileSummary> paymentProfile(String tenantId) {
+		authorizer.authorize(BILLING);
+		if (!upgradeCheckoutSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, checkout::paymentProfile);
+	}
+
+	@Override
+	public PaymentAttemptSummary payInvoice(String tenantId, String invoiceId) {
+		authorizer.authorize(PAY);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!upgradeCheckoutSupported()) {
+			throw new IllegalStateException("The tenant console cannot pay an invoice: billing is not available, or "
+					+ "the billing module has no checkout service");
+		}
+		return inTenant(tenantId, id -> checkout.pay(id, invoiceId))
+				.orElseThrow(() -> new IllegalArgumentException("Tenant not found: " + tenantId));
+	}
+
+	@Override
+	public Optional<PaymentReceiptSummary> paymentReceipt(String tenantId, String invoiceId) {
+		authorizer.authorize(BILLING);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!upgradeCheckoutSupported()) {
+			return Optional.empty();
+		}
+		return withTenant(tenantId, id -> checkout.receipt(id, invoiceId));
+	}
+
+	@Override
+	public List<InvoiceLineSummary> invoiceLines(String tenantId, String invoiceId) {
+		authorizer.authorize(BILLING);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!upgradeCheckoutSupported()) {
+			return List.of();
+		}
+		return inTenant(tenantId, id -> checkout.invoiceLines(id, invoiceId)).orElse(List.of());
+	}
+
+	@Override
+	public Optional<DownloadHandler> receiptDownload(String tenantId, String invoiceId) {
+		authorizer.authorize(BILLING);
+		Objects.requireNonNull(invoiceId, "invoiceId must not be null");
+		if (!upgradeCheckoutSupported()) {
+			return Optional.empty();
+		}
+		return inTenant(tenantId, id -> {
+			UpgradeCheckoutSupport.ReceiptDocument document = checkout.receiptDocument(id, invoiceId);
+			// The bytes are materialised inside the tenant's context; the download itself happens
+			// later, on the request that serves the anchor.
+			return DownloadHandler.fromInputStream(event -> new DownloadResponse(
+					new ByteArrayInputStream(document.content()), document.fileName(), document.contentType(),
+					document.content().length));
+		});
+	}
+
+	@Override
+	public List<QuotaLimitSummary> planQuotaLimits(TenantPlan plan) {
+		authorizer.authorize(READ);
+		Objects.requireNonNull(plan, "plan must not be null");
+		if (quota == null || !quota.available()) {
+			return List.of();
+		}
+		return quota.limits(plan);
 	}
 
 	// ── quotas and usage ─────────────────────────────────────────────────────────────────

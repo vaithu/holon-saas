@@ -17,13 +17,17 @@ import java.util.Optional;
 
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantStatus;
+import com.holonplatform.multitenant.admin.console.InvoiceLineSummary;
 import com.holonplatform.multitenant.admin.console.InvoiceSummary;
+import com.holonplatform.multitenant.admin.console.PaymentProfileSummary;
+import com.holonplatform.multitenant.admin.console.PlanUpgradeSummary;
 import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.admin.console.SubscriptionSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleFilter;
 import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
 import com.holonplatform.multitenant.admin.console.TenantConsoleService;
 import com.holonplatform.multitenant.admin.console.TenantSuspensionAttributes;
+import com.holonplatform.multitenant.admin.console.UpgradeCheckoutOutcome;
 import com.holonplatform.multitenant.lifecycle.OffboardingState;
 import com.holonplatform.multitenant.lifecycle.TenantLifecycleSnapshot;
 import com.holonplatform.multitenant.onboarding.ProvisioningHistoryEntry;
@@ -39,6 +43,7 @@ import com.iyensoft.vaadin.flow.components.Highlight.AccentColor;
 import com.iyensoft.vaadin.flow.components.KeyValueList;
 import com.iyensoft.vaadin.flow.components.Panel;
 import com.iyensoft.vaadin.flow.components.builders.DesktopDetailPresentation;
+import com.iyensoft.vaadin.flow.components.utils.UIUtils;
 import com.iyensoft.vaadin.flow.components.builders.EntityDetailBuilder;
 import com.iyensoft.vaadin.flow.components.builders.EntityDetailBuilder.MasterRow;
 import com.iyensoft.vaadin.flow.components.builders.EntityDetailConfigurator.ActionType;
@@ -46,6 +51,7 @@ import com.iyensoft.vaadin.flow.components.builders.PhoneDetailPresentation;
 import com.iyensoft.vaadin.flow.internal.components.entity.EntityDetailView;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.Component;
+import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.breadcrumbs.BreadcrumbsItem;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.Span;
@@ -67,6 +73,13 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 
 	private final TenantConsoleService service;
 	private final TenantConsoleProperties properties;
+
+	/** One state-to-colour declaration for the invoice rows; a status with no entry stays neutral. */
+	private static final Map<String, AccentColor> INVOICE_TONES = Map.of(
+			"PAID", AccentColor.SUCCESS,
+			"OPEN", AccentColor.INFO,
+			"PAST_DUE", AccentColor.WARNING,
+			"VOID", AccentColor.ERROR);
 
 	/** One state-to-colour declaration for the quota rows; a state with no entry stays neutral. */
 	private static final Map<QuotaSummary.State, AccentColor> QUOTA_TONES = Map.of(
@@ -152,6 +165,7 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 						.tab("Offboarding", this::offboarding)
 						.tab("Subscription", tenant -> service.planChangeSupported() || service.billingSupported(),
 							this::subscription)
+					.tab("Billing", tenant -> service.upgradeCheckoutSupported(), this::billing)
 					.tab("Audit", tenant -> service.auditSupported(), this::audit)
 					.tab("Quotas", tenant -> service.quotasSupported(), this::quotas)
 						.tab("Features", TenantDetailView::features)
@@ -488,6 +502,167 @@ public final class TenantDetailView extends EntityDetailView<TenantDetails> {
 			problem(TenantsListView.message(e));
 			return List.of();
 		}
+	}
+
+	// ── billing: upgrade checkout, payment method, invoices and receipts ───────────────
+
+	/**
+	 * The money side of the tenant: the upgrade checkout, the payment method its invoices are
+	 * charged to, and every invoice on the page with what can be done to it - pay it, or open the
+	 * receipt a settled one was issued.
+	 */
+	private Component billing(TenantDetails tenant) {
+		List<Component> blocks = new java.util.ArrayList<>();
+		blocks.add(billingNotice());
+		blocks.add(upgradePanel(tenant));
+		blocks.add(paymentMethodPanel(tenant));
+		blocks.addAll(invoicePanels(tenant));
+		return Components.layout(blocks.toArray(new Component[0])).vertical().spacing().fullWidth().build();
+	}
+
+	private static Component billingNotice() {
+		return Components.alert(Alert.Variant.INFO)
+				.icon(LucideIcon.INFO.create())
+				.title("What this tab does")
+				.description("An upgrade is bought before it is applied: the invoice is raised first, and when it is "
+						+ "paid the platform switches the plan, its features and its quotas together and issues the "
+						+ "receipt. An invoice is marked paid only when the gateway confirms a charge whose amount, "
+						+ "currency and reference match it; any other outcome leaves it unpaid and says so.")
+				.build();
+	}
+
+	private Component upgradePanel(TenantDetails tenant) {
+		String tenantId = tenant.getTenantId();
+		Optional<SubscriptionSummary> subscription = service.subscription(tenantId);
+		Optional<PlanUpgradeSummary> pending = service.pendingUpgrade(tenantId);
+
+		KeyValueList facts = Components.keyValueList().asFields();
+		if (pending.isPresent()) {
+			PlanUpgradeSummary upgrade = pending.get();
+			facts.addItem("Waiting for payment", label(upgrade.fromPlan()) + " → " + label(upgrade.toPlan()));
+			facts.addItem("Invoice", upgrade.invoiceId() + " · "
+					+ UIUtils.formatMoney(upgrade.netDue(), upgrade.currency()));
+			facts.addItem("Started", text(upgrade.createdAt()));
+			facts.addItem("What happens when it is paid",
+					"The plan becomes " + label(upgrade.toPlan()) + ", the quotas of that plan apply, and the receipt "
+							+ "is issued. Nothing changes before the payment.");
+		} else {
+			facts.addItem("No pending upgrade", "Every upgrade this tenant bought has been applied");
+		}
+		if (subscription.isEmpty()) {
+			facts.addItem("No subscription", "This tenant has none, so there is nothing to upgrade");
+		}
+
+		// Disabled rather than absent when the platform would refuse: the reason is on the panel.
+		Panel panel = Components.detailPanel("Upgrade")
+				.actions(Components.button().text("Upgrade plan…").icon(LucideIcon.ARROW_UP_RIGHT).primary()
+						.enabled(subscription.isPresent() && pending.isEmpty()
+								&& tenant.getStatus() != TenantStatus.DELETED)
+						.withClickListener(event -> UpgradeCheckoutDialog.open(tenant, service, this::upgradeStarted))
+						.build())
+				.content(facts)
+				.build();
+		return panel;
+	}
+
+	/** A checkout was started: say what was raised, and offer to pay it now. */
+	private void upgradeStarted(UpgradeCheckoutOutcome outcome) {
+		InvoiceSummary invoice = outcome.invoice();
+		TenantsListView.notice("Invoice " + invoice.invoiceId() + " was raised for "
+				+ UIUtils.formatMoney(invoice.amountDue(), invoice.currency()) + ". The plan changes when it is paid.");
+		payInvoice(invoice);
+	}
+
+	private Component paymentMethodPanel(TenantDetails tenant) {
+		Optional<PaymentProfileSummary> profile = service.paymentProfile(tenant.getTenantId());
+		boolean gateway = service.paymentGatewayConfigured();
+
+		KeyValueList facts = Components.keyValueList().asFields();
+		if (profile.isEmpty()) {
+			facts.addItem("No payment profile", "This tenant has no provider customer, so nothing can be charged");
+		} else {
+			facts.addItem("Provider", text(profile.get().providerId()));
+			facts.addItem("Method", profile.get().getMethodLabel());
+			facts.addItem("Updated", text(profile.get().updatedAt()));
+		}
+		facts.addItem("Gateway", gateway ? "Configured" : "Not configured — nothing can be charged in this deployment");
+		return Components.detailPanel("Payment method").content(facts).build();
+	}
+
+	/** One panel per invoice on the page, each with the actions that apply to it. */
+	private List<Component> invoicePanels(TenantDetails tenant) {
+		String tenantId = tenant.getTenantId();
+		int pageSize = properties.getInvoicePageSize();
+		List<InvoiceSummary> invoices;
+		try {
+			invoices = service.invoices(tenantId, 0, pageSize);
+		} catch (RuntimeException e) {
+			problem(TenantsListView.message(e));
+			return List.of(Components.keyValueList().addItem("Invoices", "They could not be read"));
+		}
+		long total = service.invoiceCount(tenantId);
+		List<Component> panels = new java.util.ArrayList<>();
+		panels.add(Components.span().text(total > pageSize
+				? "Newest " + pageSize + " of " + total + " invoices"
+				: total + (total == 1 ? " invoice" : " invoices")).build());
+		for (InvoiceSummary invoice : invoices) {
+			panels.add(invoicePanel(tenant, invoice));
+		}
+		return panels;
+	}
+
+	private Component invoicePanel(TenantDetails tenant, InvoiceSummary invoice) {
+		KeyValueList facts = Components.keyValueList().asFields()
+				.addItem("Issued", Timestamps.when(invoice.issuedAt()))
+				.addItem("Status", text(invoice.status()))
+				.addItem("Amount", UIUtils.formatMoney(invoice.amountDue(), invoice.currency()))
+				.addItem("Paid at", Timestamps.when(invoice.paidAt()))
+				.addItem("Reference", text(invoice.externalRef()));
+
+		List<InvoiceLineSummary> lines;
+		try {
+			lines = service.invoiceLines(tenant.getTenantId(), invoice.invoiceId());
+		} catch (RuntimeException e) {
+			lines = List.of();
+		}
+		for (InvoiceLineSummary line : lines) {
+			facts.addItem("Line " + line.lineNumber() + " · " + line.description(),
+					UIUtils.formatMoney(line.amount(), line.currency()));
+		}
+
+		boolean paid = "PAID".equals(invoice.status());
+		boolean hasReceipt = paid && service.paymentReceipt(tenant.getTenantId(), invoice.invoiceId()).isPresent();
+		List<Component> actions = new java.util.ArrayList<>();
+		actions.add(Components.button().text("Pay").icon(LucideIcon.CREDIT_CARD).primary()
+				.enabled(!paid && invoice.amountDue() != null && invoice.amountDue().signum() >= 0)
+				.withClickListener(event -> payInvoice(invoice)).build());
+		if (hasReceipt) {
+			actions.add(Components.button().text("Receipt").icon(LucideIcon.RECEIPT)
+					.withClickListener(event -> UI.getCurrent().navigate(TenantReceiptView.class,
+							TenantReceiptView.parameters(tenant.getTenantId(), invoice.invoiceId())))
+					.build());
+		}
+
+		return Components.detailPanel("Invoice " + invoice.invoiceId())
+				.details(Components.statusBadge(text(invoice.status()), invoiceTone(invoice.status())))
+				.actions(actions.toArray(new Component[0]))
+				.content(facts)
+				.build();
+	}
+
+	/** One state-to-colour declaration for the invoice rows; a status with no entry stays neutral. */
+	private static AccentColor invoiceTone(String status) {
+		return INVOICE_TONES.get(status);
+	}
+
+	private void payInvoice(InvoiceSummary invoice) {
+		Optional<TenantDetails> tenant = service.findById(invoice.tenantId());
+		if (tenant.isEmpty()) {
+			problem("Tenant not found: " + invoice.tenantId());
+			return;
+		}
+		PayInvoiceDialog.open(tenant.get(), invoice, service, attempt -> confirm("Invoice " + invoice.invoiceId()
+				+ " is paid. The receipt is on the invoice."));
 	}
 
 	/**

@@ -190,6 +190,27 @@ public interface TenantBillingService {
     }
 
     /**
+     * Settles an invoice and records which provider charge settled it.
+     *
+     * <p>Additive default method: it delegates to {@link #markInvoicePaid(String, String, Instant)},
+     * so an existing custom implementation keeps compiling and behaving exactly as before. The
+     * framework implementation overrides it and publishes a
+     * {@link com.holonplatform.multitenant.billing.event.InvoicePaidEvent} after commit, carrying
+     * the charge reference; the event is what applies a pending plan upgrade and issues the
+     * receipt, whichever path settled the invoice.
+     *
+     * @param tenantId          tenant; must not be null
+     * @param invoiceId         invoice to settle; must not be null
+     * @param paidAt            when the payment was recorded; {@code now} when null
+     * @param providerChargeRef the gateway's charge reference, or null when no charge was made
+     * @return the settled invoice
+     * @throws TenantBillingException if the invoice does not exist or belongs to another tenant
+     */
+    default Invoice markInvoicePaid(String tenantId, String invoiceId, Instant paidAt, String providerChargeRef) {
+        return markInvoicePaid(tenantId, invoiceId, paidAt);
+    }
+
+    /**
      * Returns invoices for the tenant, newest first.
      *
      * @param tenantId tenant; must not be null

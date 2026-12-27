@@ -6,6 +6,7 @@ import java.util.List;
 import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.admin.console.QuotaLimitSummary;
 import com.holonplatform.multitenant.admin.console.QuotaSummary;
 import com.holonplatform.multitenant.permissions.SystemPermissionContext;
 import com.holonplatform.multitenant.quotas.QuotaCheckResult;
@@ -59,6 +60,22 @@ final class TenantQuotaSupport implements QuotaSupport {
 		return service.listDefinitions().stream()
 				.sorted(Comparator.comparing(definition -> definition.key().key()))
 				.map(definition -> read(tenantId, definition))
+				.toList();
+	}
+
+	@Override
+	public List<QuotaLimitSummary> limits(TenantPlan plan) {
+		if (service == null || plan == null) {
+			return List.of();
+		}
+		// Read from the definitions, not from a quota check: this is what the plan says, before any
+		// tenant is switched to it, so no usage and no tenant-bound permission is involved.
+		return service.listDefinitions().stream()
+				.sorted(Comparator.comparing(definition -> definition.key().key()))
+				.map(definition -> definition.hasLimit(plan)
+						? QuotaLimitSummary.of(definition.key().key(), definition.key().description(),
+								definition.getLimit(plan))
+						: QuotaLimitSummary.notConfigured(definition.key().key(), definition.key().description()))
 				.toList();
 	}
 

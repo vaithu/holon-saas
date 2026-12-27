@@ -2,6 +2,8 @@ package com.holonplatform.multitenant.admin.console.internal;
 
 import java.util.List;
 
+import com.holonplatform.multitenant.TenantPlan;
+import com.holonplatform.multitenant.admin.console.QuotaLimitSummary;
 import com.holonplatform.multitenant.admin.console.QuotaSummary;
 
 /**
@@ -28,4 +30,15 @@ interface QuotaSupport {
 	 * operator has to see the quota that is misconfigured next to the ones that are fine.
 	 */
 	List<QuotaSummary> quotas(String tenantId);
+
+	/**
+	 * The limit every registered quota sets for {@code plan}, in key order - what a plan change
+	 * would switch the tenant to, read from the definitions themselves.
+	 *
+	 * <p>Additive default method: a console whose quota module cannot answer returns nothing
+	 * rather than failing to compile against an older implementation.
+	 */
+	default List<QuotaLimitSummary> limits(TenantPlan plan) {
+		return List.of();
+	}
 }

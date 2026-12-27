@@ -26,6 +26,8 @@ class BillingEntitiesMappingTest {
                 InvoiceNumberSequence.class,
                 WebhookEventLog.class,
                 PaymentProfile.class,
-                DunningRecord.class);
+                DunningRecord.class,
+                PaymentReceipt.class,
+                PlanUpgrade.class);
     }
 }

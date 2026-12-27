@@ -278,7 +278,9 @@ public class PaymentCollectionService {
                     "Provider success response did not match the invoice amount, currency or reference");
         }
         Instant paidAt = result.processedAt() != null ? result.processedAt() : Instant.now();
-        billingService.markInvoicePaid(tenantId, invoice.invoiceId(), paidAt);
+        // The charge reference travels with the settlement: it is what lets the receipt name the
+        // provider charge that paid the invoice, and what the invoice-paid event carries.
+        billingService.markInvoicePaid(tenantId, invoice.invoiceId(), paidAt, result.providerChargeRef());
         log.info("Invoice '{}' for tenant '{}' settled via provider charge '{}'",
                 invoice.invoiceId(), tenantId, result.providerChargeRef());
         return new PaymentAttemptResult(PaymentAttemptOutcome.SETTLED, invoice.invoiceId(),

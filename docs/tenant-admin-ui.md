@@ -65,13 +65,14 @@ For the stylesheet order and the shell components, follow the UI framework's dem
 | Screen | What it offers |
 |---|---|
 | List | Every tenant in display-name order, status and plan chips, search by name or id, per-row suspend / activate / terminate, "New tenant" |
-| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), audit with action and severity filters (with audit), quotas (with the quota module), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
+| Detail | Identity, plan and features, preferences; tabs for provisioning, offboarding, subscription with its invoices (with billing), billing with the upgrade checkout, the payment method and one panel per invoice (with billing and a payment gateway), audit with action and severity filters (with audit), quotas (with the quota module), features and attributes; suspend with a reason, activate, resume provisioning, change plan, cancel subscription, begin offboarding, resume termination, download export, terminate |
 | New tenant | The six fields `TenantOnboardingService.onboard` takes; a duplicate id or a provisioning failure comes back as a save error |
 | Edit tenant | The registry fields an operator may correct (name, locale, time zone, theme). The plan and the status are refused here: they are lifecycle state |
 | Terminate | Reason, data disposition, retention, export format, and the tenant id typed to confirm. Not blocked by a missing export hand-off: the server path is shown instead |
 | Needs attention | Every tenant that is not operating normally - provisioning, suspended or deleted - with what its own record says about it, when that was recorded, and the one action that applies: resume provisioning, activate, resume termination |
 | Retention | Every tombstoned tenant, with when it was terminated, how long its data is kept, how far the disposition got, and the evidence offboarding recorded. Read-only |
 | Scheduled jobs | Every job the platform ships, with the latest run it recorded: how it ended, when it started, how long it took, what it changed, and the run / not-clean / skip counters. Read-only |
+| Receipt | The stored receipt of one settled invoice (`<base>/:id/receipts/:invoiceId`) with the invoice's own lines, a print action and a standalone HTML download. Read-only |
 
 The list declares no sortable column and no advanced filter panel on purpose. The console translates
 a closed set of filters (the status and plan chips) and refuses anything else, and a Holon
@@ -91,6 +92,27 @@ It needs only `TenantBillingService`, so an application that keeps plan changes 
 the platform's `SystemPermissionContext` — the billing writes are guarded by a tenant-bound
 permission an operator does not have — and is not offered for a subscription that is already
 cancelled or expired, because those states are terminal.
+
+The billing tab is where a plan is **bought** rather than switched. "Upgrade…" opens the
+checkout: it prices the change with the platform's own proration, shows what the target plan allows
+(its quota limits, read from the quota definitions) and raises an invoice — and the plan stays where
+it is until that invoice is paid, so nobody gets the features and quotas of a plan nobody paid for.
+"Pay" charges the tenant's stored method through `PaymentCollectionService` and is offered only
+when a gateway is configured and a method is attached; a declined charge leaves the invoice open and
+says why, and the dialog does not close on an unpaid outcome. What happens next is the platform's
+own reaction, not a console action: the settled invoice publishes `InvoicePaidEvent`, the listener
+applies the pending upgrade — switching plan and quotas — and issues the receipt, and the screen
+reloads to show the new plan. An upgrade the platform could not apply stays visible as pending
+instead of being reported as done, and no receipt is written for an upgrade that did not happen. A
+downgrade is refused by the checkout with a pointer to the immediate plan change: there is nothing
+to buy, and the console does not invent a negative invoice.
+
+The receipt screen is a route of its own (`<base>/:id/receipts/:invoiceId`) because a dialog cannot
+be printed without the screen behind it. It reads the stored receipt — `RCP-<invoiceId>`, written
+once when the payment was verified — and the invoice's own lines; nothing is recomputed, because a
+receipt that disagreed with its invoice would be worse than no receipt. Print prints the screen, and
+the download is a standalone, fully escaped HTML document with its own print stylesheet, which is the
+one to send to a customer.
 
 The quotas tab shows what each registered quota reports for the tenant right now, against the limit
 its plan sets. It is **read-only** and lives on the detail screen rather than in a screen of its own:
@@ -265,6 +287,16 @@ Every bean backs off when the application declares its own.
   declared names coincided with the default. The harness runs billing with its three scheduled jobs
   off, no payment gateway, no webhook provider and a development `PlanPriceProvider` — none of that
   is a template for a deployment.
+- The billing tab needs a `PaymentCollectionService` with a configured gateway: without one, Pay
+  is not offered and the panel says why. The payment method is the one the gateway holds for the
+  tenant — the console shows its type, last four digits and expiry, and never its reference. A
+  receipt exists for every settled invoice, including one settled by the dunning job or a webhook,
+  so a receipt can be found for an invoice the console never paid. Refunds are not offered yet:
+  `PaymentCollectionService.refund` has no screen.
+- The upgrade invoice carries two lines — the charge for the new plan and the negated credit for the
+  unused part of the old one — and no tax, because the immediate prorated plan change applies none
+  either. The lines are written once and never changed, so an invoice raised before a price change
+  keeps the amounts it was raised with.
 - The quotas tab reports what the quota module says at the moment it is opened: usage is served
   from the module's short-lived cache, a quota with no usage provider reads zero, and a shared
   admission ledger can drift until the reconciliation job repairs it. The tab says so in its banner
@@ -287,6 +319,7 @@ Every bean backs off when the application declares its own.
 mvn -pl tenant-admin-ui test                       # module tests: translation, authorization, audit adapter
 cd tenant-admin-harness && .vaadin/vaadin-dev start # the dev harness, owned by the Vaadin dev-loop daemon
 npx playwright test e2e                            # desktop and phone screens, plus the operator flows
+npx playwright test e2e/billing-checkout.spec.ts  # upgrade checkout, payment, plan switch, receipt
 ```
 
 The harness is development-only: it supplies a shell, a platform schema on H2, seed data and an

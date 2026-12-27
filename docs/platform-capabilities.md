@@ -205,6 +205,8 @@ message, which can only re-evict entries, never authorise new ones.
 | Usage metering | `UsageMeteringService.record(...)`, `UsageInvoiceService.issueInvoice(tenantId, from, to)`; usage records carry an idempotency key. |
 | Tax & numbering | `TaxCalculator` (explicit rounding mode), `InvoiceNumberGenerator` (gap-free sequence). |
 | Pricing | `PlanPriceProvider` / `UsagePriceProvider` are application-supplied; their absence **fails** proration, renewal and usage invoicing instead of billing zero. |
+| Upgrade checkout | `PlanUpgradeCheckoutService` (`quote`, `start`, `pendingUpgrade`, `findUpgrades`, `applyPending`) — an upgrade is invoiced first and applied only when its invoice is paid, so a tenant is never on a plan nobody paid for. The pending upgrade is a row keyed by the invoice id (`PENDING` → `APPLIED`, guarded update). It refuses a downgrade (net due ≤ 0), a second pending upgrade and anything it cannot price. |
+| Payment receipts | `PaymentReceiptService` — one immutable receipt per settled invoice, id `RCP-<invoiceId>`, idempotent, never updated. `InvoicePaidEvent` is published **after commit** whenever a call performs the `OPEN → PAID` transition (console payment, dunning retry, renewal, webhook, replay), and `InvoicePaidListener` applies the pending upgrade and issues the receipt; it fails soft, so a payment is never undone and an upgrade it could not apply stays `PENDING` with no receipt. |
 
 The existing subscription/invoice ledger API is unchanged; `markPastDue`, `reactivate` and
 `renewPeriod` were added as defaults.
@@ -243,7 +245,9 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   `holon.tenant.console.layout` names it. List, detail with provisioning / offboarding / subscription /
   audit tabs, provisioning form, suspend and activate, terminate wizard, plan change with proration
   preview, audit trail with chain verification and export, and the operations, retention and
-  scheduled-jobs screens. Every call is authorized through a
+  scheduled-jobs screens. With `tenant-billing` and a payment gateway it also offers the upgrade
+  checkout (invoice first, plan switched when the invoice is paid), payment of an open invoice and
+  the printable receipt. Every call is authorized through a
   `TenantConsoleAuthorizer` (delegating to `TenantAdminAuthorizer`, denying everything when absent),
   and the framework's permit-everything `AccessPolicy` default is closed for the console's own
   permissions. See [`tenant-admin-ui.md`](tenant-admin-ui.md).
