@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing.config;
 
+import com.holonplatform.multitenant.config.ConfigurationChecks;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.math.BigDecimal;
@@ -36,7 +38,7 @@ import java.util.Objects;
  * their {@code *.enabled=false} properties.
  */
 @ConfigurationProperties(prefix = "holon.tenant.billing")
-public class TenantBillingProperties {
+public class TenantBillingProperties implements InitializingBean {
 
     /**
      * Rounding mode applied to every money calculation that does not carry its own
@@ -88,6 +90,66 @@ public class TenantBillingProperties {
 
     public Usage getUsage() {
         return usage;
+    }
+
+    /**
+     * Fails startup when a bound value cannot work.
+     *
+     * <p>The setters already reject the values that are wrong by construction (a non-positive
+     * padding, lease, period or grace period, a null rounding mode). What they cannot see is the
+     * configuration that would silently produce wrong money or wrong scheduling:
+     * <ul>
+     *   <li>a tax rate outside 0..1 — the property is a fraction, so {@code 20} would charge 2000%;</li>
+     *   <li>a negative tax scale, which {@code BigDecimal} accepts and no currency does;</li>
+     *   <li>a blank signature header while a webhook provider is configured, which rejects every
+     *       inbound event with no explanation;</li>
+     *   <li>a job interval of zero or less while the job is enabled, which the scheduler refuses —
+     *       at startup rather than at the first run.</li>
+     * </ul>
+     *
+     * <p>A blank {@code webhook.secret} is deliberately not an error: with no secret every signature
+     * check fails closed, which is the documented behaviour of a deployment that has not finished
+     * configuring its provider.
+     */
+    public void validate() {
+        ConfigurationChecks.requireNotNull(roundingMode, "holon.tenant.billing.rounding-mode");
+        if (webhook.getProviderId() != null && !webhook.getProviderId().isBlank()) {
+            ConfigurationChecks.requireNotBlank(webhook.getSignatureHeader(),
+                    "holon.tenant.billing.webhook.signature-header");
+        }
+        ConfigurationChecks.requireNotNegative(tax.getScale(), "holon.tenant.billing.tax.scale");
+        if (tax.getRate() != null) {
+            ConfigurationChecks.require(tax.getRate().signum() >= 0
+                            && tax.getRate().compareTo(BigDecimal.ONE) <= 0,
+                    "holon.tenant.billing.tax.rate",
+                    "must be a fraction between 0 and 1 (0.20 means 20%)", tax.getRate());
+        }
+        if (renewal.isEnabled()) {
+            ConfigurationChecks.requirePositive(renewal.getIntervalMs(), "holon.tenant.billing.renewal.interval-ms");
+            ConfigurationChecks.requireNotNegative(renewal.getInitialDelayMs(),
+                    "holon.tenant.billing.renewal.initial-delay-ms");
+        }
+        if (dunning.isEnabled()) {
+            ConfigurationChecks.requirePositive(dunning.getIntervalMs(), "holon.tenant.billing.dunning.interval-ms");
+            ConfigurationChecks.requireNotNegative(dunning.getInitialDelayMs(),
+                    "holon.tenant.billing.dunning.initial-delay-ms");
+            ConfigurationChecks.requireNotNull(dunning.getRetrySchedule(),
+                    "holon.tenant.billing.dunning.retry-schedule");
+            for (Duration offset : dunning.getRetrySchedule()) {
+                ConfigurationChecks.requireNotNegative(offset, "holon.tenant.billing.dunning.retry-schedule");
+            }
+        }
+        if (usage.getReconciliation().isEnabled()) {
+            ConfigurationChecks.requirePositive(usage.getReconciliation().getIntervalMs(),
+                    "holon.tenant.billing.usage.reconciliation.interval-ms");
+            ConfigurationChecks.requireNotNegative(usage.getReconciliation().getInitialDelayMs(),
+                    "holon.tenant.billing.usage.reconciliation.initial-delay-ms");
+        }
+    }
+
+    @Override
+    public void afterPropertiesSet() {
+        validate();
     }
 
     /**

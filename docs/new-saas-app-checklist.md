@@ -99,6 +99,34 @@ If you copied hand-written versions of any of these into an app built against an
 defaults back off automatically (`@ConditionalOnMissingBean`) if you ever do need to keep a
 custom one.
 
+### 1.1 Configuration is validated at startup
+
+Every framework `@ConfigurationProperties` class validates what it was bound to and aborts the
+context refresh with a message that names the property, what it must satisfy, and the value that
+was actually bound:
+
+```
+Invalid configuration: holon.tenant.console.page-size must be greater than 0 (configured value: 0)
+```
+
+- [ ] **A property that cannot work is a startup failure, never a warning.** A blank route, a page
+  size of zero, a job interval the scheduler would refuse, a tax rate that is a percentage where a
+  fraction is expected — each of these used to start cleanly and fail later, in the middle of a
+  request or a scheduled run.
+- [ ] **Nothing extra is needed on your classpath.** The checks are plain JDK code
+  (`com.holonplatform.multitenant.config.ConfigurationChecks` in `tenant-core`); an application
+  does not have to add `spring-boot-starter-validation` for a framework module to reject a value it
+  cannot use.
+- [ ] **What is deliberately *not* validated:** a value whose "wrong" reading is a documented way
+  to switch something off (a zero or negative session timeout, `max-concurrent-sessions-per-user <= 0`,
+  `pool-max-size <= 0`, a blank `webhook.secret` that makes every signature check fail closed); the
+  schedule of a job that is disabled; and a name the configured strategy never reads (a blank
+  `header-name` under `SUBDOMAIN`). Failing those would break working deployments on upgrade.
+- [ ] **For your own properties**, implement `InitializingBean` and call `ConfigurationChecks` from
+  `afterPropertiesSet()` — Spring binds first, then calls it, so the failure is a normal startup
+  failure. Keep the rules in a public `validate()` method so a unit test can assert them without
+  starting a context.
+
 ---
 
 ## 2. Entity mapping rules (read this before writing any entity)
@@ -324,6 +352,48 @@ void myAppTablesDoNotCollideWithFrameworkTables() {
   *unquoted* identifiers, while Flyway's own internal handling preserves whatever exact case
   string you pass it, which can otherwise create two different phantom schema objects with
   the same apparent name.
+
+---
+
+### 4.1 The platform schema is yours, with two framework tables
+
+The framework's tenant-schema scripts never touch the platform schema. Two framework tables live
+there — the cluster-wide job lock (`job_locks`) and the record of when each scheduled job last ran
+(`tenant_job_run`) — and both are read and written in platform scope, so no tenant schema can hold
+them. The framework ships their DDL (`V1__platform_operations.sql`, on
+`classpath:db/platform-migration`) and **applies it itself at startup**: `PlatformSchemaInitializer`
+(`tenant-data`) runs Flyway against the platform connection with its own history table
+(`tenant_platform_schema_history`), baselined at version `0` so a platform schema that already exists
+still receives the scripts.
+
+- [ ] **Do not add `classpath:db/platform-migration` to `spring.flyway.locations`.** The framework
+  runs those scripts in its own history; listing them in your own Flyway run applies them a second
+  time and puts the framework's `V1__` beside your own platform scripts — two scripts with the same
+  version in one history make Flyway refuse to start. The framework logs a warning if it finds the
+  location in `spring.flyway.locations`.
+- [ ] **Number your own platform-schema scripts `V2__` and higher.** The framework reserves `V1` and
+  `V1.x` for the scripts it ships.
+- [ ] **Do not create a platform table named `job_locks` or `tenant_job_run`.** `job_locks` is also
+  created in every tenant schema by `V1.6__operations.sql`; the platform copy is the one the
+  cluster-wide lock uses. `FrameworkPlatformTableNames.ALL` (`tenant-core`) is the
+  compile-time-checkable list, kept in sync with the script by a test in `tenant-core`.
+- [ ] **You still own the `tenant` table** (and its element-collection tables) — the framework ships
+  no DDL for the registry itself.
+- [ ] **Switch the framework's platform migration off if you provision the platform schema yourself**
+  (`holon.tenant.data.platform-migration.enabled=false` — a DBA-owned DDL pipeline, an application
+  user without DDL rights). You then own both tables; the other settings
+  (`locations`, `history-table`, `baseline-on-migrate`, `baseline-version`) are there to relocate or
+  re-baseline the shipped scripts.
+- [ ] **Flyway has to be on the classpath** (`org.flywaydb:flyway-core`): the initializer is
+  registered only when it is, exactly like the tenant-schema initializer. On Spring Boot 4 add
+  `org.springframework.boot:spring-boot-flyway` as well — with `flyway-core` alone Boot's own
+  auto-configuration never migrates anything.
+- [ ] **A multi-instance deployment needs `holon.tenant.job-lock.type=JDBC`** (or `REDIS` with
+  `tenant-cache-redis`). The default is `NOOP`, which logs a warning and excludes nothing: two
+  instances will run every scheduled job. The JDBC lock needs the platform `job_locks` table above.
+- [ ] **Under the `SHARED` schema strategy the tenant-schema scripts run against the platform schema
+  too** — add `classpath:db/tenant-migration` to your own Flyway locations. The framework's
+  `TenantSchemaInitializer` provisions nothing under `SHARED`, so nothing else creates those tables.
 
 ---
 

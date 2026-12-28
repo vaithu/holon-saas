@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.onboarding.config;
 
+import com.holonplatform.multitenant.config.ConfigurationChecks;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
@@ -18,7 +20,7 @@ import java.util.Objects;
  * {@code abandonAfter} are abandoned.
  */
 @ConfigurationProperties(prefix = "holon.tenant.onboarding.reaper")
-public class OnboardingReaperProperties {
+public class OnboardingReaperProperties implements InitializingBean {
 
 	/** Whether the reaper bean is registered. Default: {@code true}. */
 	private boolean enabled = true;
@@ -88,5 +90,34 @@ public class OnboardingReaperProperties {
 			throw new IllegalArgumentException("lease must be strictly positive");
 		}
 		this.lease = lease;
+	}
+
+	/**
+	 * Fails startup when a bound value cannot work.
+	 *
+	 * <p>The setters already reject a negative age and a non-positive lease; what they cannot see is
+	 * the relationship between the two ages. An {@code abandon-after} shorter than {@code stale-after}
+	 * abandons (and drops the schema of) tenants the reaper never tried to resume, which is the one
+	 * outcome this job exists to avoid.
+	 */
+	public void validate() {
+		// Only when the reaper runs: a deployment that switched it off must not fail an upgrade
+		// because of a leftover interval or age in its configuration.
+		if (!enabled) {
+			return;
+		}
+		ConfigurationChecks.requirePositive(fixedDelayMs, "holon.tenant.onboarding.reaper.fixed-delay-ms");
+		ConfigurationChecks.requireNotNegative(staleAfter, "holon.tenant.onboarding.reaper.stale-after");
+		ConfigurationChecks.requireNotNegative(abandonAfter, "holon.tenant.onboarding.reaper.abandon-after");
+		ConfigurationChecks.requirePositive(lease, "holon.tenant.onboarding.reaper.lease");
+		ConfigurationChecks.require(!abandonAfter.minus(staleAfter).isNegative(),
+				"holon.tenant.onboarding.reaper.abandon-after",
+				"must not be shorter than holon.tenant.onboarding.reaper.stale-after (" + staleAfter + ")",
+				abandonAfter);
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		validate();
 	}
 }

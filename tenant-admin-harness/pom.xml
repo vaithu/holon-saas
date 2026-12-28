@@ -95,6 +95,27 @@
         </dependency>
 
         <!--
+            Flyway, so this harness's schema comes from the framework's own migration scripts
+            (db/tenant-migration, applied here because the strategy is SHARED) plus the registry
+            script in db/harness-migration - exactly what an application gets. The framework's
+            platform-schema scripts are applied by its own PlatformSchemaInitializer (tenant-data),
+            which needs flyway-core on the classpath as well. The hand-written schema file this
+            harness used before could drift from the framework's entities; the shipped scripts
+            cannot, and a test in tenant-core keeps them in sync with the table-name constants.
+
+            spring-boot-flyway is the module that carries Spring Boot 4's Flyway auto-configuration:
+            with flyway-core alone the library is on the classpath and nothing ever migrates.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-flyway</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+
+        <!--
             The audit trail behind the console's audit tab. It brings the permissions module, whose
             aspect guards the audit reads; the console enters the platform's system permission scope
             for them, which is exactly the path a real deployment takes.

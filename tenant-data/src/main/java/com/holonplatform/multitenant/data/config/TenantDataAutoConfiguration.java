@@ -9,6 +9,7 @@ import com.holonplatform.multitenant.data.datasource.BoundedTenantDataSourceRegi
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
 import com.holonplatform.multitenant.data.lifecycle.SqlTenantTableDataAccess;
+import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
 import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
@@ -31,7 +32,9 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.core.env.Environment;
 
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -51,6 +54,10 @@ import java.util.List;
  *       {@code @Primary} (can be disabled via {@code holon.tenant.data.primary-data-source=false})</li>
  *   <li><strong>{@link TenantSchemaInitializer}</strong> — Flyway initializer (only when
  *       Flyway is on the classpath and {@link TenantDataSourceRegistry} exists)</li>
+ *   <li><strong>{@link PlatformSchemaInitializer}</strong> — the framework's own platform-schema
+ *       migrations ({@code job_locks}, {@code tenant_job_run}), applied to the platform connection
+ *       in their own Flyway history. Same conditions as the tenant initializer; switched off with
+ *       {@code holon.tenant.data.platform-migration.enabled=false}.</li>
  * </ul>
  *
  * <h2>What each strategy actually gets</h2>
@@ -156,6 +163,20 @@ public class TenantDataAutoConfiguration {
 
 		if (tenantDataProperties.getSchemaStrategy() == TenantSchemaStrategy.DATABASE_PER_TENANT) {
 			throw databasePerTenantRequiresProvider();
+		}
+
+		// The registry reads a pool-max-size of zero or less as "no connection budget", which is
+		// legitimate for a provider that sizes its own pools. This provider does not: it hands the
+		// value to HikariCP as maximumPoolSize, which rejects anything below 1 — and it would do so
+		// when the first tenant pool is created, in the middle of a request, with HikariCP's own
+		// message rather than the property name.
+		if (tenantDataProperties.getPoolMaxSize() < 1) {
+			throw new IllegalStateException(
+					"holon.tenant.data.pool-max-size is " + tenantDataProperties.getPoolMaxSize()
+							+ ", but the default schema-per-tenant provider passes it to HikariCP as "
+							+ "maximumPoolSize, which must be at least 1. Set holon.tenant.data.pool-max-size to "
+							+ "the number of connections one tenant pool may open; to switch the connection "
+							+ "budget off, set holon.tenant.data.max-total-connections=0 instead.");
 		}
 
 		HikariDataSource template = new HikariDataSource();
@@ -325,6 +346,101 @@ public class TenantDataAutoConfiguration {
 		initializer.setAutoCreateSchema(properties.isAutoCreateSchema());
 		initializer.setStrategy(properties.getSchemaStrategy());
 		return initializer;
+	}
+
+	// -------------------------------------------------------------------------
+	// PlatformSchemaInitializer  — the framework's own platform-schema migrations
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Applies the framework's own <em>platform-schema</em> migrations at startup: the two tables the
+	 * framework addresses in platform scope ({@code job_locks}, {@code tenant_job_run}), which no
+	 * tenant schema can hold.
+	 *
+	 * <p>Before this bean, every application had to write that DDL by hand and a framework upgrade
+	 * that changed one of the tables became a per-application migration project. The scripts now
+	 * ship on {@code classpath:db/platform-migration} and keep their <em>own</em> Flyway history
+	 * table, so their versions can never collide with the tenant-schema history ({@code V1__},
+	 * {@code V1.1__} ...) or with an application's own numbering — including under {@code SHARED},
+	 * where the tenant scripts and the platform scripts run against the same database.
+	 *
+	 * <p>The platform connection comes from the registry ({@code getDataSource(null)}) rather than
+	 * from a {@code DataSource} bean: it is the same pool the framework's job lock and job-run
+	 * recorder use in platform scope, and it does not depend on which DataSource the application
+	 * made primary (or on {@code holon.tenant.data.primary-data-source}).
+	 *
+	 * <p>Registered only when Flyway is on the classpath and a {@link TenantDataSourceRegistry}
+	 * exists — the same conditions as {@link TenantSchemaInitializer}. An application that
+	 * provisions the platform schema itself turns this off with
+	 * {@code holon.tenant.data.platform-migration.enabled=false} and then owns both tables.
+	 */
+	@Bean
+	@ConditionalOnClass(Flyway.class)
+	@ConditionalOnBean(TenantDataSourceRegistry.class)
+	@ConditionalOnMissingBean(PlatformSchemaInitializer.class)
+	public PlatformSchemaInitializer platformSchemaInitializer(
+			TenantDataSourceRegistry registry,
+			TenantDataProperties properties,
+			Environment environment) {
+
+		TenantDataProperties.PlatformMigration platform = properties.getPlatformMigration();
+		warnWhenApplicationAlsoMigratesThePlatformLocation(environment);
+
+		// Resolved when the initializer migrates, not here: with the migration switched off this
+		// bean must not open the platform pool as a side effect of being created.
+		PlatformSchemaInitializer initializer = new PlatformSchemaInitializer(() -> registry.getDataSource(null));
+
+		// Blank entries carry no location; dropping them keeps the failure below about "no location
+		// configured" instead of a Flyway message about an unresolvable empty classpath entry.
+		String[] configured = platform.getLocations();
+		String[] locations = configured == null ? new String[0]
+				: Arrays.stream(configured).filter(location -> location != null && !location.isBlank())
+						.toArray(String[]::new);
+		if (locations.length != (configured == null ? 0 : configured.length)) {
+			log.warn("Ignoring {} blank entry/entries in holon.tenant.data.platform-migration.locations",
+					Integer.valueOf((configured == null ? 0 : configured.length) - locations.length));
+		}
+		if (locations.length > 0) {
+			initializer.setMigrationLocations(locations);
+		} else if (platform.isEnabled()) {
+			// Fail closed with the reason, rather than start with the framework's platform tables
+			// missing and let the first scheduled job discover it at run time.
+			throw new IllegalStateException(
+					"holon.tenant.data.platform-migration.locations is empty, so the framework has nowhere "
+							+ "to read its platform-schema migrations from. Restore the default "
+							+ "(classpath:db/platform-migration), or set "
+							+ "holon.tenant.data.platform-migration.enabled=false when the application creates "
+							+ "the platform tables (job_locks, tenant_job_run) itself.");
+		}
+
+		initializer.setHistoryTable(platform.getHistoryTable());
+		initializer.setBaselineOnMigrate(platform.isBaselineOnMigrate());
+		initializer.setBaselineVersion(platform.getBaselineVersion());
+		initializer.setEnabled(platform.isEnabled());
+		return initializer;
+	}
+
+	/**
+	 * Warns when the application's own Flyway configuration also lists the framework's platform
+	 * location. Both runs then apply the same scripts — into two different history tables, which
+	 * works but leaves the application's history claiming a migration it does not own, and puts the
+	 * framework's {@code V1__} next to the application's own platform scripts, which is exactly the
+	 * collision the separate history table exists to prevent.
+	 *
+	 * <p>Read from the {@link Environment} instead of a {@code Flyway} bean on purpose: resolving that
+	 * bean here would force its creation while this auto-configuration is still being processed.
+	 * A warning, not a failure — an application that already does this keeps working.
+	 */
+	private static void warnWhenApplicationAlsoMigratesThePlatformLocation(Environment environment) {
+		String locations = environment.getProperty("spring.flyway.locations");
+		if (locations == null || !locations.contains("db/platform-migration")) {
+			return;
+		}
+		log.warn("spring.flyway.locations contains db/platform-migration, but the framework applies those "
+				+ "scripts itself (PlatformSchemaInitializer, history table '{}'). The application's own "
+				+ "Flyway run applies them a second time into its own history, where their versions can "
+				+ "collide with the application's own platform scripts. Remove that location from "
+				+ "spring.flyway.locations.", PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE);
 	}
 
 	// -------------------------------------------------------------------------

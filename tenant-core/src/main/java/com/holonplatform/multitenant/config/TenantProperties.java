@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.config;
 
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
@@ -39,7 +40,7 @@ import java.util.List;
  * }</pre>
  */
 @ConfigurationProperties(prefix = "holon.tenant")
-public class TenantProperties {
+public class TenantProperties implements InitializingBean {
 
 	/** Resolution strategy. Default: {@link ResolutionStrategy#SUBDOMAIN}. */
 	private ResolutionStrategy strategy = ResolutionStrategy.SUBDOMAIN;
@@ -212,6 +213,37 @@ public class TenantProperties {
 
 	public void setDetailsCacheTtlMs(long detailsCacheTtlMs) {
 		this.detailsCacheTtlMs = detailsCacheTtlMs;
+	}
+
+	/**
+	 * Fails startup when a bound value cannot work.
+	 *
+	 * <p>Only the names the configured strategy actually reads are required: a deployment on
+	 * {@code SUBDOMAIN} may legitimately leave {@code header-name} empty, and demanding it would
+	 * fail an upgrade for no reason. What is never legitimate is a strategy that reads a name which
+	 * is blank — no request would ever resolve a tenant, and the application would answer every
+	 * request with 400 while the configuration looks complete.
+	 */
+	public void validate() {
+		ConfigurationChecks.requireNotNull(strategy, "holon.tenant.strategy");
+		ConfigurationChecks.requireNoBlankEntries(ignoredPaths, "holon.tenant.ignored-paths");
+		if (strategy == ResolutionStrategy.HEADER || strategy == ResolutionStrategy.COMPOSITE) {
+			ConfigurationChecks.requireNotBlank(headerName, "holon.tenant.header-name");
+		}
+		if (strategy == ResolutionStrategy.PATH || strategy == ResolutionStrategy.COMPOSITE) {
+			ConfigurationChecks.requireNotBlank(pathPrefix, "holon.tenant.path-prefix");
+		}
+		if (strategy == ResolutionStrategy.JWT) {
+			ConfigurationChecks.requireNotBlank(jwtClaim, "holon.tenant.jwt-claim");
+		}
+		if (detailsCacheEnabled) {
+			ConfigurationChecks.requirePositive(detailsCacheTtlMs, "holon.tenant.details-cache-ttl-ms");
+		}
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		validate();
 	}
 
 	// -------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.config;
 
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
@@ -17,7 +18,7 @@ import java.util.List;
  * for it.
  */
 @ConfigurationProperties(prefix = "holon.tenant.entity-validation")
-public class EntityValidationProperties {
+public class EntityValidationProperties implements InitializingBean {
 
 	/**
 	 * Whether to automatically validate every JPA-managed entity at application startup
@@ -63,5 +64,22 @@ public class EntityValidationProperties {
 
 	public void setAcknowledgedProperties(List<String> acknowledgedProperties) {
 		this.acknowledgedProperties = acknowledgedProperties;
+	}
+
+	/**
+	 * Fails startup when a bound value cannot work.
+	 *
+	 * <p>A blank entry in {@code acknowledged-properties} acknowledges nothing while looking like an
+	 * acknowledgement: the mapping finding it was meant to silence stays reported, and anyone
+	 * reading the configuration believes the exception is in place.
+	 */
+	public void validate() {
+		ConfigurationChecks.requireNoBlankEntries(acknowledgedProperties,
+				"holon.tenant.entity-validation.acknowledged-properties");
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		validate();
 	}
 }

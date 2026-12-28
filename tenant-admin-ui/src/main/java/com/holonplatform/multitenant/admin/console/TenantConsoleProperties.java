@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.admin.console;
 
+import com.holonplatform.multitenant.config.ConfigurationChecks;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -10,7 +12,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * exists.
  */
 @ConfigurationProperties(prefix = "holon.tenant.console")
-public class TenantConsoleProperties {
+public class TenantConsoleProperties implements InitializingBean {
 
 	/** Whether the console registers its routes. Turned off to remove the screens without dropping the dependency. */
 	private boolean enabled = true;
@@ -142,5 +144,32 @@ public class TenantConsoleProperties {
 
 	public void setSignOutPath(String signOutPath) {
 		this.signOutPath = signOutPath;
+	}
+
+	/**
+	 * Fails startup when a bound value cannot work.
+	 *
+	 * <p>Every page size here bounds a database page: zero or a negative value would ask the
+	 * datastore for an empty or inverted page and the screen would show nothing, with no error
+	 * anywhere. A blank route would register no route at all, which reads as "the console is not
+	 * installed" rather than "the route is misconfigured".
+	 *
+	 * <p>{@code layout} is deliberately not required: a console with no layout is inert by design,
+	 * which is how an application that does not use it keeps the dependency.
+	 */
+	public void validate() {
+		ConfigurationChecks.requireNotBlank(basePath, "holon.tenant.console.base-path");
+		ConfigurationChecks.requirePositive(pageSize, "holon.tenant.console.page-size");
+		ConfigurationChecks.requirePositive(auditPageSize, "holon.tenant.console.audit-page-size");
+		ConfigurationChecks.requirePositive(invoicePageSize, "holon.tenant.console.invoice-page-size");
+		if (signInEnabled) {
+			ConfigurationChecks.requireNotBlank(signInPath, "holon.tenant.console.sign-in-path");
+			ConfigurationChecks.requireNotBlank(signOutPath, "holon.tenant.console.sign-out-path");
+		}
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		validate();
 	}
 }

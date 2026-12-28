@@ -266,12 +266,13 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   bypass. `RateLimitExceptionHandler` turns a rejection into **429** with `Retry-After`,
   `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`.
 - **Cluster-safe jobs** — `com.holonplatform.multitenant.job.JobLock` with a JPA implementation
-  (`JpaJobLock`, over the platform-schema `job_locks` table) in `tenant-core` and a Redis
+  (`JpaJobLock`, over the platform-schema `job_locks` table, which the framework creates — see
+  the job-run record below) in `tenant-core` and a Redis
   implementation in `tenant-cache-redis` (`holon.tenant.job-lock.type`; `JDBC` is still accepted
   as a value and now resolves to the JPA lock). Every framework job takes the lock;
   `NoOpJobLock` is single-JVM only and exists so jobs work out of the box.
 - **Job-run record (`tenant-core`)** — `JobRunRecorder` keeps one row per job in the platform-schema
-  `tenant_job_run` table (the deployment creates it; the framework issues no DDL): when the latest
+  `tenant_job_run` table: when the latest
   run started and ended, how it ended (`SUCCESS` / `PARTIAL` / `FAILED`), what it changed, and the
   run / not-clean / skip counters. Every framework job records through it — the stale-provisioning
   reaper, the offboarding reaper, quota reconciliation, audit retention and the three billing jobs.
@@ -280,6 +281,13 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   lock is counted as a skip and never replaces the last executed run. Without JPA, or with
   `holon.tenant.job-runs.enabled=false`, the no-op recorder keeps every job running and records
   nothing. The console's scheduled jobs screen reads it.
+  **Both platform tables are created by the framework**: `PlatformSchemaInitializer` (`tenant-data`)
+  applies `classpath:db/platform-migration` to the platform schema at startup, in its own Flyway
+  history table (`tenant_platform_schema_history`), so its versions cannot collide with the
+  tenant-schema history or with an application's own scripts. An application that provisions the
+  platform schema itself switches that off with
+  `holon.tenant.data.platform-migration.enabled=false` and then owns `job_locks` and
+  `tenant_job_run` (`FrameworkPlatformTableNames.ALL` is the exact list).
 - **Cache invalidation broadcast** — Redis transport in `tenant-cache-redis` for cross-instance
   invalidation.
 

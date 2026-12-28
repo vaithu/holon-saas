@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.security.config;
 
+import com.holonplatform.multitenant.config.ConfigurationChecks;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
@@ -27,7 +29,7 @@ import java.util.List;
  * @see com.holonplatform.multitenant.security.filter.TenantIsolationFilter
  */
 @ConfigurationProperties(prefix = "holon.tenant.security")
-public class TenantSecurityProperties {
+public class TenantSecurityProperties implements InitializingBean {
 
 	/** Whether cross-tenant access causes HTTP 403 (true) or just a warning log (false). Default: true. */
 	private boolean isolationEnforced = true;
@@ -104,5 +106,25 @@ public class TenantSecurityProperties {
 	public int getPrincipalFallbackFilterOrder()       { return principalFallbackFilterOrder; }
 	public void setPrincipalFallbackFilterOrder(int v) { this.principalFallbackFilterOrder = v; }
 	public boolean isAuthContextRegistrationEnabled()        { return authContextRegistrationEnabled; }
-	public void setAuthContextRegistrationEnabled(boolean v) { this.authContextRegistrationEnabled = v; }}
+	public void setAuthContextRegistrationEnabled(boolean v) { this.authContextRegistrationEnabled = v; }
+
+	/**
+	 * Fails startup when a bound value cannot work.
+	 *
+	 * <p>The exempt-path list is the one place this module opens by configuration, and a blank
+	 * pattern matches nothing: the path an operator meant to exempt is then rejected with 403 by the
+	 * isolation filter, and the configuration reads as if it were exempt. Filter orders are left
+	 * alone — any value is a legal position in the chain, and getting the relative order wrong is a
+	 * deployment decision, not a typo.
+	 */
+	public void validate() {
+		ConfigurationChecks.requireNoBlankEntries(isolationExemptPaths,
+				"holon.tenant.security.isolation-exempt-paths");
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		validate();
+	}
+}
 

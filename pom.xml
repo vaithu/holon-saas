@@ -19,6 +19,16 @@
     </description>
     <url>https://holon-platform.com</url>
 
+    <!--  Licence  -->
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <distribution>repo</distribution>
+            <comments>The full text is in the LICENSE file at the root of this repository.</comments>
+        </license>
+    </licenses>
+
     <!--  Properties  -->
     <properties>
         <java.version>25</java.version>

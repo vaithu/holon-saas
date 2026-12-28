@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.whatsapp.config;
 
+import com.holonplatform.multitenant.config.ConfigurationChecks;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.LinkedHashMap;
@@ -35,7 +37,7 @@ import java.util.Map;
  * </pre>
  */
 @ConfigurationProperties(prefix = "holon.tenant.whatsapp")
-public class TenantWhatsAppProperties {
+public class TenantWhatsAppProperties implements InitializingBean {
 
     /** Whether the WhatsApp integration is enabled. Default: {@code true}. */
     private boolean enabled = true;
@@ -95,6 +97,41 @@ public class TenantWhatsAppProperties {
 
     public Map<String, Integer> getPlanMarketingLimits() { return planMarketingLimits; }
     public void setPlanMarketingLimits(Map<String, Integer> v) { this.planMarketingLimits = v; }
+
+    /**
+     * Fails startup when a bound value cannot work.
+     *
+     * <p>Credentials are deliberately not required: the module is on the classpath with
+     * {@code enabled=true} by default and an application that has not configured a WABA still
+     * starts — it fails when a message is actually sent, which is the documented behaviour. What is
+     * checked here is the configuration that would silently do the wrong thing: a blank Graph API
+     * version, a blank plan or phone-number key, a marketing limit that is neither unlimited
+     * ({@code -1}) nor a limit, and a phone-number mapping that names no tenant.
+     */
+    public void validate() {
+        ConfigurationChecks.requireNotNull(mode, "holon.tenant.whatsapp.mode");
+        ConfigurationChecks.requireNotNull(shared, "holon.tenant.whatsapp.shared");
+        ConfigurationChecks.requireNotNull(webhook, "holon.tenant.whatsapp.webhook");
+        if (enabled) {
+            ConfigurationChecks.requireNotBlank(apiVersion, "holon.tenant.whatsapp.api-version");
+        }
+        ConfigurationChecks.requireNoBlankKeys(planMarketingLimits, "holon.tenant.whatsapp.plan-marketing-limits");
+        planMarketingLimits.forEach((plan, limit) -> ConfigurationChecks.require(
+                limit != null && limit.intValue() >= -1,
+                "holon.tenant.whatsapp.plan-marketing-limits." + plan,
+                "must be -1 (unlimited) or a limit of 0 or more", limit));
+        ConfigurationChecks.requireNoBlankKeys(webhook.getPhoneNumberTenantMap(),
+                "holon.tenant.whatsapp.webhook.phone-number-tenant-map");
+        webhook.getPhoneNumberTenantMap().forEach((phoneNumberId, tenantId) -> ConfigurationChecks.require(
+                tenantId != null && !tenantId.isBlank(),
+                "holon.tenant.whatsapp.webhook.phone-number-tenant-map." + phoneNumberId,
+                "must name the owning tenant", tenantId));
+    }
+
+    @Override
+    public void afterPropertiesSet() {
+        validate();
+    }
 
     // ── Nested types ──────────────────────────────────────────────────────────
 

@@ -13,6 +13,7 @@ import com.holonplatform.multitenant.data.internal.TenantMigrationHealthIndicato
 import com.holonplatform.multitenant.data.internal.TenantPoolRegistryHealthIndicator;
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
+import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
 import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
@@ -30,6 +31,9 @@ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -293,8 +297,11 @@ class TenantDataAutoConfigurationTest {
 							.isEqualTo(42d);
 					assertThat(meterRegistry.find("holon.tenant.datasource.pools.active").gauge())
 							.isNotNull();
+					// 1, not 0: the framework's platform-schema migration runs at startup (Flyway is
+					// on this test classpath) and takes the platform/bootstrap pool. size() counts it
+					// by design — activeTenantIds() is the set of real tenants.
 					assertThat(meterRegistry.find("holon.tenant.datasource.pools.active").gauge().value())
-							.isEqualTo(0d);
+							.isEqualTo(1d);
 				});
 	}
 
@@ -372,9 +379,12 @@ class TenantDataAutoConfigurationTest {
 						TenantContext.clear();
 					}
 
+					// null comes first: the framework's platform-schema migration runs at startup and
+					// asks the provider for the platform/bootstrap connection (tenantId == null),
+					// before the tenant-bound call below.
 					assertThat(((RecordingDatabasePerTenantProvider)
 							ctx.getBean(TenantDataSourceProvider.class)).requestedTenantIds)
-							.containsExactly("acme");
+							.containsExactly(null, "acme");
 				});
 	}
 
@@ -401,6 +411,68 @@ class TenantDataAutoConfigurationTest {
 					assertThat(meterRegistry.find("hikaricp.connections.active")
 							.tag("pool", "platform-master").gauge())
 							.isNotNull();
+				});
+	}
+
+	// -------------------------------------------------------------------------
+	// PlatformSchemaInitializer (the framework's own platform-schema migrations)
+	// -------------------------------------------------------------------------
+
+	@Test
+	void autoConfig_doesNotRegisterPlatformSchemaInitializer_withoutRegistry() {
+		// No TenantDataSourceProvider -> no registry -> nothing to migrate against.
+		contextRunner.run(ctx ->
+				assertThat(ctx).doesNotHaveBean(PlatformSchemaInitializer.class));
+	}
+
+	@Test
+	void autoConfig_registersPlatformSchemaInitializer_whenRegistryPresentAndFlywayOnClasspath() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.run(ctx -> assertThat(ctx).hasSingleBean(PlatformSchemaInitializer.class));
+	}
+
+	@Test
+	void autoConfig_platformMigration_createsTheFrameworkTablesOnThePlatformConnection() {
+		contextRunner
+				.withUserConfiguration(SharedPlatformDataSourceConfig.class)
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					DataSource platform = SharedPlatformDataSourceConfig.PLATFORM;
+					assertThat(tableExists(platform, "job_locks")).isTrue();
+					assertThat(tableExists(platform, "tenant_job_run")).isTrue();
+					// Its own history, so the framework's versions cannot collide with the
+					// application's own Flyway history.
+					assertThat(tableExists(platform, PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE)).isTrue();
+				});
+	}
+
+	@Test
+	void autoConfig_platformMigrationDisabled_opensNoPoolAndCreatesNothing() {
+		contextRunner
+				.withUserConfiguration(DatabasePerTenantProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.platform-migration.enabled=false")
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					// A switched-off migration must not open the platform pool as a side effect of
+					// the bean existing: the provider is never asked for anything.
+					assertThat(((RecordingDatabasePerTenantProvider)
+							ctx.getBean(TenantDataSourceProvider.class)).requestedTenantIds).isEmpty();
+					assertThat(ctx.getBean(TenantDataSourceRegistry.class).size()).isZero();
+				});
+	}
+
+	@Test
+	void autoConfig_platformMigrationWithNoUsableLocation_failsStartupExplainingTheSwitch() {
+		contextRunner
+				.withUserConfiguration(ProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.platform-migration.locations=")
+				.run(ctx -> {
+					assertThat(ctx).hasFailed();
+					assertThat(rootCause(ctx.getStartupFailure()))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessageContaining("platform-migration.locations is empty")
+							.hasMessageContaining("enabled=false");
 				});
 	}
 
@@ -494,6 +566,38 @@ class TenantDataAutoConfigurationTest {
 		TenantTableRegistry tenantTableRegistry() {
 			return () -> List.of(
 					TenantTableDescriptor.of("crm_account", "tenant_id", "test"));
+		}
+	}
+
+	/**
+	 * A provider that answers every tenant id — including {@code null}, the platform/bootstrap
+	 * connection — with one and the same database, so a test can inspect what the platform-schema
+	 * migration actually created.
+	 */
+	@Configuration
+	static class SharedPlatformDataSourceConfig {
+
+		static final DataSource PLATFORM = new EmbeddedDatabaseBuilder()
+				.setType(EmbeddedDatabaseType.H2)
+				.setName("platform_migration_" + System.nanoTime())
+				.build();
+
+		@Bean
+		TenantDataSourceProvider tenantDataSourceProvider() {
+			return id -> PLATFORM;
+		}
+	}
+
+	/** Whether the given table exists in the PUBLIC schema of the given database. */
+	private static boolean tableExists(DataSource dataSource, String table) {
+		try (Connection connection = dataSource.getConnection();
+				Statement statement = connection.createStatement();
+				ResultSet rows = statement.executeQuery("SELECT count(*) FROM information_schema.tables "
+						+ "WHERE table_schema = 'PUBLIC' AND upper(table_name) = '" + table.toUpperCase() + "'")) {
+			rows.next();
+			return rows.getInt(1) == 1;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Could not inspect the platform schema for table " + table, e);
 		}
 	}
 }

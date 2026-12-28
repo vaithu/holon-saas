@@ -3,6 +3,8 @@ package com.holonplatform.multitenant.security.config;
 import com.holonplatform.multitenant.security.mfa.Totp;
 import com.holonplatform.multitenant.security.session.TenantSessionFixationPolicy;
 import com.holonplatform.multitenant.security.session.TenantSessionPolicy;
+import com.holonplatform.multitenant.config.ConfigurationChecks;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
@@ -43,12 +45,44 @@ import java.time.Duration;
  * }</pre>
  */
 @ConfigurationProperties(prefix = "holon.tenant.identity")
-public class TenantIdentityProperties {
+public class TenantIdentityProperties implements InitializingBean {
 
     private final ApiKey apiKey = new ApiKey();
     private final Session session = new Session();
     private final Mfa mfa = new Mfa();
     private final IdentityProvider identityProvider = new IdentityProvider();
+
+    /**
+     * Fails startup when a bound value cannot work.
+     *
+     * <p>The values that mean "disabled" are left alone on purpose: a zero or negative session
+     * timeout and a {@code max-concurrent-sessions-per-user <= 0} disable those limits, which is
+     * documented. What is checked is what cannot mean anything — a blank API-key header name (no
+     * request could ever carry a key), a TOTP code length or period of zero or less, a negative
+     * drift or backup-code count, a blank issuer, and a null duration where the code dereferences it.
+     */
+    public void validate() {
+        if (apiKey.isEnabled()) {
+            ConfigurationChecks.requireNotBlank(apiKey.getHeaderName(), "holon.tenant.identity.api-key.header-name");
+        }
+        ConfigurationChecks.requireNotNull(session.getIdleTimeout(), "holon.tenant.identity.session.idle-timeout");
+        ConfigurationChecks.requireNotNull(session.getAbsoluteTimeout(), "holon.tenant.identity.session.absolute-timeout");
+        ConfigurationChecks.requireNotNull(session.getTouchInterval(), "holon.tenant.identity.session.touch-interval");
+        ConfigurationChecks.requireNotNull(session.getFixationPolicy(), "holon.tenant.identity.session.fixation-policy");
+        if (mfa.isEnabled()) {
+            ConfigurationChecks.requirePositive(mfa.getDigits(), "holon.tenant.identity.mfa.digits");
+            ConfigurationChecks.requirePositive(mfa.getPeriodSeconds(), "holon.tenant.identity.mfa.period-seconds");
+            ConfigurationChecks.requireNotBlank(mfa.getIssuer(), "holon.tenant.identity.mfa.issuer");
+            ConfigurationChecks.requireNotNull(mfa.getStepUpValidity(), "holon.tenant.identity.mfa.step-up-validity");
+        }
+        ConfigurationChecks.requireNotNegative(mfa.getAllowedDriftSteps(), "holon.tenant.identity.mfa.allowed-drift-steps");
+        ConfigurationChecks.requireNotNegative(mfa.getBackupCodeCount(), "holon.tenant.identity.mfa.backup-code-count");
+    }
+
+    @Override
+    public void afterPropertiesSet() {
+        validate();
+    }
 
     public ApiKey getApiKey() { return apiKey; }
     public Session getSession() { return session; }

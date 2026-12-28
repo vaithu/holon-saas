@@ -1,7 +1,9 @@
 package com.holonplatform.multitenant.admin.lifecycle;
 
+import com.holonplatform.multitenant.config.ConfigurationChecks;
 import com.holonplatform.multitenant.lifecycle.DataDisposition;
 import com.holonplatform.multitenant.lifecycle.ExportFormat;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
@@ -41,7 +43,7 @@ import java.util.Objects;
  * </ul>
  */
 @ConfigurationProperties(prefix = "holon.tenant.lifecycle")
-public class TenantLifecycleProperties {
+public class TenantLifecycleProperties implements InitializingBean {
 
 	/** Default retention window between TERMINATED and data disposition. Default: 30 days. */
 	private Duration defaultRetention = Duration.ofDays(30);
@@ -156,6 +158,31 @@ public class TenantLifecycleProperties {
 
 	public void setReaper(Reaper reaper) {
 		this.reaper = Objects.requireNonNull(reaper, "reaper must not be null");
+	}
+
+	/**
+	 * Fails startup when a bound value cannot work.
+	 *
+	 * <p>A blank export directory makes every export fail at the moment a tenant is terminated —
+	 * the one moment the data cannot be recovered from anywhere else. The reaper's schedule is only
+	 * checked when the reaper is enabled: a deployment that switched it off must not fail an upgrade
+	 * because of a leftover interval in its configuration.
+	 */
+	public void validate() {
+		ConfigurationChecks.requireNotNull(defaultDisposition, "holon.tenant.lifecycle.default-disposition");
+		ConfigurationChecks.requireNotNull(defaultExportFormat, "holon.tenant.lifecycle.default-export-format");
+		ConfigurationChecks.requireNotBlank(exportDirectory, "holon.tenant.lifecycle.export-directory");
+		ConfigurationChecks.requireNotNull(reaper, "holon.tenant.lifecycle.reaper");
+		if (reaper.isEnabled()) {
+			ConfigurationChecks.requirePositive(reaper.getFixedDelayMs(),
+					"holon.tenant.lifecycle.reaper.fixed-delay-ms");
+			ConfigurationChecks.requirePositive(reaper.getLease(), "holon.tenant.lifecycle.reaper.lease");
+		}
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		validate();
 	}
 
 	/**

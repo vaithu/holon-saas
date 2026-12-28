@@ -292,6 +292,20 @@ Every bean backs off when the application declares its own.
 
 ## Known limits
 
+- **The console reads tenant data in platform scope, so it works under the `SHARED` schema
+  strategy only.** Every tenant-bound call — audit, billing, quotas, payment method, refunds,
+  dunning, plan change — enters `SystemPermissionContext.callAsSystem(...)` and the console's own
+  actions run inside `TenantContext.callInPlatformScope(...)`; neither binds a tenant, and the
+  platform services accept a caller-supplied id in platform scope. The tenant-aware DataSource
+  therefore hands out the platform connection. Under `SHARED` that connection reads the same schema
+  the tenant tables live in, which is why the harness and the e2e suite work. Under
+  `SCHEMA_PER_TENANT` (and `DATABASE_PER_TENANT`) it reads the platform schema, where
+  `audit_entries`, `tenant_billing_invoice`, `tenant_quota_usage` and the rest do not exist, so the
+  screens that read tenant data fail when opened; the registry reads and the lifecycle actions,
+  which are platform-side, keep working. This is a real limitation, found by reading the call paths
+  — the console has never been run under `SCHEMA_PER_TENANT`. Fixing it means binding the tenant
+  around each tenant-bound call (`TenantContext.runInTenantScope(tenantId, …)`), which changes how
+  every platform service is called from here and is not done yet.
 - The audit tab shows one bounded page of the newest entries and says so; the export is what contains
   everything. An export is materialised in memory before it is served.
 - On a phone the audit trail is the framework's listing, so its five columns scroll sideways inside

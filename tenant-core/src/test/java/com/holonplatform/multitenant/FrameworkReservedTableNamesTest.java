@@ -20,6 +20,8 @@ class FrameworkReservedTableNamesTest {
 				.containsAll(FrameworkReservedTableNames.IDENTITY_TABLES)
 				.containsAll(FrameworkReservedTableNames.LIFECYCLE_TABLES)
 				.containsAll(FrameworkReservedTableNames.BILLING_TABLES)
+				.containsAll(FrameworkReservedTableNames.CHECKOUT_TABLES)
+				.containsAll(FrameworkReservedTableNames.REFUND_TABLES)
 				.containsAll(FrameworkReservedTableNames.OPERATIONS_TABLES)
 				.containsAll(FrameworkReservedTableNames.AUDIT_TABLES)
 				.hasSize(FrameworkReservedTableNames.BASELINE.size()
@@ -27,6 +29,8 @@ class FrameworkReservedTableNamesTest {
 						+ FrameworkReservedTableNames.IDENTITY_TABLES.size()
 						+ FrameworkReservedTableNames.LIFECYCLE_TABLES.size()
 						+ FrameworkReservedTableNames.BILLING_TABLES.size()
+						+ FrameworkReservedTableNames.CHECKOUT_TABLES.size()
+						+ FrameworkReservedTableNames.REFUND_TABLES.size()
 						+ FrameworkReservedTableNames.OPERATIONS_TABLES.size()
 						+ FrameworkReservedTableNames.AUDIT_TABLES.size());
 	}
