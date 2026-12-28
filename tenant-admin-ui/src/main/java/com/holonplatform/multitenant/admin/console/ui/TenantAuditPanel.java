@@ -7,6 +7,7 @@ import com.holonplatform.multitenant.TenantDetails;
 import com.holonplatform.multitenant.admin.console.AuditEntrySummary;
 import com.holonplatform.multitenant.admin.console.AuditVerificationSummary;
 import com.holonplatform.multitenant.admin.console.TenantConsoleService;
+import com.holonplatform.vaadin.flow.components.CssClasses;
 import com.holonplatform.vaadin.flow.components.SingleSelect;
 import com.holonplatform.vaadin.flow.components.support.ColSpan;
 import com.holonplatform.vaadin.flow.components.support.ViewMode;
@@ -145,7 +146,7 @@ final class TenantAuditPanel {
 
 	/** The two controls side by side on a desktop and stacked on a phone. */
 	private static Component filters(ChipGroup severities, SingleSelect<String> actions) {
-		return Components.row().styleName("items-end")
+		return Components.row().styleName(CssClasses.CLASS_ITEMS_END)
 				.add(Components.column().span(ColSpan.COL_12).at(ViewMode.DESKTOP, ColSpan.COL_8)
 								.add(severities),
 						Components.column().span(ColSpan.COL_12).at(ViewMode.DESKTOP, ColSpan.COL_4)

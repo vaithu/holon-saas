@@ -3,6 +3,7 @@ package com.holonplatform.multitenant.admin.console.ui;
 import com.holonplatform.multitenant.admin.console.TenantConsoleProperties;
 import com.holonplatform.multitenant.admin.console.TenantConsoleSignInService;
 import com.holonplatform.multitenant.admin.console.internal.ConsoleRoutes;
+import com.holonplatform.vaadin.flow.components.CssClasses;
 import com.iyensoft.vaadin.flow.components.Components;
 import com.iyensoft.vaadin.flow.components.SignInPage;
 import com.vaadin.flow.component.UI;
@@ -37,7 +38,7 @@ public final class TenantConsoleSignInView extends Div {
 				.forgotPassword(false)
 				.keepLoggedIn(false)
 				.branding(false)
-				.styleName("iyen-signin--boxed")
+				.styleName(CssClasses.CLASS_IYEN_SIGNIN_BOXED)
 				.build();
 
 		// The form's identifier field is an email field, so an operator account is identified by an

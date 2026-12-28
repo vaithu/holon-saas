@@ -254,9 +254,10 @@ test.describe('tenants desktop', () => {
   test('termination cannot be confirmed until the reason and the tenant id are given', async ({ page }) => {
     await open(page, '/tenants/stark');
     await expect(page.getByText('Stark Industries').first()).toBeVisible({ timeout: 60_000 });
-    // The secondary actions live behind the header's overflow item ("···"); the menu bar also
-    // renders a collapse button that stays at zero size until items overflow.
-    await page.locator('vaadin-menu-bar-item[aria-label="More actions"]:visible').first().click();
+    // The secondary actions live behind the header's overflow button ("···"), which the framework
+    // renders inside the detail header and which opens a context menu. It is located by the header it
+    // belongs to, because the master list's rows carry a trigger with the same label.
+    await page.locator('.entity-detail__header [aria-label="More actions"]:visible').first().click();
     await page.getByRole('menuitem', { name: /Terminate/ }).first().click();
 
     const dialog = page.getByRole('alertdialog');

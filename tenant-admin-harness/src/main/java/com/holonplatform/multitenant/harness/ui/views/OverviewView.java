@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.harness.ui.views;
 
 import com.holonplatform.multitenant.harness.ui.HarnessLayout;
+import com.holonplatform.vaadin.flow.components.CssClasses;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.H1;
 import com.vaadin.flow.component.html.Paragraph;
@@ -19,7 +20,7 @@ import com.vaadin.flow.router.Route;
 public final class OverviewView extends Div {
 
 	public OverviewView() {
-		addClassName("app-view");
+		addClassName(CssClasses.CLASS_APP_VIEW);
 		add(new H1("Tenant console"), new Paragraph("Harness shell is up. Console screens land here."));
 	}
 }
