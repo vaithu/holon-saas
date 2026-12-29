@@ -36,6 +36,7 @@ import org.springframework.core.env.Environment;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Spring Boot auto-configuration for the multi-tenant data layer.
@@ -341,6 +342,25 @@ public class TenantDataAutoConfiguration {
 		TenantSchemaInitializer initializer = new TenantSchemaInitializer(
 				registry, schemaNameResolver);
 		initializer.setMigrationLocations(properties.getMigrationLocations());
+		if (properties.isOperatorTablesInPlatform()) {
+			// Said out loud, because the failure it warns about is a "table not found" at the first
+			// tenant-bound billing or audit call rather than at startup: the data has already moved
+			// by then.
+			log.warn("holon.tenant.data.operator-tables-in-platform is enabled, so audit, billing and "
+					+ "quota tables live in the '{}' schema and are dropped from every tenant schema. The "
+					+ "modules that own them still address these tables without a schema, so a tenant-bound "
+					+ "call into audit, billing or quota will not find them until those modules address "
+					+ "'{}.<table>'. Platform-scope calls, such as the operator console, read the platform "
+					+ "schema and are unaffected.", properties.getPlatformSchema(), properties.getPlatformSchema());
+			// The move script runs after the tenant's own scripts (V1.10) and needs the platform
+			// schema name; both are only added when the operator tables actually live there.
+			initializer.setMigrationLocations(withLocation(properties.getMigrationLocations(),
+					TenantSchemaInitializer.OPERATOR_TABLES_MOVE_LOCATION));
+			// Quoted per dialect: the move script prefixes it to a table name, and an unquoted
+			// reference would fold to a different case than the schema Flyway created.
+			initializer.setPlaceholders(Map.of(TenantSchemaInitializer.PLATFORM_SCHEMA_PLACEHOLDER,
+					properties.getDialect().quoteSchemaName(properties.getPlatformSchema())));
+		}
 		initializer.setEventPublisher(eventPublisher);
 		initializer.setDialect(properties.getDialect());
 		initializer.setAutoCreateSchema(properties.isAutoCreateSchema());
@@ -400,6 +420,10 @@ public class TenantDataAutoConfiguration {
 			log.warn("Ignoring {} blank entry/entries in holon.tenant.data.platform-migration.locations",
 					Integer.valueOf((configured == null ? 0 : configured.length) - locations.length));
 		}
+		if (properties.isOperatorTablesInPlatform()) {
+			locations = Arrays.copyOf(locations, locations.length + 1);
+			locations[locations.length - 1] = PlatformSchemaInitializer.OPERATOR_TABLES_LOCATION;
+		}
 		if (locations.length > 0) {
 			initializer.setMigrationLocations(locations);
 		} else if (platform.isEnabled()) {
@@ -442,6 +466,17 @@ public class TenantDataAutoConfiguration {
 				+ "Flyway run applies them a second time into its own history, where their versions can "
 				+ "collide with the application's own platform scripts. Remove that location from "
 				+ "spring.flyway.locations.", PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE);
+	}
+
+	/**
+	 * The configured locations plus one more, in that order. Used to add a framework location to
+	 * a deployment's own list without mutating the properties object.
+	 */
+	private static String[] withLocation(String[] configured, String extra) {
+		String[] base = configured == null ? new String[0] : configured;
+		String[] all = Arrays.copyOf(base, base.length + 1);
+		all[base.length] = extra;
+		return all;
 	}
 
 	// -------------------------------------------------------------------------

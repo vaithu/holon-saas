@@ -69,6 +69,18 @@ public class TenantDataProperties implements InitializingBean {
 	 */
 	private String platformSchema;
 
+	/**
+	 * Whether the operator tables (audit, billing, quota) live in the platform schema instead of
+	 * in every tenant schema. Default: {@code false} (they stay per tenant, as they always have).
+	 *
+	 * <p>Requires {@link #platformSchema}. When true, the framework creates those tables in the
+	 * platform schema at startup and every tenant migration moves that schema's existing rows
+	 * there and drops the tables. Turning it on for an existing deployment is therefore a data
+	 * move that only completes once <em>every</em> tenant has been migrated; until then a tenant
+	 * that has not been migrated still has its operator rows in its own schema.
+	 */
+	private boolean operatorTablesInPlatform;
+
 	/** Maximum number of simultaneously cached per-tenant HikariCP pools. Default: 200. */
 	private int maxPools = 200;
 
@@ -201,6 +213,9 @@ public class TenantDataProperties implements InitializingBean {
 	public String getPlatformSchema() { return platformSchema; }
 	public void setPlatformSchema(String platformSchema) { this.platformSchema = platformSchema; }
 
+	public boolean isOperatorTablesInPlatform() { return operatorTablesInPlatform; }
+	public void setOperatorTablesInPlatform(boolean operatorTablesInPlatform) { this.operatorTablesInPlatform = operatorTablesInPlatform; }
+
 	public int getMaxPools() { return maxPools; }
 	public void setMaxPools(int maxPools) { this.maxPools = maxPools; }
 
@@ -263,6 +278,13 @@ public class TenantDataProperties implements InitializingBean {
 						+ e.getMessage(), e);
 			}
 		}
+		// The move script addresses the platform tables as ${platformSchema}; without a name there
+		// is nothing to move them into, and Flyway would fail on an unresolved placeholder at the
+		// first tenant migration instead of here, with a message that names neither property.
+		ConfigurationChecks.require(!operatorTablesInPlatform || (platformSchema != null && !platformSchema.isBlank()),
+				"holon.tenant.data.operator-tables-in-platform",
+				"requires holon.tenant.data.platform-schema, because the tenant migration addresses the platform tables by that name",
+				platformSchema);
 		ConfigurationChecks.requireNotBlank(platformMigration.getHistoryTable(),
 				"holon.tenant.data.platform-migration.history-table");
 		ConfigurationChecks.requireNotBlank(platformMigration.getBaselineVersion(),

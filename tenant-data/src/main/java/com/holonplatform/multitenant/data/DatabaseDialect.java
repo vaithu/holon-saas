@@ -102,6 +102,26 @@ public enum DatabaseDialect {
 	}
 
 	/**
+	 * The schema name quoted per this dialect's identifier convention, ready to be prefixed to a
+	 * table name in SQL text ({@code "platform".audit_entries}, {@code [platform].audit_entries}).
+	 *
+	 * <p>Quoting is not optional here. A schema created by Flyway keeps the exact case it was
+	 * given, and the connection-init SQL this dialect builds quotes it the same way; an
+	 * <em>unquoted</em> reference folds to a different case on most engines (upper case on H2 and
+	 * Oracle, lower case on PostgreSQL) and then names a schema that does not exist.
+	 *
+	 * @param schemaName unquoted schema name; must not be null
+	 * @return the quoted identifier
+	 */
+	public String quoteSchemaName(String schemaName) {
+		String safe = requireSafeSchemaName(schemaName);
+		return switch (this) {
+			case SQLSERVER -> "[" + safe + "]";
+			default -> "\"" + safe + "\"";
+		};
+	}
+
+	/**
 	 * Returns the SQL to create the given schema if it does not already exist, or
 	 * {@link Optional#empty()} if this dialect has no simple DDL equivalent (see
 	 * {@link #ORACLE}).

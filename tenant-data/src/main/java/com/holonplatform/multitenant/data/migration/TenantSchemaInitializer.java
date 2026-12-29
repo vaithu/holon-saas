@@ -18,6 +18,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -95,6 +96,19 @@ public class TenantSchemaInitializer {
 	/** Flyway SQL migration locations. */
 	private String[] migrationLocations = {"classpath:db/tenant-migration"};
 
+	/** Flyway placeholders; empty by default. See {@link #setPlaceholders(Map)}. */
+	private Map<String, String> placeholders = Map.of();
+
+	/**
+	 * The classpath location of the script that moves a tenant schema's operator tables into the
+	 * platform schema. Added to the tenant locations only when
+	 * {@code holon.tenant.data.operator-tables-in-platform} is true.
+	 */
+	public static final String OPERATOR_TABLES_MOVE_LOCATION = "classpath:db/tenant-operator-move";
+
+	/** Placeholder the move script uses for the platform schema name. */
+	public static final String PLATFORM_SCHEMA_PLACEHOLDER = "platformSchema";
+
 	/** Whether to call {@code baselineOnMigrate} for pre-existing schemas. */
 	private boolean baselineOnMigrate = true;
 
@@ -169,6 +183,17 @@ public class TenantSchemaInitializer {
 			throw new IllegalArgumentException("At least one migration location is required");
 		}
 		this.migrationLocations = locations;
+	}
+
+	/**
+	 * Sets the Flyway placeholders for the tenant migrations. The framework uses
+	 * {@link #PLATFORM_SCHEMA_PLACEHOLDER} for the operator-table move script; an application may
+	 * add its own.
+	 *
+	 * @param placeholders the placeholders; {@code null} clears them
+	 */
+	public void setPlaceholders(Map<String, String> placeholders) {
+		this.placeholders = placeholders == null ? Map.of() : Map.copyOf(placeholders);
 	}
 
 	/** Controls {@code baselineOnMigrate}. Default: {@code true}. */
@@ -332,6 +357,9 @@ public class TenantSchemaInitializer {
 					.baselineVersion("0");
 			if (!databasePerTenant) {
 				flywayConfiguration.schemas(schema);
+			}
+			if (!placeholders.isEmpty()) {
+				flywayConfiguration.placeholders(placeholders);
 			}
 			Flyway flyway = flywayConfiguration.load();
 
