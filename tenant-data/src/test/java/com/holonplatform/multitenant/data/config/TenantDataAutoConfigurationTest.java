@@ -14,6 +14,7 @@ import com.holonplatform.multitenant.data.internal.TenantPoolRegistryHealthIndic
 import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourceProvider;
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
 import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
+import com.holonplatform.multitenant.data.migration.SharedSchemaInitializer;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
 import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
@@ -472,6 +473,87 @@ class TenantDataAutoConfigurationTest {
 					assertThat(rootCause(ctx.getStartupFailure()))
 							.isInstanceOf(IllegalStateException.class)
 							.hasMessageContaining("platform-migration.locations is empty")
+							.hasMessageContaining("enabled=false");
+				});
+	}
+
+	// -------------------------------------------------------------------------
+	// SharedSchemaInitializer (the tenant-schema migrations, applied to the one shared schema)
+	// -------------------------------------------------------------------------
+
+	/** The stand-in location the tenant-data tests can see; the real scripts ship in tenant-onboarding. */
+	private static final String SHARED_TEST_LOCATION = "classpath:db/shared-migration-test";
+
+	@Test
+	void autoConfig_doesNotRegisterSharedSchemaInitializer_withoutRegistry() {
+		// No TenantDataSourceProvider -> no registry -> nothing to migrate against.
+		contextRunner.withPropertyValues("holon.tenant.data.schema-strategy=SHARED")
+				.run(ctx -> assertThat(ctx).doesNotHaveBean(SharedSchemaInitializer.class));
+	}
+
+	@Test
+	void autoConfig_doesNotRegisterSharedSchemaInitializer_underThePerTenantStrategies() {
+		// Default (SCHEMA_PER_TENANT) and DATABASE_PER_TENANT: each tenant owns its own schema or
+		// database and TenantSchemaInitializer provisions it, so there is no shared schema to migrate.
+		contextRunner.withUserConfiguration(ProviderConfig.class)
+				.run(ctx -> assertThat(ctx).doesNotHaveBean(SharedSchemaInitializer.class));
+
+		contextRunner.withUserConfiguration(DatabasePerTenantProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=DATABASE_PER_TENANT")
+				.run(ctx -> assertThat(ctx).doesNotHaveBean(SharedSchemaInitializer.class));
+	}
+
+	@Test
+	void autoConfig_registersSharedSchemaInitializer_underSharedStrategy() {
+		contextRunner.withUserConfiguration(ProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=SHARED")
+				.run(ctx -> assertThat(ctx).hasSingleBean(SharedSchemaInitializer.class));
+	}
+
+	@Test
+	void autoConfig_sharedMigration_createsTheTenantTablesInTheSharedSchema() {
+		contextRunner.withUserConfiguration(SharedPlatformDataSourceConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=SHARED",
+						"holon.tenant.data.shared-migration.locations=" + SHARED_TEST_LOCATION)
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					DataSource shared = SharedPlatformDataSourceConfig.PLATFORM;
+					assertThat(tableExists(shared, "shared_test_table")).isTrue();
+					// Its own history, so the shipped tenant versions never land in an application's own
+					// Flyway history, where they would collide with its numbering.
+					assertThat(tableExists(shared, SharedSchemaInitializer.DEFAULT_HISTORY_TABLE)).isTrue();
+					assertThat(tableExists(shared, "flyway_schema_history")).isFalse();
+				});
+	}
+
+	@Test
+	void autoConfig_sharedMigrationDisabled_opensNoPoolAndCreatesNothing() {
+		contextRunner.withUserConfiguration(DatabasePerTenantProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=SHARED",
+						// The platform run would open the platform pool on its own; switched off here so the
+						// assertion below is about the shared run only.
+						"holon.tenant.data.platform-migration.enabled=false",
+						"holon.tenant.data.shared-migration.enabled=false")
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					// A switched-off migration must not open the platform pool as a side effect of the
+					// bean existing: the provider is never asked for anything.
+					assertThat(((RecordingDatabasePerTenantProvider)
+							ctx.getBean(TenantDataSourceProvider.class)).requestedTenantIds).isEmpty();
+					assertThat(ctx.getBean(TenantDataSourceRegistry.class).size()).isZero();
+				});
+	}
+
+	@Test
+	void autoConfig_sharedMigrationWithNoUsableLocation_failsStartupExplainingTheSwitch() {
+		contextRunner.withUserConfiguration(ProviderConfig.class)
+				.withPropertyValues("holon.tenant.data.schema-strategy=SHARED",
+						"holon.tenant.data.shared-migration.locations=")
+				.run(ctx -> {
+					assertThat(ctx).hasFailed();
+					assertThat(rootCause(ctx.getStartupFailure()))
+							.isInstanceOf(IllegalStateException.class)
+							.hasMessageContaining("shared-schema migration has no usable location")
 							.hasMessageContaining("enabled=false");
 				});
 	}

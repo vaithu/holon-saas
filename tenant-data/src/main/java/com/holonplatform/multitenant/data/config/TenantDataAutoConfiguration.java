@@ -10,6 +10,7 @@ import com.holonplatform.multitenant.data.datasource.SchemaPerTenantDataSourcePr
 import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
 import com.holonplatform.multitenant.data.lifecycle.SqlTenantTableDataAccess;
 import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
+import com.holonplatform.multitenant.data.migration.SharedSchemaInitializer;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
 import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
 import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
@@ -58,6 +59,11 @@ import java.util.List;
  *       migrations ({@code job_locks}, {@code tenant_job_run}), applied to the platform connection
  *       in their own Flyway history. Same conditions as the tenant initializer; switched off with
  *       {@code holon.tenant.data.platform-migration.enabled=false}.</li>
+ *   <li><strong>{@link SharedSchemaInitializer}</strong> — the framework's tenant-schema
+ *       migrations applied to the one shared schema, registered <em>only</em> under
+ *       {@link TenantSchemaStrategy#SHARED}, where every tenant's rows live and where the
+ *       operator console reads them from in platform scope. Own Flyway history; switched off with
+ *       {@code holon.tenant.data.shared-migration.enabled=false}.</li>
  * </ul>
  *
  * <h2>What each strategy actually gets</h2>
@@ -68,7 +74,10 @@ import java.util.List;
  *   <li><strong>{@link TenantSchemaStrategy#SHARED}</strong> — the router always requests the
  *       platform/shared connection ({@code getDataSource(null)}), so one shared DataSource is
  *       used. The framework adds <strong>no</strong> {@code tenant_id} discriminator, query
- *       predicate, filter or interceptor: isolation is entirely the application's job.</li>
+ *       predicate, filter or interceptor: isolation is entirely the application's job. It does
+ *       apply its tenant-schema migrations to that shared schema once at startup
+ *       ({@link SharedSchemaInitializer}), because under {@code SHARED} those tables have to
+ *       exist there — creating them adds no isolation whatsoever.</li>
  *   <li><strong>{@link TenantSchemaStrategy#DATABASE_PER_TENANT}</strong> — <strong>not</strong>
  *       covered by the default provider, which describes a single database and cannot express
  *       per-tenant database connections. The application must declare its own
@@ -384,7 +393,9 @@ public class TenantDataAutoConfiguration {
 			Environment environment) {
 
 		TenantDataProperties.PlatformMigration platform = properties.getPlatformMigration();
-		warnWhenApplicationAlsoMigratesThePlatformLocation(environment);
+		warnWhenApplicationFlywayAlsoLists(environment, "db/platform-migration",
+				"PlatformSchemaInitializer, history table '" + PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE
+						+ "'");
 
 		// Resolved when the initializer migrates, not here: with the migration switched off this
 		// bean must not open the platform pool as a side effect of being created.
@@ -431,16 +442,83 @@ public class TenantDataAutoConfiguration {
 	 * bean here would force its creation while this auto-configuration is still being processed.
 	 * A warning, not a failure — an application that already does this keeps working.
 	 */
-	private static void warnWhenApplicationAlsoMigratesThePlatformLocation(Environment environment) {
+	private static void warnWhenApplicationFlywayAlsoLists(Environment environment, String location,
+			String appliedBy) {
 		String locations = environment.getProperty("spring.flyway.locations");
-		if (locations == null || !locations.contains("db/platform-migration")) {
+		if (locations == null || !locations.contains(location)) {
 			return;
 		}
-		log.warn("spring.flyway.locations contains db/platform-migration, but the framework applies those "
-				+ "scripts itself (PlatformSchemaInitializer, history table '{}'). The application's own "
-				+ "Flyway run applies them a second time into its own history, where their versions can "
-				+ "collide with the application's own platform scripts. Remove that location from "
-				+ "spring.flyway.locations.", PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE);
+		log.warn("spring.flyway.locations contains {}, but the framework applies those scripts itself ({}). "
+				+ "The application's own Flyway run applies them a second time into its own history, where "
+				+ "their versions can collide with the application's own scripts. Remove that location from "
+				+ "spring.flyway.locations.", location, appliedBy);
+	}
+
+	// -------------------------------------------------------------------------
+	// SharedSchemaInitializer — the tenant-schema migrations, applied to the one shared schema
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Applies the framework's tenant-schema migrations to the shared schema under
+	 * {@link TenantSchemaStrategy#SHARED}, where every tenant's rows live and where the operator
+	 * console reads them from in platform scope.
+	 *
+	 * <p>Registered only for {@code SHARED}: under the other two strategies each tenant owns its own
+	 * schema or database and {@link TenantSchemaInitializer} provisions it. An application that keeps
+	 * the framework's tenant tables somewhere else switches this off with
+	 * {@code holon.tenant.data.shared-migration.enabled=false}.
+	 *
+	 * <p>Creating these tables adds no isolation: the framework still injects no {@code tenant_id}
+	 * predicate under {@code SHARED}, so every query an application writes must scope itself to the
+	 * current tenant.
+	 */
+	@Bean
+	@ConditionalOnClass(Flyway.class)
+	@ConditionalOnBean(TenantDataSourceRegistry.class)
+	@ConditionalOnMissingBean(SharedSchemaInitializer.class)
+	@ConditionalOnProperty(name = "holon.tenant.data.schema-strategy", havingValue = "SHARED")
+	public SharedSchemaInitializer sharedSchemaInitializer(
+			TenantDataSourceRegistry registry,
+			TenantDataProperties properties,
+			Environment environment) {
+
+		TenantDataProperties.SharedMigration shared = properties.getSharedMigration();
+		warnWhenApplicationFlywayAlsoLists(environment, "db/tenant-migration",
+				"SharedSchemaInitializer under the SHARED strategy, history table '"
+						+ SharedSchemaInitializer.DEFAULT_HISTORY_TABLE + "'");
+
+		// Resolved when the initializer migrates, not here: with the migration switched off this
+		// bean must not open the platform pool as a side effect of being created.
+		SharedSchemaInitializer initializer = new SharedSchemaInitializer(() -> registry.getDataSource(null));
+
+		// An unset location means "the same scripts the per-tenant run uses", so a deployment that
+		// relocated them gets them here too.
+		String[] configured = shared.getLocations() != null ? shared.getLocations()
+				: properties.getMigrationLocations();
+		String[] locations = configured == null ? new String[0]
+				: Arrays.stream(configured).filter(location -> location != null && !location.isBlank())
+						.toArray(String[]::new);
+		if (locations.length != (configured == null ? 0 : configured.length)) {
+			log.warn("Ignoring {} blank entry/entries in the shared-schema migration locations",
+					Integer.valueOf((configured == null ? 0 : configured.length) - locations.length));
+		}
+		if (locations.length > 0) {
+			initializer.setMigrationLocations(locations);
+		} else if (shared.isEnabled()) {
+			// Fail closed with the reason, rather than start with the framework's tenant tables missing
+			// from the shared schema and let the first audit or invoice read discover it.
+			throw new IllegalStateException(
+					"The shared-schema migration has no usable location (holon.tenant.data.shared-migration.locations "
+							+ "and holon.tenant.data.migration-locations are both empty), so the framework's tenant "
+							+ "tables cannot be created in the shared schema. Restore classpath:db/tenant-migration, or "
+							+ "set holon.tenant.data.shared-migration.enabled=false when the application owns those tables.");
+		}
+
+		initializer.setHistoryTable(shared.getHistoryTable());
+		initializer.setBaselineOnMigrate(shared.isBaselineOnMigrate());
+		initializer.setBaselineVersion(shared.getBaselineVersion());
+		initializer.setEnabled(shared.isEnabled());
+		return initializer;
 	}
 
 	// -------------------------------------------------------------------------

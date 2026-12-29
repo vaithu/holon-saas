@@ -4,6 +4,7 @@ import com.holonplatform.multitenant.config.ConfigurationChecks;
 import com.holonplatform.multitenant.data.DatabaseDialect;
 import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
+import com.holonplatform.multitenant.data.migration.SharedSchemaInitializer;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -114,6 +115,18 @@ public class TenantDataProperties implements InitializingBean {
 	private final PlatformMigration platformMigration = new PlatformMigration();
 
 	/**
+	 * The framework's tenant-schema migrations applied to the one shared schema, for deployments
+	 * that run under {@link TenantSchemaStrategy#SHARED}. There the tenant tables must exist in the
+	 * platform schema - that is where every tenant's rows live, and where the operator console reads
+	 * them from - so the framework creates them itself at startup.
+	 *
+	 * <p>Bound from {@code holon.tenant.data.shared-migration.*}. Only used when the strategy is
+	 * {@code SHARED}; under the other two strategies each tenant owns its own schema or database and
+	 * {@link com.holonplatform.multitenant.data.migration.TenantSchemaInitializer} provisions it.
+	 */
+	private final SharedMigration sharedMigration = new SharedMigration();
+
+	/**
 	 * Settings for the framework's own platform-schema migrations.
 	 *
 	 * <p>Bound from {@code holon.tenant.data.platform-migration.*}. The defaults are what a
@@ -149,6 +162,58 @@ public class TenantDataProperties implements InitializingBean {
 		private boolean baselineOnMigrate = true;
 
 		/** Version an existing platform schema is baselined at. Default: {@code "0"}. */
+		private String baselineVersion = "0";
+
+		public boolean isEnabled() { return enabled; }
+		public void setEnabled(boolean enabled) { this.enabled = enabled; }
+
+		public String[] getLocations() { return locations; }
+		public void setLocations(String[] locations) { this.locations = locations; }
+
+		public String getHistoryTable() { return historyTable; }
+		public void setHistoryTable(String historyTable) { this.historyTable = historyTable; }
+
+		public boolean isBaselineOnMigrate() { return baselineOnMigrate; }
+		public void setBaselineOnMigrate(boolean baselineOnMigrate) { this.baselineOnMigrate = baselineOnMigrate; }
+
+		public String getBaselineVersion() { return baselineVersion; }
+		public void setBaselineVersion(String baselineVersion) { this.baselineVersion = baselineVersion; }
+	}
+
+	/**
+	 * Settings for the framework's tenant-schema migrations applied to the shared schema.
+	 *
+	 * <p>An application that keeps the framework's tenant tables somewhere else - its own Flyway
+	 * schema, a database the platform connection does not reach - switches this off with
+	 * {@code enabled=false} and owns those tables itself. Creating them adds no isolation: under
+	 * {@code SHARED} every query the application writes must still scope itself to the current
+	 * tenant.
+	 */
+	public static class SharedMigration {
+
+		/** Whether the framework applies its tenant-schema migrations to the shared schema. Default: {@code true}. */
+		private boolean enabled = true;
+
+		/**
+		 * Locations the shared-schema run reads. {@code null} (the default) means
+		 * {@code holon.tenant.data.migration-locations}, so a deployment that relocated the tenant
+		 * scripts gets the same scripts here.
+		 */
+		private String[] locations;
+
+		/**
+		 * Flyway history table the shared-schema run keeps, so the shipped versions never land in an
+		 * application's own history. Default: {@code tenant_shared_schema_history}.
+		 */
+		private String historyTable = SharedSchemaInitializer.DEFAULT_HISTORY_TABLE;
+
+		/**
+		 * Whether a shared schema that already holds the framework's tables is baselined instead of
+		 * failing. Default: {@code true}.
+		 */
+		private boolean baselineOnMigrate = true;
+
+		/** Version an existing shared schema is baselined at. Default: {@code "0"}. */
 		private String baselineVersion = "0";
 
 		public boolean isEnabled() { return enabled; }
@@ -212,6 +277,8 @@ public class TenantDataProperties implements InitializingBean {
 
 	public PlatformMigration getPlatformMigration() { return platformMigration; }
 
+	public SharedMigration getSharedMigration() { return sharedMigration; }
+
 	/**
 	 * Fails startup when a bound value cannot work.
 	 *
@@ -222,6 +289,10 @@ public class TenantDataProperties implements InitializingBean {
 	 *
 	 * <p>The two pool timeouts are checked for "not negative" rather than "positive" because zero
 	 * is meaningful to HikariCP: no idle timeout, and no maximum lifetime.
+	 *
+	 * <p>The shared-migration names are checked only under {@code SHARED} with the run switched on:
+	 * under any other strategy, or with {@code enabled=false}, nothing reads them, so a deployment is
+	 * never failed over a value it does not use.
 	 */
 	public void validate() {
 		ConfigurationChecks.requireNotNull(schemaStrategy, "holon.tenant.data.schema-strategy");
@@ -238,6 +309,30 @@ public class TenantDataProperties implements InitializingBean {
 				"holon.tenant.data.platform-migration.history-table");
 		ConfigurationChecks.requireNotBlank(platformMigration.getBaselineVersion(),
 				"holon.tenant.data.platform-migration.baseline-version");
+
+		// The shared-schema run exists only under SHARED, and only while it is switched on: outside
+		// those two cases nothing reads these names, and rejecting them would fail a deployment over a
+		// value it never uses.
+		if (schemaStrategy == TenantSchemaStrategy.SHARED && sharedMigration.isEnabled()) {
+			ConfigurationChecks.requireNotBlank(sharedMigration.getHistoryTable(),
+					"holon.tenant.data.shared-migration.history-table");
+			ConfigurationChecks.requireNotBlank(sharedMigration.getBaselineVersion(),
+					"holon.tenant.data.shared-migration.baseline-version");
+			// Under SHARED both framework runs target the same schema, and the shipped platform and
+			// tenant scripts both start at V1: one history table holding both makes Flyway refuse to
+			// start ("Found more than one migration with version 1") - the collision the separate
+			// histories exist to prevent.
+			ConfigurationChecks.require(
+					!sharedMigration.getHistoryTable().equalsIgnoreCase(platformMigration.getHistoryTable()),
+					"holon.tenant.data.shared-migration.history-table",
+					"must differ from holon.tenant.data.platform-migration.history-table",
+					sharedMigration.getHistoryTable());
+			ConfigurationChecks.require(
+					!"flyway_schema_history".equalsIgnoreCase(sharedMigration.getHistoryTable()),
+					"holon.tenant.data.shared-migration.history-table",
+					"must not be Flyway's own default table, because the application's own history would then hold the framework's versions and collide with its own numbering",
+					sharedMigration.getHistoryTable());
+		}
 	}
 
 	@Override

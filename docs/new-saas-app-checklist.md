@@ -391,9 +391,20 @@ still receives the scripts.
 - [ ] **A multi-instance deployment needs `holon.tenant.job-lock.type=JDBC`** (or `REDIS` with
   `tenant-cache-redis`). The default is `NOOP`, which logs a warning and excludes nothing: two
   instances will run every scheduled job. The JDBC lock needs the platform `job_locks` table above.
-- [ ] **Under the `SHARED` schema strategy the tenant-schema scripts run against the platform schema
-  too** — add `classpath:db/tenant-migration` to your own Flyway locations. The framework's
-  `TenantSchemaInitializer` provisions nothing under `SHARED`, so nothing else creates those tables.
+- [ ] **Under the `SHARED` schema strategy the framework creates the tenant tables in the shared
+  schema itself.** `SharedSchemaInitializer` (`tenant-data`) applies `classpath:db/tenant-migration`
+  to the platform/shared connection at startup, in its own Flyway history table
+  (`tenant_shared_schema_history`). `TenantSchemaInitializer` provisions nothing under `SHARED`, and
+  until this existed an application had to point its own Flyway at those scripts — a console dropped
+  into a shared-schema deployment otherwise failed at the first audit or invoice read with "table
+  not found". Do **not** add `classpath:db/tenant-migration` to your own `spring.flyway.locations`;
+  an application that already does gets the scripts applied twice (harmlessly — they are idempotent)
+  and a warning. The scripts ship in `tenant-onboarding`: without it on the classpath the framework
+  logs a warning and creates nothing. An application that keeps those tables somewhere else switches
+  the run off with `holon.tenant.data.shared-migration.enabled=false` and owns them.
+- [ ] **Under `SHARED`, creating the tables adds no isolation.** The framework still injects no
+  `tenant_id` predicate, filter or interceptor: every query your application writes must scope
+  itself to the current tenant, exactly as before.
 
 ---
 

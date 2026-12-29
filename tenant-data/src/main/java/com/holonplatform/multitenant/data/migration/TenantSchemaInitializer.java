@@ -61,7 +61,9 @@ import java.util.function.Supplier;
  * <p>Under {@link TenantSchemaStrategy#SHARED} {@link #migrate(String)} provisions nothing at all:
  * no schema, no per-tenant pool, no Flyway run. Creating a per-tenant schema there would produce
  * tables the shared connection never reads and that nothing drops at offboarding, so the tenant
- * would keep unreachable, unerased data.
+ * would keep unreachable, unerased data. The framework's tenant tables are instead created once, in
+ * the shared schema, by {@link SharedSchemaInitializer} at startup — this initializer must not
+ * apply them a second time.
  *
  * <h2>Migration SQL location</h2>
  * <p>Default: {@code classpath:db/tenant-migration}. Override via
@@ -289,9 +291,11 @@ public class TenantSchemaInitializer {
 			if (sharedWarningLogged.compareAndSet(false, true)) {
 				log.warn("Strategy is SHARED — no tenant schema was created and no tenant migration was "
 						+ "run for tenant '{}'. Tenants share one schema, so the framework's tenant tables "
-						+ "are not provisioned per tenant; an application that uses them under SHARED must "
-						+ "migrate them into the shared schema itself and scope every query by tenant_id "
-						+ "(the framework adds no discriminator).", tenantId);
+						+ "are not provisioned per tenant: SharedSchemaInitializer creates them once in the "
+						+ "shared schema at startup (unless that is switched off with "
+						+ "holon.tenant.data.shared-migration.enabled=false, in which case the application "
+						+ "owns them). Isolation stays the application's job: scope every query by tenant_id, "
+						+ "the framework adds no discriminator.", tenantId);
 			} else {
 				log.debug("Strategy is SHARED — skipping tenant migration for '{}'", tenantId);
 			}
