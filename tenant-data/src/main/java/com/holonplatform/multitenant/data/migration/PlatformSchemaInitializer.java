@@ -7,6 +7,7 @@ import java.util.function.Supplier;
 import javax.sql.DataSource;
 
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.flywaydb.core.api.output.MigrateResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,6 +70,12 @@ public class PlatformSchemaInitializer implements InitializingBean {
 	private boolean enabled = true;
 
 	/**
+	 * Schema the migrations target; {@code null} (the default) uses the connection's own schema.
+	 * See {@link #setSchema(String)}.
+	 */
+	private String schema;
+
+	/**
 	 * Creates a new initializer over a fixed platform DataSource.
 	 *
 	 * @param dataSource the platform DataSource; must not be null
@@ -117,6 +124,21 @@ public class PlatformSchemaInitializer implements InitializingBean {
 		this.baselineVersion = Objects.requireNonNull(baselineVersion, "baselineVersion must not be null");
 	}
 
+	/**
+	 * Names the schema the platform migrations target. {@code null} (the default) uses whatever
+	 * schema the connection points at.
+	 *
+	 * <p>Set it together with {@code holon.tenant.data.platform-schema}: it makes the history table
+	 * and every script land in the platform schema explicitly, instead of relying on the
+	 * connection's current schema — which is what makes the run correct on a connection that is
+	 * switched by init SQL.
+	 *
+	 * @param schema the platform schema name, or {@code null} for the connection's schema
+	 */
+	public void setSchema(String schema) {
+		this.schema = schema;
+	}
+
 	/** Turns the platform migration off. Default: {@code true}. */
 	public void setEnabled(boolean enabled) {
 		this.enabled = enabled;
@@ -145,14 +167,16 @@ public class PlatformSchemaInitializer implements InitializingBean {
 						+ "framework's platform-schema migrations cannot be applied. A TenantDataSourceProvider "
 						+ "must answer getDataSource(null) with the platform/bootstrap connection.");
 			}
-			return Flyway.configure()
+			FluentConfiguration configuration = Flyway.configure()
 					.dataSource(dataSource)
 					.locations(migrationLocations)
 					.table(historyTable)
 					.baselineOnMigrate(baselineOnMigrate)
-					.baselineVersion(baselineVersion)
-					.load()
-					.migrate();
+					.baselineVersion(baselineVersion);
+			if (schema != null) {
+				configuration.schemas(schema);
+			}
+			return configuration.load().migrate();
 		});
 		log.info("Platform schema: applied {} migration(s) from {} (history table '{}')",
 				Integer.valueOf(result.migrationsExecuted), Arrays.toString(migrationLocations), historyTable);

@@ -413,6 +413,7 @@ public class TenantDataAutoConfiguration {
 							+ "the platform tables (job_locks, tenant_job_run) itself.");
 		}
 
+		initializer.setSchema(properties.getPlatformSchema());
 		initializer.setHistoryTable(platform.getHistoryTable());
 		initializer.setBaselineOnMigrate(platform.isBaselineOnMigrate());
 		initializer.setBaselineVersion(platform.getBaselineVersion());

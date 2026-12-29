@@ -54,6 +54,21 @@ public class TenantDataProperties implements InitializingBean {
 	/** Schema name suffix. Default: empty string. */
 	private String schemaSuffix = "";
 
+	/**
+	 * Schema the platform/bootstrap connection is switched to, instead of the database's own
+	 * default schema. Default: {@code null} (the database default, which is what this framework
+	 * has always used).
+	 *
+	 * <p>Set it to keep operator data — the tenant registry, the framework's platform tables and,
+	 * where they are split out, audit, billing and quota — in one schema of its own while every
+	 * tenant keeps a schema of its own. The default provider creates the schema on first use if
+	 * it does not exist; an application whose database user may not run DDL creates it itself.
+	 *
+	 * <p>It must not be a name {@link com.holonplatform.multitenant.data.SchemaNameResolver}
+	 * would produce for a tenant, or that tenant's data and the platform's would share a schema.
+	 */
+	private String platformSchema;
+
 	/** Maximum number of simultaneously cached per-tenant HikariCP pools. Default: 200. */
 	private int maxPools = 200;
 
@@ -183,6 +198,9 @@ public class TenantDataProperties implements InitializingBean {
 	public String getSchemaSuffix() { return schemaSuffix; }
 	public void setSchemaSuffix(String schemaSuffix) { this.schemaSuffix = schemaSuffix; }
 
+	public String getPlatformSchema() { return platformSchema; }
+	public void setPlatformSchema(String platformSchema) { this.platformSchema = platformSchema; }
+
 	public int getMaxPools() { return maxPools; }
 	public void setMaxPools(int maxPools) { this.maxPools = maxPools; }
 
@@ -234,6 +252,17 @@ public class TenantDataProperties implements InitializingBean {
 				migrationLocations == null ? null : Arrays.toString(migrationLocations));
 		ConfigurationChecks.requireNoBlankEntries(Arrays.asList(migrationLocations),
 				"holon.tenant.data.migration-locations");
+		// The platform schema name ends up inside DDL and connection-init SQL, where it cannot be
+		// parameterised: it has to be a safe identifier, exactly like a tenant schema name.
+		if (platformSchema != null) {
+			ConfigurationChecks.requireNotBlank(platformSchema, "holon.tenant.data.platform-schema");
+			try {
+				DatabaseDialect.requireSafeSchemaName(platformSchema);
+			} catch (IllegalArgumentException e) {
+				throw new IllegalStateException("Invalid configuration: holon.tenant.data.platform-schema "
+						+ e.getMessage(), e);
+			}
+		}
 		ConfigurationChecks.requireNotBlank(platformMigration.getHistoryTable(),
 				"holon.tenant.data.platform-migration.history-table");
 		ConfigurationChecks.requireNotBlank(platformMigration.getBaselineVersion(),

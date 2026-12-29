@@ -1,6 +1,7 @@
 package com.holonplatform.multitenant.data.datasource;
 
 import com.holonplatform.jdbc.TenantDataSourceProvider;
+import com.holonplatform.multitenant.data.DatabaseDialect;
 import com.holonplatform.multitenant.data.SchemaInitSqlProvider;
 import com.holonplatform.multitenant.data.SchemaNameResolver;
 import com.holonplatform.multitenant.data.TenantDataSourceCreationException;
@@ -13,8 +14,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A {@link TenantDataSourceProvider} for the {@code SCHEMA_PER_TENANT} strategy.
@@ -34,6 +39,13 @@ import java.util.Properties;
  * "the platform/bootstrap connection" (e.g. reading the platform-schema {@code tenant}
  * table, or running startup Flyway migrations). No {@code connectionInitSql} is applied
  * in that case, so the connection lands on the database's default schema.
+ *
+ * <h2>A named platform schema</h2>
+ * <p>When {@link #setPlatformSchema(String)} names one, the platform connection is switched to
+ * that schema instead of the database default, and the schema is created first if it does not
+ * exist. This is what keeps operator data (the tenant registry, the framework's platform tables,
+ * and — once they are split out — audit, billing and quota) in one schema of its own while every
+ * tenant keeps a schema of its own. Tenant pools are unaffected.
  *
  * <h2>Metrics (optional)</h2>
  * <p>When {@link #setMeterRegistry(MeterRegistry)} is called (auto-wired by
@@ -80,6 +92,18 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 	 * application already has (Actuator/Prometheus, etc.) — no bespoke metrics code needed.
 	 */
 	private MeterRegistry meterRegistry;
+
+	/**
+	 * Schema the platform/bootstrap connection is switched to; {@code null} (the default) keeps the
+	 * database's own default schema. See {@link #setPlatformSchema(String)}.
+	 */
+	private String platformSchema;
+
+	/** Dialect used to create {@link #platformSchema} when it does not exist yet. */
+	private DatabaseDialect platformSchemaDialect;
+
+	/** Whether {@link #platformSchema} has already been created by this provider. */
+	private final AtomicBoolean platformSchemaCreated = new AtomicBoolean();
 
 	/**
 	 * Creates a provider that derives pool configuration from the supplied master
@@ -174,6 +198,8 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 		provider.setMaxPoolSize(properties.getPoolMaxSize());
 		provider.setIdleTimeoutMs(properties.getPoolIdleTimeoutMs());
 		provider.setMaxLifetimeMs(properties.getPoolMaxLifetimeMs());
+		provider.setPlatformSchema(properties.getPlatformSchema());
+		provider.setPlatformSchemaDialect(properties.getDialect());
 
 		// Startup connection-budget check: maxPools × poolMaxSize is the worst-case number
 		// of connections this registry can open against the database. Exceeding the database's
@@ -220,34 +246,36 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 		this.meterRegistry = meterRegistry;
 	}
 
+	/**
+	 * Names the schema the platform/bootstrap connection ({@code getDataSource(null)}) is switched
+	 * to. {@code null} (the default) keeps the database's own default schema, which is what this
+	 * provider has always done.
+	 *
+	 * <p>The schema is created on first use if it does not exist, through a short-lived connection
+	 * that carries no schema-switch SQL — the platform pool's own init SQL would fail against a
+	 * schema that is not there yet.
+	 *
+	 * @param platformSchema the platform schema name, or {@code null} for the database default
+	 */
+	public void setPlatformSchema(String platformSchema) {
+		this.platformSchema = platformSchema;
+	}
+
+	/**
+	 * Sets the dialect used to create the platform schema. Required when a platform schema is
+	 * named; without it the provider cannot create the schema and says so instead of opening a
+	 * connection that fails on its init SQL.
+	 *
+	 * @param platformSchemaDialect the dialect, or {@code null} when no platform schema is named
+	 */
+	public void setPlatformSchemaDialect(DatabaseDialect platformSchemaDialect) {
+		this.platformSchemaDialect = platformSchemaDialect;
+	}
+
 	@Override
 	public DataSource getDataSource(String tenantId) {
 		try {
-			HikariConfig config = new HikariConfig();
-			config.setJdbcUrl(baseConfig.getJdbcUrl());
-			config.setUsername(baseConfig.getUsername());
-			config.setPassword(baseConfig.getPassword());
-			if (baseConfig.getDriverClassName() != null) {
-				config.setDriverClassName(baseConfig.getDriverClassName());
-			}
-			// Propagate the master connection contract (TLS/connection properties, read-only,
-			// catalog/schema, transaction isolation) to every per-tenant pool.
-			Properties baseProps = baseConfig.getDataSourceProperties();
-			if (baseProps != null && !baseProps.isEmpty()) {
-				Properties copy = new Properties();
-				copy.putAll(baseProps);
-				config.setDataSourceProperties(copy);
-			}
-			config.setReadOnly(baseConfig.isReadOnly());
-			if (baseConfig.getCatalog() != null) {
-				config.setCatalog(baseConfig.getCatalog());
-			}
-			if (baseConfig.getSchema() != null) {
-				config.setSchema(baseConfig.getSchema());
-			}
-			if (baseConfig.getTransactionIsolation() != null) {
-				config.setTransactionIsolation(baseConfig.getTransactionIsolation());
-			}
+			HikariConfig config = newPoolConfig();
 
 			// tenantId == null means "platform/bootstrap connection" (see class javadoc) —
 			// no schema-switch SQL is applied, the connection lands on the default schema.
@@ -257,6 +285,12 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 				config.setPoolName("tenant-" + tenantId);
 			} else {
 				config.setPoolName("platform-master");
+				if (platformSchema != null) {
+					// Created before this pool's first connection is handed out: the init SQL below
+					// would fail against a schema that is not there yet.
+					ensurePlatformSchemaExists();
+					config.setConnectionInitSql(initSqlProvider.buildInitSql(platformSchema));
+				}
 			}
 
 			// ── Pool sizing ──────────────────────────────────────────────────
@@ -290,9 +324,94 @@ public class SchemaPerTenantDataSourceProvider implements TenantDataSourceProvid
 			}
 
 			return createPool(config);
+		} catch (TenantDataSourceCreationException e) {
+			// Already says what went wrong and what to do about it; wrapping it again would bury
+			// that under "Failed to create DataSource for tenant 'null'".
+			throw e;
 		} catch (Exception e) {
 			throw new TenantDataSourceCreationException(tenantId,
 					"Failed to create DataSource for tenant '" + tenantId + "'", e);
+		}
+	}
+
+	/**
+	 * A pool configuration carrying the master's connection contract and nothing else: no pool
+	 * name, no schema-switch SQL, no sizing. Every pool this provider builds starts from this.
+	 */
+	private HikariConfig newPoolConfig() {
+		HikariConfig config = new HikariConfig();
+		config.setJdbcUrl(baseConfig.getJdbcUrl());
+		config.setUsername(baseConfig.getUsername());
+		config.setPassword(baseConfig.getPassword());
+		if (baseConfig.getDriverClassName() != null) {
+			config.setDriverClassName(baseConfig.getDriverClassName());
+		}
+		// The master connection contract (TLS/connection properties, read-only, catalog/schema,
+		// transaction isolation) is part of how this application is allowed to talk to the
+		// database; dropping it on per-tenant pools used to connect tenants without TLS even
+		// though the master connection required it.
+		Properties baseProps = baseConfig.getDataSourceProperties();
+		if (baseProps != null && !baseProps.isEmpty()) {
+			Properties copy = new Properties();
+			copy.putAll(baseProps);
+			config.setDataSourceProperties(copy);
+		}
+		config.setReadOnly(baseConfig.isReadOnly());
+		if (baseConfig.getCatalog() != null) {
+			config.setCatalog(baseConfig.getCatalog());
+		}
+		if (baseConfig.getSchema() != null) {
+			config.setSchema(baseConfig.getSchema());
+		}
+		if (baseConfig.getTransactionIsolation() != null) {
+			config.setTransactionIsolation(baseConfig.getTransactionIsolation());
+		}
+		return config;
+	}
+
+	/**
+	 * Creates {@link #platformSchema} once, through a short-lived pool that carries no
+	 * schema-switch SQL.
+	 *
+	 * <p>Failures are loud on purpose: an application whose database user may not run DDL has to
+	 * create the schema itself, and the first thing it would otherwise see is an init-SQL error
+	 * from the platform pool that names no schema and no cause.
+	 */
+	private void ensurePlatformSchemaExists() {
+		if (platformSchemaCreated.get()) {
+			return;
+		}
+		if (platformSchemaDialect == null) {
+			throw new TenantDataSourceCreationException(null,
+					"A platform schema ('" + platformSchema + "') is configured, but no DatabaseDialect was "
+							+ "given to this provider, so the schema cannot be created. Call "
+							+ "setPlatformSchemaDialect(...), or create the schema yourself and switch the platform "
+							+ "connection to it.");
+		}
+		Optional<String> createSql = platformSchemaDialect.buildCreateSchemaSql(platformSchema);
+		if (createSql.isEmpty()) {
+			throw new TenantDataSourceCreationException(null,
+					"Dialect " + platformSchemaDialect + " has no create-schema SQL, so the platform schema '"
+							+ platformSchema + "' cannot be created by the framework. Create it yourself (for Oracle a "
+							+ "schema is a database user) before the application starts.");
+		}
+		HikariConfig config = newPoolConfig();
+		config.setPoolName("platform-schema-bootstrap");
+		config.setMaximumPoolSize(1);
+		config.setMinimumIdle(0);
+		config.setConnectionTimeout(30_000);
+		try (HikariDataSource bootstrap = createPool(config);
+				Connection connection = bootstrap.getConnection();
+				Statement statement = connection.createStatement()) {
+			statement.execute(createSql.get());
+			platformSchemaCreated.set(true);
+			log.info("Platform schema '{}' is present", platformSchema);
+		} catch (Exception e) {
+			throw new TenantDataSourceCreationException(null,
+					"Could not create the platform schema '" + platformSchema + "'. The platform connection "
+							+ "is switched to it, so nothing that runs in platform scope can work without it. Create "
+							+ "the schema with a user that may run DDL, or unset "
+							+ "holon.tenant.data.platform-schema to keep the database default schema.", e);
 		}
 	}
 

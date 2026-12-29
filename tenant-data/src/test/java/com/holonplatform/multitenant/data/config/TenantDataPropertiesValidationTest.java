@@ -96,4 +96,23 @@ class TenantDataPropertiesValidationTest {
 				.isInstanceOf(IllegalStateException.class)
 				.hasMessageContaining("holon.tenant.data.platform-migration.baseline-version");
 	}
+	@Test
+	void thePlatformSchemaMustBeASafeIdentifierWhenItIsSet() {
+		// The name ends up inside DDL and connection-init SQL, where it cannot be parameterised.
+		TenantDataProperties unsafe = new TenantDataProperties();
+		unsafe.setPlatformSchema("platform; DROP SCHEMA tenant_acme");
+		assertThatThrownBy(unsafe::validate)
+				.isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("holon.tenant.data.platform-schema");
+
+		TenantDataProperties blank = new TenantDataProperties();
+		blank.setPlatformSchema("  ");
+		assertThatThrownBy(blank::validate)
+				.isInstanceOf(IllegalStateException.class)
+				.hasMessageContaining("holon.tenant.data.platform-schema");
+
+		TenantDataProperties named = new TenantDataProperties();
+		named.setPlatformSchema("platform");
+		assertThatCode(named::validate).doesNotThrowAnyException();
+	}
 }

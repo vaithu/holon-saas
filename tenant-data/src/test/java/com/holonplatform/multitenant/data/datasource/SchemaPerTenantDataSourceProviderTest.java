@@ -2,6 +2,7 @@ package com.holonplatform.multitenant.data.datasource;
 
 import com.holonplatform.multitenant.data.DatabaseDialect;
 import com.holonplatform.multitenant.data.SchemaInitSqlProvider;
+import com.holonplatform.multitenant.data.TenantDataSourceCreationException;
 import com.holonplatform.multitenant.data.config.TenantDataProperties;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -10,6 +11,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -101,5 +106,60 @@ class SchemaPerTenantDataSourceProviderTest {
 				properties);
 
 		assertThat(output.getOut()).doesNotContain("connection budget exceeded");
+	}
+	@Test
+	void thePlatformConnectionIsSwitchedToThePlatformSchema_andTheSchemaIsCreated() throws Exception {
+		String url = "jdbc:h2:mem:platform_schema_provider;DB_CLOSE_DELAY=-1";
+		SchemaPerTenantDataSourceProvider provider = new SchemaPerTenantDataSourceProvider(
+				url, "sa", "", id -> "tenant_" + id, SchemaInitSqlProvider.forDialect(DatabaseDialect.H2));
+		provider.setPlatformSchema("platform");
+		provider.setPlatformSchemaDialect(DatabaseDialect.H2);
+
+		DataSource platform = provider.getDataSource(null);
+		try (Connection connection = platform.getConnection()) {
+			assertThat(connection.getSchema()).isEqualToIgnoringCase("PLATFORM");
+			// Created by the provider: nothing else in this test ever ran DDL.
+			assertThat(schemaExists(connection, "PLATFORM")).isTrue();
+		}
+
+		// A second call must not fail or re-create anything.
+		DataSource again = provider.getDataSource(null);
+		try (Connection connection = again.getConnection()) {
+			assertThat(connection.getSchema()).isEqualToIgnoringCase("PLATFORM");
+		}
+	}
+
+	@Test
+	void withoutAPlatformSchema_thePlatformConnectionKeepsTheDatabaseDefault() throws Exception {
+		String url = "jdbc:h2:mem:platform_schema_default;DB_CLOSE_DELAY=-1";
+		SchemaPerTenantDataSourceProvider provider = new SchemaPerTenantDataSourceProvider(
+				url, "sa", "", id -> "tenant_" + id, SchemaInitSqlProvider.forDialect(DatabaseDialect.H2));
+
+		DataSource platform = provider.getDataSource(null);
+		try (Connection connection = platform.getConnection()) {
+			assertThat(connection.getSchema()).isEqualToIgnoringCase("PUBLIC");
+			assertThat(schemaExists(connection, "PLATFORM")).isFalse();
+		}
+	}
+
+	@Test
+	void aPlatformSchemaWithoutADialectFailsWithAnExplanation() {
+		SchemaPerTenantDataSourceProvider provider = new SchemaPerTenantDataSourceProvider(
+				"jdbc:h2:mem:platform_schema_nodialect;DB_CLOSE_DELAY=-1", "sa", "",
+				id -> "tenant_" + id, SchemaInitSqlProvider.forDialect(DatabaseDialect.H2));
+		provider.setPlatformSchema("platform");
+
+		assertThatThrownBy(() -> provider.getDataSource(null))
+				.isInstanceOf(TenantDataSourceCreationException.class)
+				.hasMessageContaining("no DatabaseDialect");
+	}
+
+	private static boolean schemaExists(Connection connection, String schema) throws Exception {
+		try (Statement statement = connection.createStatement();
+				ResultSet rows = statement.executeQuery("SELECT count(*) FROM information_schema.schemata "
+						+ "WHERE upper(schema_name) = '" + schema + "'")) {
+			rows.next();
+			return rows.getInt(1) == 1;
+		}
 	}
 }

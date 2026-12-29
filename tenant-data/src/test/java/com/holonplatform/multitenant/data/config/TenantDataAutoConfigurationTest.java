@@ -476,6 +476,57 @@ class TenantDataAutoConfigurationTest {
 				});
 	}
 
+	@Test
+	void autoConfig_platformSchema_switchesThePlatformConnectionAndMigratesIntoIt() {
+		new ApplicationContextRunner()
+				.withConfiguration(AutoConfigurations.of(TenantDataAutoConfiguration.class))
+				.withUserConfiguration(PlatformSchemaDataSourcePropertiesConfig.class)
+				.withPropertyValues("holon.tenant.data.dialect=H2",
+						"holon.tenant.data.platform-schema=platform")
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					DataSource platform = ctx.getBean(TenantDataSourceRegistry.class).getDataSource(null);
+					try (Connection connection = platform.getConnection()) {
+						assertThat(connection.getSchema()).isEqualToIgnoringCase("PLATFORM");
+					} catch (SQLException e) {
+						throw new IllegalStateException("Could not open the platform connection", e);
+					}
+					// The framework's own platform tables and history table live in the platform
+					// schema, not in the database default.
+					assertThat(tableExistsInSchema(platform, "PLATFORM", "job_locks")).isTrue();
+					assertThat(tableExistsInSchema(platform, "PLATFORM", "tenant_job_run")).isTrue();
+					assertThat(tableExistsInSchema(platform, "PLATFORM",
+							PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE)).isTrue();
+					assertThat(tableExistsInSchema(platform, "PUBLIC", "job_locks")).isFalse();
+				});
+	}
+
+	@Configuration
+	static class PlatformSchemaDataSourcePropertiesConfig {
+		@Bean
+		org.springframework.boot.jdbc.autoconfigure.DataSourceProperties dataSourceProperties() {
+			org.springframework.boot.jdbc.autoconfigure.DataSourceProperties properties =
+					new org.springframework.boot.jdbc.autoconfigure.DataSourceProperties();
+			properties.setUrl("jdbc:h2:mem:platform_schema_autoconfig;DB_CLOSE_DELAY=-1");
+			properties.setDriverClassName("org.h2.Driver");
+			return properties;
+		}
+	}
+
+	/** Whether the given table exists in the given schema of the given database. */
+	private static boolean tableExistsInSchema(DataSource dataSource, String schema, String table) {
+		try (Connection connection = dataSource.getConnection();
+				Statement statement = connection.createStatement();
+				ResultSet rows = statement.executeQuery("SELECT count(*) FROM information_schema.tables "
+						+ "WHERE upper(table_schema) = '" + schema.toUpperCase() + "' AND upper(table_name) = '"
+						+ table.toUpperCase() + "'")) {
+			rows.next();
+			return rows.getInt(1) == 1;
+		} catch (SQLException e) {
+			throw new IllegalStateException("Could not inspect schema " + schema + " for table " + table, e);
+		}
+	}
+
 	// -------------------------------------------------------------------------
 	// Support configurations
 	// -------------------------------------------------------------------------
