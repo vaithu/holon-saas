@@ -289,12 +289,6 @@ Every bean backs off when the application declares its own.
   (`tenant_permissions`, `tenant_permission_overrides`, `tenant_custom_roles`). Without a resolver
   the module's `PermissionAspect` bean cannot be created and **the application does not start** —
   which is what happens to any application that adds `tenant-audit` without `tenant-users`.
-- Under `SHARED` — the only strategy the console works under — the framework creates those tenant
-  tables in the shared schema at startup (`SharedSchemaInitializer`, history table
-  `tenant_shared_schema_history`), so nothing has to be written by hand. The scripts ship in
-  `tenant-onboarding`: without it on the classpath the framework logs a warning and creates nothing,
-  and the screens that read tenant data fail when opened. An application that keeps those tables
-  somewhere else sets `holon.tenant.data.shared-migration.enabled=false` and owns them.
 
 ## Known limits
 

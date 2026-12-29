@@ -1,16 +1,15 @@
 -- The harness's own platform-schema tables: the tenant registry an application owns.
 --
--- Numbered V2 because the framework reserves V1 (and V1.x) for its own scripts, and an application
--- that lists a framework location in its own Flyway would then hold two scripts with the same
--- version in one history - which makes Flyway refuse to start ("Found more than one migration with
--- version 1"). An application numbers its own platform-schema scripts V2__ and higher for the same
--- reason.
+-- Numbered V2 because the framework reserves V1 (and V1.x) for its own scripts. Under the SHARED
+-- strategy the harness runs the framework's tenant-schema scripts (db/tenant-migration,
+-- V1 ... V1.9) through its own Flyway configuration, and two scripts with the same version in one
+-- history make Flyway refuse to start ("Found more than one migration with version 1"). An
+-- application numbers its own platform-schema scripts V2__ and higher for the same reason.
 --
--- Everything else in this schema comes from the framework's own initializers, neither of which may
--- be listed in spring.flyway.locations: db/tenant-migration through SharedSchemaInitializer (this
--- application runs the SHARED strategy, so the tenant tables live in this one schema), and
--- db/platform-migration through PlatformSchemaInitializer. Both keep their own history table. This
--- file therefore holds only what an application has to write itself.
+-- Everything else in this schema comes from the framework's own scripts: db/tenant-migration through
+-- this application's Flyway, and db/platform-migration through the framework's own
+-- PlatformSchemaInitializer, which keeps a separate history table and must not be listed in
+-- spring.flyway.locations. This file therefore holds only what an application has to write itself.
 --
 -- Column names and types mirror com.holonplatform.multitenant.TenantDetails exactly, because the
 -- registry is read and written through JPA with no tenant bound to the TenantContext.

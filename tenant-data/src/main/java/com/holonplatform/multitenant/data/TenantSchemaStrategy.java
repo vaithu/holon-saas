@@ -13,10 +13,8 @@ package com.holonplatform.multitenant.data;
  *     <td>{@link #SHARED}</td>
  *     <td>All tenants share one schema in one database.</td>
  *     <td>Routes every connection to the platform/shared DataSource
- *         ({@code registry.getDataSource(null)}) and applies the framework's tenant-schema
- *         migrations to that one schema at startup
- *         ({@link com.holonplatform.multitenant.data.migration.SharedSchemaInitializer}).
- *         <strong>No discriminator column, query predicate, filter or interceptor is added.</strong></td>
+ *         ({@code registry.getDataSource(null)}). <strong>No discriminator column, query
+ *         predicate, filter or interceptor is added.</strong></td>
  *     <td>All tenant isolation: the {@code tenant_id} column and every predicate, insert,
  *         update and delete that reads or writes it.</td>
  *   </tr>
@@ -54,15 +52,6 @@ public enum TenantSchemaStrategy {
 	 *
 	 * <p>No per-tenant DataSource or pool is created: the router always asks the registry for
 	 * the platform/shared DataSource ({@code getDataSource(null)}).
-	 *
-	 * <p>Because every tenant's rows live in that one schema, the framework's tenant-schema
-	 * migrations are applied to it once at startup by
-	 * {@link com.holonplatform.multitenant.data.migration.SharedSchemaInitializer}, in their own
-	 * Flyway history table ({@code tenant_shared_schema_history}). An application that keeps those
-	 * tables somewhere else switches that off with
-	 * {@code holon.tenant.data.shared-migration.enabled=false} and owns them itself. Creating the
-	 * tables adds no isolation: every query the application writes must still scope itself to the
-	 * current tenant.
 	 */
 	SHARED,
 

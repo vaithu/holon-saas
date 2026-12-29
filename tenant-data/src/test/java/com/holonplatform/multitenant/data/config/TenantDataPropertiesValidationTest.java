@@ -1,6 +1,5 @@
 package com.holonplatform.multitenant.data.config;
 
-import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -96,59 +95,5 @@ class TenantDataPropertiesValidationTest {
 		assertThatThrownBy(noBaseline::validate)
 				.isInstanceOf(IllegalStateException.class)
 				.hasMessageContaining("holon.tenant.data.platform-migration.baseline-version");
-	}
-
-	@Test
-	void theSharedHistoryTableAndBaselineVersionMustBeNamed_underShared() {
-		TenantDataProperties noHistoryTable = shared();
-		noHistoryTable.getSharedMigration().setHistoryTable(" ");
-		assertThatThrownBy(noHistoryTable::validate)
-				.isInstanceOf(IllegalStateException.class)
-				.hasMessageContaining("holon.tenant.data.shared-migration.history-table");
-
-		TenantDataProperties noBaseline = shared();
-		noBaseline.getSharedMigration().setBaselineVersion("");
-		assertThatThrownBy(noBaseline::validate)
-				.isInstanceOf(IllegalStateException.class)
-				.hasMessageContaining("holon.tenant.data.shared-migration.baseline-version");
-	}
-
-	@Test
-	void theSharedHistoryTableMustNotBeSharedWithAnotherRun() {
-		// Under SHARED the platform run and the shared run target the same schema, and both shipped
-		// script sets start at V1: one history table holding both makes Flyway refuse to start.
-		TenantDataProperties sameAsPlatform = shared();
-		sameAsPlatform.getSharedMigration()
-				.setHistoryTable(sameAsPlatform.getPlatformMigration().getHistoryTable());
-		assertThatThrownBy(sameAsPlatform::validate)
-				.isInstanceOf(IllegalStateException.class)
-				.hasMessageContaining("must differ from holon.tenant.data.platform-migration.history-table");
-
-		TenantDataProperties flywayDefault = shared();
-		flywayDefault.getSharedMigration().setHistoryTable("FLYWAY_SCHEMA_HISTORY");
-		assertThatThrownBy(flywayDefault::validate)
-				.isInstanceOf(IllegalStateException.class)
-				.hasMessageContaining("must not be Flyway's own default table");
-	}
-
-	@Test
-	void theSharedNamesAreNotCheckedWhereTheSharedRunNeverHappens() {
-		// Under any other strategy the shared run is not registered, and a switched-off run reads
-		// nothing: a deployment is never failed over a value it does not use.
-		TenantDataProperties perTenant = new TenantDataProperties();
-		perTenant.getSharedMigration().setHistoryTable(" ");
-		assertThatCode(perTenant::validate).doesNotThrowAnyException();
-
-		TenantDataProperties switchedOff = shared();
-		switchedOff.getSharedMigration().setEnabled(false);
-		switchedOff.getSharedMigration().setHistoryTable(" ");
-		assertThatCode(switchedOff::validate).doesNotThrowAnyException();
-	}
-
-	/** Properties as a SHARED deployment binds them, with the shared run on (the default). */
-	private static TenantDataProperties shared() {
-		TenantDataProperties properties = new TenantDataProperties();
-		properties.setSchemaStrategy(TenantSchemaStrategy.SHARED);
-		return properties;
 	}
 }

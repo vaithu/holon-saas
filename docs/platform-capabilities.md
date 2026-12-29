@@ -288,16 +288,6 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   platform schema itself switches that off with
   `holon.tenant.data.platform-migration.enabled=false` and then owns `job_locks` and
   `tenant_job_run` (`FrameworkPlatformTableNames.ALL` is the exact list).
-- **Shared-schema tenant tables (`tenant-data`)** — under
-  `holon.tenant.data.schema-strategy=SHARED` every tenant's rows live in the platform schema, and
-  the operator console reads them there in platform scope, so the framework applies its
-  tenant-schema migrations to that one schema at startup: `SharedSchemaInitializer`, history table
-  `tenant_shared_schema_history`, baselined at `0` so an already-populated schema still receives the
-  scripts. It is registered for `SHARED` only (the other two strategies are provisioned per tenant by
-  `TenantSchemaInitializer`), skips with a loud warning when the scripts are not on the classpath,
-  and is switched off with `holon.tenant.data.shared-migration.enabled=false`. **It adds no
-  isolation**: under `SHARED` the framework still injects no `tenant_id` predicate, so every query
-  an application writes must scope itself to the current tenant.
 - **Cache invalidation broadcast** — Redis transport in `tenant-cache-redis` for cross-instance
   invalidation.
 
