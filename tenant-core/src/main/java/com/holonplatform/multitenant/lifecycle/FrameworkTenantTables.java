@@ -18,6 +18,13 @@ import java.util.Map;
  * and is guarded by the same kind of test, so a new framework table cannot be added without
  * deciding how it is erased.
  *
+ * <h2>Two locations</h2>
+ * <p>{@link #ALL} are the tables that live in every tenant schema. {@link #PLATFORM} are the
+ * operator tables — audit, billing and quota — which hold every tenant's rows once, in the
+ * platform schema. Both hold tenant data and both are erased and exported per tenant, but only
+ * {@link #ALL} disappears when a tenant schema is dropped, which is exactly why the operator
+ * tables must be reached through the platform connection instead.
+ *
  * <h2>Tables deliberately absent</h2>
  * <p>{@link #EXCLUDED} lists reserved tables that exist in every tenant schema but hold no single
  * tenant's data. They must never be erased or exported per tenant: doing so would delete
@@ -30,7 +37,8 @@ public final class FrameworkTenantTables {
 	}
 
 	/**
-	 * Every framework table whose rows belong to a tenant, in a stable order.
+	 * Every framework table that lives in a tenant schema and whose rows belong to a tenant, in a
+	 * stable order.
 	 *
 	 * <p>All but one are tenant-discriminated ({@code tenant_id}).
 	 * {@code tenant_billing_invoice_sequence} has no tenant column — it is a per-tenant invoice
@@ -39,19 +47,6 @@ public final class FrameworkTenantTables {
 	 */
 	public static final List<TenantTableDescriptor> ALL = List.of(
 			TenantTableDescriptor.of("tenant_users", "tenant_id", "tenant-users"),
-			TenantTableDescriptor.of("audit_entries", "tenant_id", "tenant-audit"),
-			TenantTableDescriptor.of("tenant_audit_chain_head", "tenant_id", "tenant-audit"),
-			TenantTableDescriptor.of("tenant_billing_invoice", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_subscription", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_usage_record", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_invoice_line_item", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.schemaScoped("tenant_billing_invoice_sequence", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_webhook_event", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_payment_profile", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_dunning", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_payment_receipt", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_plan_upgrade", "tenant_id", "tenant-billing"),
-			TenantTableDescriptor.of("tenant_billing_payment_refund", "tenant_id", "tenant-billing"),
 			TenantTableDescriptor.of("user_invitation", "tenant_id", "tenant-invitations"),
 			TenantTableDescriptor.of("whatsapp_conversation", "tenant_id", "tenant-whatsapp"),
 			TenantTableDescriptor.of("whatsapp_message", "tenant_id", "tenant-whatsapp"),
@@ -67,8 +62,28 @@ public final class FrameworkTenantTables {
 			TenantTableDescriptor.of("tenant_mfa_backup_codes", "tenant_id", "tenant-security"),
 			TenantTableDescriptor.of("tenant_mfa_settings", "tenant_id", "tenant-security"),
 			TenantTableDescriptor.of("tenant_identity_providers", "tenant_id", "tenant-security"),
-			TenantTableDescriptor.of("tenant_quota_usage", "tenant_id", "tenant-quotas"),
+			TenantTableDescriptor.schemaScoped("tenant_billing_invoice_sequence", "tenant-billing"),
 			TenantTableDescriptor.of("tenant_lifecycle_event", "tenant_id", "tenant-onboarding"));
+
+	/**
+	 * The operator tables: every tenant's audit, billing and quota rows, held once in the platform
+	 * schema. Erasure and export reach them through the platform connection with a tenant
+	 * predicate, because dropping the tenant schema does not touch them.
+	 */
+	public static final List<TenantTableDescriptor> PLATFORM = List.of(
+			TenantTableDescriptor.platform("audit_entries", "tenant_id", "tenant-audit"),
+			TenantTableDescriptor.platform("tenant_audit_chain_head", "tenant_id", "tenant-audit"),
+			TenantTableDescriptor.platform("tenant_quota_usage", "tenant_id", "tenant-quotas"),
+			TenantTableDescriptor.platform("tenant_billing_subscription", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_invoice", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_invoice_line_item", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_usage_record", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_webhook_event", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_payment_profile", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_dunning", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_payment_receipt", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_plan_upgrade", "tenant_id", "tenant-billing"),
+			TenantTableDescriptor.platform("tenant_billing_payment_refund", "tenant_id", "tenant-billing"));
 
 	/**
 	 * Reserved tables that hold no single tenant's data, with the reason each is excluded.
@@ -94,8 +109,8 @@ public final class FrameworkTenantTables {
 		EXCLUDED = Map.copyOf(excluded);
 	}
 
-	/** A registry contributing the framework's own tenant-data tables. */
+	/** A registry contributing the framework's own tenant-data tables, in both locations. */
 	public static TenantTableRegistry registry() {
-		return () -> ALL;
+		return () -> java.util.stream.Stream.concat(ALL.stream(), PLATFORM.stream()).toList();
 	}
 }

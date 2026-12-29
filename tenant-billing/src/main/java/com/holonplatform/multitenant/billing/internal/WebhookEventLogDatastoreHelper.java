@@ -55,7 +55,9 @@ public class WebhookEventLogDatastoreHelper {
     public Optional<WebhookEventLog> findByEventLogId(String eventLogId) {
         Objects.requireNonNull(eventLogId, "eventLogId must not be null");
         try (Stream<WebhookEventLog> results = helper.findTop(1,
-                QueryFilter.eq(WebhookEventLogProperties.EVENT_LOG_ID, eventLogId))) {
+                QueryFilter.eq(WebhookEventLogProperties.EVENT_LOG_ID, eventLogId)
+                        .and(QueryFilter.eq(WebhookEventLogProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("read a webhook event log row"))))) {
             return results.findFirst();
         }
     }
@@ -65,7 +67,11 @@ public class WebhookEventLogDatastoreHelper {
         Objects.requireNonNull(eventId, "eventId must not be null");
         try (Stream<WebhookEventLog> results = helper.findTop(1,
                 QueryFilter.eq(WebhookEventLogProperties.PROVIDER_ID, providerId)
-                        .and(QueryFilter.eq(WebhookEventLogProperties.EVENT_ID, eventId)))) {
+                        .and(QueryFilter.eq(WebhookEventLogProperties.EVENT_ID, eventId))
+                        // Two tenants can legitimately receive the same provider event id, which is
+                        // why the unique index is tenant-scoped; the lookup must match it.
+                        .and(QueryFilter.eq(WebhookEventLogProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("look a webhook event up"))))) {
             return results.findFirst();
         }
     }
@@ -104,7 +110,9 @@ public class WebhookEventLogDatastoreHelper {
     public long markStatus(String eventLogId, WebhookEventStatus status, Instant processedAt) {
         Objects.requireNonNull(eventLogId, "eventLogId must not be null");
         Objects.requireNonNull(status, "status must not be null");
-        var update = helper.bulkUpdate(QueryFilter.eq(WebhookEventLogProperties.EVENT_LOG_ID, eventLogId));
+        var update = helper.bulkUpdate(QueryFilter.eq(WebhookEventLogProperties.EVENT_LOG_ID, eventLogId)
+                .and(QueryFilter.eq(WebhookEventLogProperties.TENANT_ID,
+                        BillingTenantScope.requireCurrentTenantId("update a webhook event log row"))));
         update.set(WebhookEventLogProperties.STATUS, status);
         if (processedAt != null) {
             update.set(WebhookEventLogProperties.PROCESSED_AT, processedAt);
@@ -114,7 +122,9 @@ public class WebhookEventLogDatastoreHelper {
 
     public long deleteById(String eventLogId) {
         Objects.requireNonNull(eventLogId, "eventLogId must not be null");
-        return helper.bulkDelete(QueryFilter.eq(WebhookEventLogProperties.EVENT_LOG_ID, eventLogId))
+        return helper.bulkDelete(QueryFilter.eq(WebhookEventLogProperties.EVENT_LOG_ID, eventLogId)
+                        .and(QueryFilter.eq(WebhookEventLogProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("delete a webhook event log row"))))
                 .getAffectedCount();
     }
 

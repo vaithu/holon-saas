@@ -316,7 +316,10 @@ and the framework's, together):
 | Framework script | Tenant-schema tables it creates |
 |---|---|
 | `V1__tenant_baseline.sql` | (legacy placeholder tables — not entity-backed) |
-| `V1.1__tenant_framework_module_tables.sql` | `tenant_users`, `audit_entries`, `tenant_billing_invoice`, `tenant_billing_subscription`, `user_invitation`, `whatsapp_conversation`, `whatsapp_message`, `tenant_permissions`, `tenant_permission_overrides`, `tenant_custom_roles`, `tenant_setting_override`, `tenant_plan_setting_default` |
+| `V1.1__tenant_framework_module_tables.sql` | `tenant_users`, `user_invitation`, `whatsapp_conversation`, `whatsapp_message`, `tenant_permissions`, `tenant_permission_overrides`, `tenant_custom_roles`, `tenant_setting_override`, `tenant_plan_setting_default` |
+
+The audit, billing and quota tables are **not** in that list: they are operator data, created once
+for every tenant in the platform schema instead of once per tenant schema — see [4.1](#41-the-platform-schema-holds-the-operator-tables-and-two-framework-tables).
 
 The full list above is also available as a compile-time-checkable Java constant —
 `FrameworkReservedTableNames.ALL` (`tenant-core`) — kept mechanically in sync with the actual
@@ -355,33 +358,45 @@ void myAppTablesDoNotCollideWithFrameworkTables() {
 
 ---
 
-### 4.1 The platform schema is yours, with two framework tables
+### 4.1 The platform schema holds the operator tables and two framework tables
 
 The framework's tenant-schema scripts never touch the platform schema. Two framework tables live
-there — the cluster-wide job lock (`job_locks`) and the record of when each scheduled job last ran
-(`tenant_job_run`) — and both are read and written in platform scope, so no tenant schema can hold
-them. The framework ships their DDL (`V1__platform_operations.sql`, on
+there because they are read and written in platform scope, so no tenant schema can hold them — the
+cluster-wide job lock (`job_locks`) and the record of when each scheduled job last ran
+(`tenant_job_run`) — and so do the **operator tables**: the audit trail, the billing ledger and the
+quota counters of *every* tenant, kept once instead of once per tenant schema. The framework ships
+all of that DDL (`V1__platform_operations.sql` and `V2__platform_operator_tables.sql`, on
 `classpath:db/platform-migration`) and **applies it itself at startup**: `PlatformSchemaInitializer`
 (`tenant-data`) runs Flyway against the platform connection with its own history table
 (`tenant_platform_schema_history`), baselined at version `0` so a platform schema that already exists
 still receives the scripts.
+
+Under `SCHEMA_PER_TENANT` the operator tables need a schema of their own, so
+`holon.tenant.data.platform-schema` defaults to `platform` (a startup warning says so) and the
+default provider creates that schema and switches the platform connection to it; set the property to
+name a different one. The operator entities declare the marker schema `platform`
+(`com.holonplatform.multitenant.PlatformSchema.MARKER`), which a physical naming strategy rewrites
+into the configured name and strips when the deployment has none. `SHARED` keeps the operator
+tables in the shared schema and `DATABASE_PER_TENANT` in each tenant database; neither gets a
+default.
 
 - [ ] **Do not add `classpath:db/platform-migration` to `spring.flyway.locations`.** The framework
   runs those scripts in its own history; listing them in your own Flyway run applies them a second
   time and puts the framework's `V1__` beside your own platform scripts — two scripts with the same
   version in one history make Flyway refuse to start. The framework logs a warning if it finds the
   location in `spring.flyway.locations`.
-- [ ] **Number your own platform-schema scripts `V2__` and higher.** The framework reserves `V1` and
-  `V1.x` for the scripts it ships.
-- [ ] **Do not create a platform table named `job_locks` or `tenant_job_run`.** `job_locks` is also
-  created in every tenant schema by `V1.6__operations.sql`; the platform copy is the one the
-  cluster-wide lock uses. `FrameworkPlatformTableNames.ALL` (`tenant-core`) is the
-  compile-time-checkable list, kept in sync with the script by a test in `tenant-core`.
+- [ ] **Number your own platform-schema scripts `V3__` and higher.** The framework ships `V1__` and
+  `V2__` in this location, and reserves `V1` and `V1.x` for the scripts it ships.
+- [ ] **Do not create a platform table the framework already owns.** `job_locks` is also created in
+  every tenant schema by `V1.6__operations.sql`; the platform copy is the one the cluster-wide lock
+  uses. `FrameworkPlatformTableNames.ALL` (`tenant-core`) is the compile-time-checkable list of
+  every table the framework creates in the platform schema — `JOB_LOCKS`, `JOB_RUNS` and
+  `OPERATOR_TABLES` — kept in sync with the scripts by a test in `tenant-core`.
 - [ ] **You still own the `tenant` table** (and its element-collection tables) — the framework ships
   no DDL for the registry itself.
 - [ ] **Switch the framework's platform migration off if you provision the platform schema yourself**
   (`holon.tenant.data.platform-migration.enabled=false` — a DBA-owned DDL pipeline, an application
-  user without DDL rights). You then own both tables; the other settings
+  user without DDL rights). You then own every table those scripts create; the other settings
   (`locations`, `history-table`, `baseline-on-migrate`, `baseline-version`) are there to relocate or
   re-baseline the shipped scripts.
 - [ ] **Flyway has to be on the classpath** (`org.flywaydb:flyway-core`): the initializer is
@@ -394,6 +409,8 @@ still receives the scripts.
 - [ ] **Under the `SHARED` schema strategy the tenant-schema scripts run against the platform schema
   too** — add `classpath:db/tenant-migration` to your own Flyway locations. The framework's
   `TenantSchemaInitializer` provisions nothing under `SHARED`, so nothing else creates those tables.
+  The operator tables are the exception: the tenant scripts no longer create them at all, and the
+  framework's own platform migration creates them in the same shared schema.
 
 ---
 

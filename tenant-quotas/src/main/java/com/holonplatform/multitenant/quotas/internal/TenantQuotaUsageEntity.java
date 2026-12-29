@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.quotas.internal;
 
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -9,8 +10,9 @@ import jakarta.persistence.Table;
 import java.time.Instant;
 
 /**
- * JPA mapping of the tenant-schema {@code tenant_quota_usage} counter row (created by
- * {@code V1.6__operations.sql} in every tenant schema).
+ * JPA mapping of the {@code tenant_quota_usage} counter row, an operator table created by
+ * {@code V2__platform_operator_tables.sql} in the platform schema and keyed by
+ * (tenant, quota key).
  *
  * <p>The entity exists so the shared admission ledger is read and updated through the
  * application's JPA persistence unit. The admission decision itself is a single conditional bulk
@@ -20,11 +22,11 @@ import java.time.Instant;
  * @since 1.1.0
  */
 @Entity(name = "tenantquotausage")
-@Table(name = "tenant_quota_usage")
+@Table(name = "tenant_quota_usage", schema = PlatformSchema.MARKER)
 @IdClass(TenantQuotaUsageId.class)
 public class TenantQuotaUsageEntity {
 
-    /** Table created by {@code V1.6__operations.sql} in every tenant schema. */
+    /** Table created in the platform schema by {@code V2__platform_operator_tables.sql}. */
     public static final String TABLE_NAME = "tenant_quota_usage";
 
     @Id

@@ -183,8 +183,10 @@ class TenantDataAutoConfigurationTest {
 				.withUserConfiguration(ProviderConfig.class)
 				.run(ctx -> {
 					assertThat(ctx).hasSingleBean(TenantTableDataAccess.class);
+					// The framework registry declares both locations: the tenant-schema tables and the
+					// operator tables, which are erased through the platform connection.
 					assertThat(ctx.getBean(TenantTableDataAccess.class).tables())
-							.isEqualTo(FrameworkTenantTables.ALL);
+							.containsExactlyElementsOf(frameworkTables());
 				});
 	}
 
@@ -313,6 +315,9 @@ class TenantDataAutoConfigurationTest {
 	void autoConfig_defaultStrategy_registersSchemaPerTenantProvider() {
 		contextRunner
 				.withUserConfiguration(DataSourcePropertiesConfig.class)
+				// The platform connection is now switched to the platform schema, so the dialect has
+				// to match the database actually behind spring.datasource.* (H2 here).
+				.withPropertyValues("holon.tenant.data.dialect=H2")
 				.run(ctx -> {
 					assertThat(ctx).hasNotFailed();
 					assertThat(ctx).hasSingleBean(TenantDataSourceProvider.class);
@@ -439,11 +444,16 @@ class TenantDataAutoConfigurationTest {
 				.run(ctx -> {
 					assertThat(ctx).hasNotFailed();
 					DataSource platform = SharedPlatformDataSourceConfig.PLATFORM;
-					assertThat(tableExists(platform, "job_locks")).isTrue();
-					assertThat(tableExists(platform, "tenant_job_run")).isTrue();
+					// Schema-per-tenant defaults the platform schema, so the framework's own tables and
+					// the operator tables land there and not in the database default.
+					assertThat(tableExistsInSchema(platform, "PLATFORM", "job_locks")).isTrue();
+					assertThat(tableExistsInSchema(platform, "PLATFORM", "tenant_job_run")).isTrue();
+					assertThat(tableExistsInSchema(platform, "PLATFORM", "audit_entries")).isTrue();
+					assertThat(tableExistsInSchema(platform, "PUBLIC", "job_locks")).isFalse();
 					// Its own history, so the framework's versions cannot collide with the
 					// application's own Flyway history.
-					assertThat(tableExists(platform, PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE)).isTrue();
+					assertThat(tableExistsInSchema(platform, "PLATFORM",
+							PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE)).isTrue();
 				});
 	}
 
@@ -639,17 +649,12 @@ class TenantDataAutoConfigurationTest {
 		}
 	}
 
-	/** Whether the given table exists in the PUBLIC schema of the given database. */
-	private static boolean tableExists(DataSource dataSource, String table) {
-		try (Connection connection = dataSource.getConnection();
-				Statement statement = connection.createStatement();
-				ResultSet rows = statement.executeQuery("SELECT count(*) FROM information_schema.tables "
-						+ "WHERE table_schema = 'PUBLIC' AND upper(table_name) = '" + table.toUpperCase() + "'")) {
-			rows.next();
-			return rows.getInt(1) == 1;
-		} catch (SQLException e) {
-			throw new IllegalStateException("Could not inspect the platform schema for table " + table, e);
-		}
+	/** Every table the framework registry declares, in declaration order. */
+	private static List<TenantTableDescriptor> frameworkTables() {
+		List<TenantTableDescriptor> all = new ArrayList<>(FrameworkTenantTables.ALL);
+		all.addAll(FrameworkTenantTables.PLATFORM);
+		return all;
 	}
+
 }
 

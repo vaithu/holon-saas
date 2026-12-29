@@ -96,18 +96,19 @@ public class TenantSchemaInitializer {
 	/** Flyway SQL migration locations. */
 	private String[] migrationLocations = {"classpath:db/tenant-migration"};
 
+	/**
+	 * The classpath location of the operator tables (audit, billing, quota) in their per-tenant
+	 * shape. Added to the tenant locations under
+	 * {@link com.holonplatform.multitenant.data.TenantSchemaStrategy#DATABASE_PER_TENANT} only,
+	 * where every tenant owns a database and therefore keeps its own operator rows; every other
+	 * strategy creates them once, in platform scope, from {@code db/platform-migration}.
+	 */
+	public static final String OPERATOR_TABLES_LOCATION = "classpath:db/tenant-operator-tables";
+
 	/** Flyway placeholders; empty by default. See {@link #setPlaceholders(Map)}. */
 	private Map<String, String> placeholders = Map.of();
 
-	/**
-	 * The classpath location of the script that moves a tenant schema's operator tables into the
-	 * platform schema. Added to the tenant locations only when
-	 * {@code holon.tenant.data.operator-tables-in-platform} is true.
-	 */
-	public static final String OPERATOR_TABLES_MOVE_LOCATION = "classpath:db/tenant-operator-move";
-
-	/** Placeholder the move script uses for the platform schema name. */
-	public static final String PLATFORM_SCHEMA_PLACEHOLDER = "platformSchema";
+	
 
 	/** Whether to call {@code baselineOnMigrate} for pre-existing schemas. */
 	private boolean baselineOnMigrate = true;
@@ -186,9 +187,9 @@ public class TenantSchemaInitializer {
 	}
 
 	/**
-	 * Sets the Flyway placeholders for the tenant migrations. The framework uses
-	 * {@link #PLATFORM_SCHEMA_PLACEHOLDER} for the operator-table move script; an application may
-	 * add its own.
+	 * Sets the Flyway placeholders for the tenant migrations. The framework's own tenant scripts
+	 * need none — the operator tables are created by the platform migration, not by a tenant
+	 * script — but an application may add its own.
 	 *
 	 * @param placeholders the placeholders; {@code null} clears them
 	 */

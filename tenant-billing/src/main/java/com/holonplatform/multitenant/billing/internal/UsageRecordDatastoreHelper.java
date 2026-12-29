@@ -41,8 +41,10 @@ public class UsageRecordDatastoreHelper {
 
     public Optional<UsageRecord> findById(String usageId) {
         Objects.requireNonNull(usageId, "usageId must not be null");
-        try (Stream<UsageRecord> results =
-                     helper.findTop(1, QueryFilter.eq(UsageRecordProperties.USAGE_ID, usageId))) {
+        try (Stream<UsageRecord> results = helper.findTop(1,
+                QueryFilter.eq(UsageRecordProperties.USAGE_ID, usageId)
+                        .and(QueryFilter.eq(UsageRecordProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("read a usage record"))))) {
             return results.findFirst();
         }
     }

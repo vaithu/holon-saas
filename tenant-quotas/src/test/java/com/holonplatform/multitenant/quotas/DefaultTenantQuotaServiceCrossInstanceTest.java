@@ -9,7 +9,10 @@ import com.holonplatform.multitenant.quotas.exception.QuotaExceededException;
 import com.holonplatform.multitenant.quotas.internal.DefaultTenantQuotaService;
 import com.holonplatform.multitenant.quotas.internal.JpaQuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.internal.TenantQuotaUsageRepository;
+import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
+import org.springframework.orm.jpa.SharedEntityManagerCreator;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -118,7 +121,9 @@ class DefaultTenantQuotaServiceCrossInstanceTest {
     private static JpaQuotaUsageCounterStore store(ApplicationContext ctx) {
         TenantQuotaUsageRepository repository = HolonSaasRepositoryFactory.create(
                 TenantQuotaUsageRepository.class, ctx.getBean(EntityManagerFactory.class), ctx);
-        return new JpaQuotaUsageCounterStore(repository);
+        return new JpaQuotaUsageCounterStore(repository,
+                SharedEntityManagerCreator.createSharedEntityManager(ctx.getBean(EntityManagerFactory.class)),
+                ctx.getBean(PlatformTransactionManager.class));
     }
 
     private static DefaultTenantQuotaService service(ApplicationContext ctx,
@@ -160,6 +165,9 @@ class DefaultTenantQuotaServiceCrossInstanceTest {
                 .withBean(DataSource.class, () -> typedDataSource)
                 .withPropertyValues(
                         "spring.jpa.hibernate.ddl-auto=create-drop",
+                        // The counters are operator data: the entity maps them into the platform schema,
+                        // so Hibernate has to create that schema along with the table.
+                        "spring.jpa.properties.hibernate.hbm2ddl.create_namespaces=true",
                         "spring.jpa.open-in-view=false",
                         "spring.jpa.properties.jakarta.persistence.validation.mode=none",
                         "spring.jpa.properties.hibernate.integration.beanvalidation=false")

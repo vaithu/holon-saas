@@ -17,6 +17,13 @@ import java.util.Set;
  * files or the (Markdown, therefore not mechanically checkable) new-app checklist. This class
  * makes the list a compile-time-checkable Java constant instead.
  *
+ * <h2>What is deliberately not here</h2>
+ * <p>Audit, billing and quota are operator data: those tables are created once, for every tenant,
+ * in the platform schema and are listed in {@link FrameworkPlatformTableNames}. They are not
+ * reserved names in a tenant schema, because they no longer exist in one. Under
+ * {@code DATABASE_PER_TENANT} the framework adds {@code db/tenant-operator-tables} to the tenant
+ * locations, which creates them inside each tenant database instead.
+ *
  * <h2>Usage</h2>
  * <p>In a new application's own test suite:
  * <pre>{@code
@@ -55,14 +62,11 @@ public final class FrameworkReservedTableNames {
 
 	/**
 	 * Tables created by {@code V1.1__tenant_framework_module_tables.sql}, backing the optional
-	 * framework modules (tenant-users, tenant-audit, tenant-billing, tenant-permissions,
-	 * tenant-quotas/plan-settings, tenant-whatsapp-messaging).
+	 * framework modules (tenant-users, tenant-invitations, tenant-whatsapp-messaging,
+	 * tenant-permissions, tenant-settings).
 	 */
 	public static final Set<String> MODULE_TABLES = Set.of(
 			"tenant_users",
-			"audit_entries",
-			"tenant_billing_invoice",
-			"tenant_billing_subscription",
 			"user_invitation",
 			"whatsapp_conversation",
 			"whatsapp_message",
@@ -97,59 +101,31 @@ public final class FrameworkReservedTableNames {
 			"tenant_lifecycle_event");
 
 	/**
-	 * Tables created by {@code V1.5__billing_metering.sql} — usage records, invoice line items,
-	 * the gap-free invoice-number sequence, webhook de-duplication, payment profiles and dunning
-	 * state.
+	 * The one billing table created by {@code V1.5__billing_metering.sql} — the gap-free
+	 * invoice-number sequence, which is per tenant by design and therefore stays in the tenant
+	 * schema while the rest of the billing ledger lives in the platform schema.
 	 */
 	public static final Set<String> BILLING_TABLES = Set.of(
-			"tenant_billing_usage_record",
-			"tenant_billing_invoice_line_item",
-			"tenant_billing_invoice_sequence",
-			"tenant_billing_webhook_event",
-			"tenant_billing_payment_profile",
-			"tenant_billing_dunning");
+			"tenant_billing_invoice_sequence");
 
 	/**
-	 * Tables created by {@code V1.8__billing_receipts_and_upgrades.sql} — the receipt issued when
-	 * an invoice is settled, and the pending plan upgrade an upgrade checkout records until its
-	 * invoice is paid.
-	 */
-	public static final Set<String> CHECKOUT_TABLES = Set.of(
-			"tenant_billing_payment_receipt",
-			"tenant_billing_plan_upgrade");
-
-	/**
-	 * Tables created by {@code V1.9__billing_refunds.sql} — the record of what a refund returned,
-	 * written before the gateway is asked and completed with its answer.
-	 */
-	public static final Set<String> REFUND_TABLES = Set.of(
-			"tenant_billing_payment_refund");
-
-	/**
-	 * Tables created by {@code V1.6__operations.sql} — the cluster-wide job lock and the
-	 * multi-instance-safe quota usage ledger.
+	 * Tables created by {@code V1.6__operations.sql} — the cluster-wide job lock, addressed
+	 * through whatever connection the tenant-aware DataSource hands out, so it exists in every
+	 * schema. The quota usage ledger that used to be created here is operator data and now lives
+	 * in the platform schema.
 	 */
 	public static final Set<String> OPERATIONS_TABLES = Set.of(
-			"job_locks",
-			"tenant_quota_usage");
-
-	/**
-	 * Tables created by {@code V1.7__audit_chain_head.sql} — the per-tenant audit hash-chain
-	 * head that serialises audit writes so concurrent writers cannot fork the chain.
-	 */
-	public static final Set<String> AUDIT_TABLES = Set.of(
-			"tenant_audit_chain_head");
+			"job_locks");
 
 	/**
 	 * The complete set of reserved tenant-schema table names — the union of {@link #BASELINE},
 	 * {@link #MODULE_TABLES}, {@link #IDENTITY_TABLES}, {@link #LIFECYCLE_TABLES},
-	 * {@link #BILLING_TABLES}, {@link #CHECKOUT_TABLES}, {@link #REFUND_TABLES},
-	 * {@link #OPERATIONS_TABLES} and {@link #AUDIT_TABLES}. This is the set a new application
+	 * {@link #BILLING_TABLES} and {@link #OPERATIONS_TABLES}. This is the set a new application
 	 * should check its own table names against.
 	 */
 	public static final Set<String> ALL = java.util.stream.Stream
 			.of(BASELINE, MODULE_TABLES, IDENTITY_TABLES, LIFECYCLE_TABLES, BILLING_TABLES,
-					CHECKOUT_TABLES, REFUND_TABLES, OPERATIONS_TABLES, AUDIT_TABLES)
+					OPERATIONS_TABLES)
 			.flatMap(Set::stream)
 			.collect(java.util.stream.Collectors.toUnmodifiableSet());
 }

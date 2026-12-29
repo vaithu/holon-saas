@@ -50,13 +50,6 @@ public class PlatformSchemaInitializer implements InitializingBean {
 	/** The classpath location the framework's platform migrations ship on. */
 	public static final String DEFAULT_LOCATION = "classpath:db/platform-migration";
 
-	/**
-	 * The classpath location of the operator tables (audit, billing, quota) in the platform
-	 * schema. Added to the platform locations only when
-	 * {@code holon.tenant.data.operator-tables-in-platform} is true.
-	 */
-	public static final String OPERATOR_TABLES_LOCATION = "classpath:db/platform-operator-migration";
-
 	private static final Logger log = LoggerFactory.getLogger(PlatformSchemaInitializer.class);
 
 	/**

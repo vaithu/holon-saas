@@ -71,31 +71,10 @@ class FrameworkReservedTableNamesSyncTest {
 	}
 
 	@Test
-	void checkoutTables_matchActualMigrationScript() throws IOException {
-		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.8__billing_receipts_and_upgrades.sql");
-
-		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.CHECKOUT_TABLES);
-	}
-
-	@Test
-	void refundTables_matchActualMigrationScript() throws IOException {
-		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.9__billing_refunds.sql");
-
-		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.REFUND_TABLES);
-	}
-
-	@Test
 	void operationsTables_matchActualMigrationScript() throws IOException {
 		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.6__operations.sql");
 
 		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.OPERATIONS_TABLES);
-	}
-
-	@Test
-	void auditTables_matchActualMigrationScript() throws IOException {
-		Set<String> tablesInScript = tableNamesIn("db/tenant-migration/V1.7__audit_chain_head.sql");
-
-		assertThat(tablesInScript).isEqualTo(FrameworkReservedTableNames.AUDIT_TABLES);
 	}
 
 	@Test
@@ -108,10 +87,7 @@ class FrameworkReservedTableNamesSyncTest {
 				"db/tenant-migration/V1.3__api_keys_and_sessions.sql",
 				"db/tenant-migration/V1.4__tenant_lifecycle.sql",
 				"db/tenant-migration/V1.5__billing_metering.sql",
-				"db/tenant-migration/V1.6__operations.sql",
-				"db/tenant-migration/V1.7__audit_chain_head.sql",
-				"db/tenant-migration/V1.8__billing_receipts_and_upgrades.sql",
-				"db/tenant-migration/V1.9__billing_refunds.sql" }) {
+				"db/tenant-migration/V1.6__operations.sql" }) {
 			everyTableInScripts.addAll(tableNamesIn(script));
 		}
 

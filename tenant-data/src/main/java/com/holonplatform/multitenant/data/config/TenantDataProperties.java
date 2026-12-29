@@ -4,6 +4,8 @@ import com.holonplatform.multitenant.config.ConfigurationChecks;
 import com.holonplatform.multitenant.data.DatabaseDialect;
 import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -38,6 +40,8 @@ import java.util.Arrays;
 @ConfigurationProperties(prefix = "holon.tenant.data")
 public class TenantDataProperties implements InitializingBean {
 
+	private static final Logger log = LoggerFactory.getLogger(TenantDataProperties.class);
+
 	/**
 	 * Data isolation strategy. Default: {@link TenantSchemaStrategy#SCHEMA_PER_TENANT}.
 	 * {@link TenantSchemaStrategy#DATABASE_PER_TENANT} requires an application-supplied
@@ -59,27 +63,21 @@ public class TenantDataProperties implements InitializingBean {
 	 * default schema. Default: {@code null} (the database default, which is what this framework
 	 * has always used).
 	 *
-	 * <p>Set it to keep operator data — the tenant registry, the framework's platform tables and,
-	 * where they are split out, audit, billing and quota — in one schema of its own while every
-	 * tenant keeps a schema of its own. The default provider creates the schema on first use if
-	 * it does not exist; an application whose database user may not run DDL creates it itself.
+	 * <p>Set it to keep operator data — the tenant registry, the framework's platform tables and
+	 * the operator tables (audit, billing and quota) — in one schema of its own while every tenant
+	 * keeps a schema of its own. The default provider creates the schema on first use if it does
+	 * not exist; an application whose database user may not run DDL creates it itself.
+	 *
+	 * <p>Under {@link TenantSchemaStrategy#SCHEMA_PER_TENANT} — where no tenant schema could hold
+	 * the operator tables — it defaults to
+	 * {@link com.holonplatform.multitenant.PlatformSchema#MARKER} and a warning says so. Ignored
+	 * for routing under {@link TenantSchemaStrategy#DATABASE_PER_TENANT}, where each tenant
+	 * database keeps its own operator tables.
 	 *
 	 * <p>It must not be a name {@link com.holonplatform.multitenant.data.SchemaNameResolver}
 	 * would produce for a tenant, or that tenant's data and the platform's would share a schema.
 	 */
 	private String platformSchema;
-
-	/**
-	 * Whether the operator tables (audit, billing, quota) live in the platform schema instead of
-	 * in every tenant schema. Default: {@code false} (they stay per tenant, as they always have).
-	 *
-	 * <p>Requires {@link #platformSchema}. When true, the framework creates those tables in the
-	 * platform schema at startup and every tenant migration moves that schema's existing rows
-	 * there and drops the tables. Turning it on for an existing deployment is therefore a data
-	 * move that only completes once <em>every</em> tenant has been migrated; until then a tenant
-	 * that has not been migrated still has its operator rows in its own schema.
-	 */
-	private boolean operatorTablesInPlatform;
 
 	/** Maximum number of simultaneously cached per-tenant HikariCP pools. Default: 200. */
 	private int maxPools = 200;
@@ -213,9 +211,6 @@ public class TenantDataProperties implements InitializingBean {
 	public String getPlatformSchema() { return platformSchema; }
 	public void setPlatformSchema(String platformSchema) { this.platformSchema = platformSchema; }
 
-	public boolean isOperatorTablesInPlatform() { return operatorTablesInPlatform; }
-	public void setOperatorTablesInPlatform(boolean operatorTablesInPlatform) { this.operatorTablesInPlatform = operatorTablesInPlatform; }
-
 	public int getMaxPools() { return maxPools; }
 	public void setMaxPools(int maxPools) { this.maxPools = maxPools; }
 
@@ -257,6 +252,7 @@ public class TenantDataProperties implements InitializingBean {
 	 * is meaningful to HikariCP: no idle timeout, and no maximum lifetime.
 	 */
 	public void validate() {
+		applyPlatformSchemaDefault();
 		ConfigurationChecks.requireNotNull(schemaStrategy, "holon.tenant.data.schema-strategy");
 		ConfigurationChecks.requireNotNull(dialect, "holon.tenant.data.dialect");
 		ConfigurationChecks.requirePositive(maxPools, "holon.tenant.data.max-pools");
@@ -278,17 +274,36 @@ public class TenantDataProperties implements InitializingBean {
 						+ e.getMessage(), e);
 			}
 		}
-		// The move script addresses the platform tables as ${platformSchema}; without a name there
-		// is nothing to move them into, and Flyway would fail on an unresolved placeholder at the
-		// first tenant migration instead of here, with a message that names neither property.
-		ConfigurationChecks.require(!operatorTablesInPlatform || (platformSchema != null && !platformSchema.isBlank()),
-				"holon.tenant.data.operator-tables-in-platform",
-				"requires holon.tenant.data.platform-schema, because the tenant migration addresses the platform tables by that name",
-				platformSchema);
+
 		ConfigurationChecks.requireNotBlank(platformMigration.getHistoryTable(),
 				"holon.tenant.data.platform-migration.history-table");
 		ConfigurationChecks.requireNotBlank(platformMigration.getBaselineVersion(),
 				"holon.tenant.data.platform-migration.baseline-version");
+	}
+
+	/**
+	 * Gives a schema-per-tenant deployment the platform schema its operator tables need.
+	 *
+	 * <p>Audit, billing and quota are operator data: one copy for every tenant, in the platform
+	 * schema, addressed with a schema-qualified name. No tenant schema can hold them, so a
+	 * schema-per-tenant deployment must have one — and the documented name is
+	 * {@link com.holonplatform.multitenant.PlatformSchema#MARKER}. Defaulting it (rather than
+	 * failing startup) keeps every deployment that never set the property working; the warning
+	 * says where the operator tables now live, because a deployment that already had them in its
+	 * tenant schemas will not find those rows there.
+	 *
+	 * <p>{@code SHARED} and {@code DATABASE_PER_TENANT} keep their operator tables in the shared
+	 * schema and in each tenant database respectively, so neither gets a default.
+	 */
+	private void applyPlatformSchemaDefault() {
+		if (schemaStrategy == TenantSchemaStrategy.SCHEMA_PER_TENANT
+				&& (platformSchema == null || platformSchema.isBlank())) {
+			platformSchema = com.holonplatform.multitenant.PlatformSchema.MARKER;
+			log.warn("holon.tenant.data.platform-schema is not set, so audit, billing and quota tables "
+					+ "are created once for every tenant in the '{}' schema and addressed there. Set the "
+					+ "property to name a different schema. Operator rows a deployment already kept in its "
+					+ "tenant schemas are not migrated.", platformSchema);
+		}
 	}
 
 	@Override

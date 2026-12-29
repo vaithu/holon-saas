@@ -25,29 +25,15 @@ import java.util.Optional;
  * implementation's auto-commit behaviour: each statement commits (or rolls back) on its own, and
  * a constraint violation during lazy seeding cannot mark a caller's transaction rollback-only. It
  * also guarantees the connection is checked out while the caller's {@code TenantContext} is
- * still in effect, so the counters stay in the tenant's schema. No platform scope is opened here
- * except by the health probe in {@link JpaQuotaUsageCounterStore#isReachable()}.
+ * still in effect, so the statement runs on that tenant's connection. The counters themselves
+ * are operator data and are addressed in the platform schema, so no tenant schema needs them. No
+ * platform scope is opened here except by the health probe in
+ * {@link JpaQuotaUsageCounterStore#isReachable()}.
  *
  * @since 1.1.0
  */
-public interface TenantQuotaUsageRepository extends JpaRepository<TenantQuotaUsageEntity, TenantQuotaUsageId> {
-
-    /**
-     * Inserts the seed row for a counter. The composite primary key is the arbiter: when another
-     * instance seeded the same pair first, the database rejects the insert and Spring translates
-     * the failure to a {@code DataIntegrityViolationException}, which the caller swallows as
-     * "the row is already there".
-     *
-     * <p>Native query because JPQL has no {@code INSERT} statement.
-     */
-    @Modifying
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    @Query(value = "INSERT INTO tenant_quota_usage (tenant_id, quota_key, used_units, updated_at) "
-            + "VALUES (:tenantId, :quotaKey, :usedUnits, :updatedAt)", nativeQuery = true)
-    int insertIfAbsent(@Param("tenantId") String tenantId,
-                       @Param("quotaKey") String quotaKey,
-                       @Param("usedUnits") long usedUnits,
-                       @Param("updatedAt") Instant updatedAt);
+public interface TenantQuotaUsageRepository
+        extends JpaRepository<TenantQuotaUsageEntity, TenantQuotaUsageId> {
 
     /**
      * Increments an unlimited counter. Counting still happens so reconciliation and metrics see

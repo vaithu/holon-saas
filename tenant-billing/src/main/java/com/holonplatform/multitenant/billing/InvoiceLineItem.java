@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing;
 
+import jakarta.persistence.IdClass;
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -27,8 +29,9 @@ import java.util.Objects;
 // this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
 // knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
 // is what keeps it out of a consuming application's way.
+@IdClass(InvoiceLineItemId.class)
 @Entity(name = "invoicelineitem")
-@Table(name = "tenant_billing_invoice_line_item", indexes = {
+@Table(name = "tenant_billing_invoice_line_item", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_line_item_invoice", columnList = "INVOICE_ID"),
         @Index(name = "idx_tenant_billing_line_item_tenant", columnList = "TENANT_ID")
 })
@@ -41,6 +44,7 @@ public class InvoiceLineItem {
     @Column(name = "INVOICE_ID", nullable = false, length = 100)
     private String invoiceId;
 
+    @Id
     @Column(name = "TENANT_ID", nullable = false, length = 100)
     private String tenantId;
 

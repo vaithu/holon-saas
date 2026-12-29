@@ -135,10 +135,15 @@ tenant-discriminated tables are read or deleted, always with a `WHERE tenant_id 
 existing table with no tenant column is reported by `uncoveredTables(...)` and makes
 `canErase(...)` false instead of being touched unfiltered. In schema-per-tenant and
 database-per-tenant deployments the tenant connection is already scoped, so every existing table is
-covered. Tables of modules the deployment does not use do not exist and are skipped; an
+covered. The operator tables (`FrameworkTenantTables.PLATFORM`: audit, billing, quota) are the one
+exception in a schema-per-tenant deployment: dropping the tenant schema does not touch them, so they
+are read and deleted through the *platform* connection with the same tenant predicate. Tables of
+modules the deployment does not use do not exist and are skipped; an
 implementation that finds no table at all reports `canErase == false`, because a participant that
-would erase nothing is not an erasure participant. Erasure runs in one transaction and is
-idempotent. `tenant-admin` bridges this to `TenantDataPurger` (`canPurge` → `canErase`) and
+would erase nothing is not an erasure participant. Erasure is idempotent, and each connection's
+statements commit on their own — tenant schema first, platform second — with no distributed
+transaction between the two, so a failure after the first commit leaves the operator rows for the
+caller's retry. `tenant-admin` bridges this to `TenantDataPurger` (`canPurge` → `canErase`) and
 to the built-in exporters, which write one dataset per framework table and therefore count as
 exporting tenant data.
 
@@ -281,13 +286,15 @@ The existing subscription/invoice ledger API is unchanged; `markPastDue`, `react
   lock is counted as a skip and never replaces the last executed run. Without JPA, or with
   `holon.tenant.job-runs.enabled=false`, the no-op recorder keeps every job running and records
   nothing. The console's scheduled jobs screen reads it.
-  **Both platform tables are created by the framework**: `PlatformSchemaInitializer` (`tenant-data`)
+  **Every platform table is created by the framework**: `PlatformSchemaInitializer` (`tenant-data`)
   applies `classpath:db/platform-migration` to the platform schema at startup, in its own Flyway
   history table (`tenant_platform_schema_history`), so its versions cannot collide with the
-  tenant-schema history or with an application's own scripts. An application that provisions the
-  platform schema itself switches that off with
-  `holon.tenant.data.platform-migration.enabled=false` and then owns `job_locks` and
-  `tenant_job_run` (`FrameworkPlatformTableNames.ALL` is the exact list).
+  tenant-schema history or with an application's own scripts. `V1` creates `job_locks` and
+  `tenant_job_run`; `V2` creates the operator tables — the audit, billing and quota rows of every
+  tenant, which the tenant-schema scripts no longer create at all. An application that provisions
+  the platform schema itself switches that off with
+  `holon.tenant.data.platform-migration.enabled=false` and then owns all of them
+  (`FrameworkPlatformTableNames.ALL` is the exact list).
 - **Cache invalidation broadcast** — Redis transport in `tenant-cache-redis` for cross-instance
   invalidation.
 

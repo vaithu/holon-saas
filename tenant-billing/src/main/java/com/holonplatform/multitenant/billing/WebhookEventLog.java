@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing;
 
+import jakarta.persistence.IdClass;
+import com.holonplatform.multitenant.PlatformSchema;
 import com.holonplatform.multitenant.billing.webhook.PaymentWebhookEventType;
 
 import jakarta.persistence.Column;
@@ -28,8 +30,9 @@ import java.util.Objects;
 // this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
 // knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
 // is what keeps it out of a consuming application's way.
+@IdClass(WebhookEventLogId.class)
 @Entity(name = "webhookeventlog")
-@Table(name = "tenant_billing_webhook_event", indexes = {
+@Table(name = "tenant_billing_webhook_event", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "uq_tenant_billing_webhook_event", columnList = "PROVIDER_ID, EVENT_ID", unique = true),
         @Index(name = "idx_tenant_billing_webhook_tenant", columnList = "TENANT_ID, RESOURCE_ID, OCCURRED_AT")
 })
@@ -49,6 +52,7 @@ public class WebhookEventLog {
     @Column(name = "EVENT_TYPE", nullable = false, length = 50)
     private PaymentWebhookEventType eventType;
 
+    @Id
     @Column(name = "TENANT_ID", nullable = false, length = 100)
     private String tenantId;
 

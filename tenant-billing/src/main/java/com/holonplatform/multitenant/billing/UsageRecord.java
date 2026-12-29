@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing;
 
+import jakarta.persistence.IdClass;
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -30,8 +32,9 @@ import java.util.UUID;
 // this entity then fails at runtime with "Could not resolve root entity", because Hibernate only
 // knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
 // is what keeps it out of a consuming application's way.
+@IdClass(UsageRecordId.class)
 @Entity(name = "usagerecord")
-@Table(name = "tenant_billing_usage_record", indexes = {
+@Table(name = "tenant_billing_usage_record", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_usage_tenant", columnList = "TENANT_ID"),
         @Index(name = "idx_tenant_billing_usage_period", columnList = "TENANT_ID, STATUS, OCCURRED_AT"),
         @Index(name = "uq_tenant_billing_usage_idem", columnList = "TENANT_ID, IDEMPOTENCY_KEY", unique = true)
@@ -42,6 +45,7 @@ public class UsageRecord {
     @Column(name = "USAGE_ID", nullable = false, length = 100)
     private String usageId;
 
+    @Id
     @Column(name = "TENANT_ID", nullable = false, length = 100)
     private String tenantId;
 

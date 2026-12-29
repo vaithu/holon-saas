@@ -5,7 +5,12 @@ import com.holonplatform.multitenant.TenantContext;
 import com.holonplatform.multitenant.quotas.exception.QuotaStoreException;
 import com.holonplatform.multitenant.quotas.internal.JpaQuotaUsageCounterStore;
 import com.holonplatform.multitenant.quotas.internal.TenantQuotaUsageRepository;
+import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
+import org.springframework.orm.jpa.SharedEntityManagerCreator;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionOperations;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -186,12 +191,13 @@ class JpaQuotaUsageCounterStoreTest {
         TenantQuotaUsageRepository repository = Mockito.mock(TenantQuotaUsageRepository.class);
         when(repository.findUsedUnits(ArgumentMatchers.anyString(), ArgumentMatchers.anyString()))
                 .thenThrow(new IllegalStateException("database down"));
-        when(repository.insertIfAbsent(ArgumentMatchers.anyString(), ArgumentMatchers.anyString(),
-                ArgumentMatchers.anyLong(), ArgumentMatchers.any(Instant.class)))
-                .thenThrow(new IllegalStateException("database down"));
         when(repository.probe()).thenThrow(new IllegalStateException("database down"));
 
-        JpaQuotaUsageCounterStore brokenStore = new JpaQuotaUsageCounterStore(repository);
+        EntityManager entityManager = Mockito.mock(EntityManager.class);
+        Mockito.doThrow(new IllegalStateException("database down")).when(entityManager).persist(Mockito.any());
+
+        JpaQuotaUsageCounterStore brokenStore = new JpaQuotaUsageCounterStore(repository, entityManager,
+                noTransaction());
 
         assertThatThrownBy(() -> brokenStore.tryReserve(TENANT, KEY, 1L, 5L, 0L))
                 .isInstanceOf(QuotaStoreException.class);
@@ -209,9 +215,6 @@ class JpaQuotaUsageCounterStoreTest {
         AtomicBoolean incrementSawPlatformScope = new AtomicBoolean(true);
         AtomicBoolean probeSawPlatformScope = new AtomicBoolean(false);
 
-        when(repository.insertIfAbsent(ArgumentMatchers.anyString(), ArgumentMatchers.anyString(),
-                ArgumentMatchers.anyLong(), ArgumentMatchers.any(Instant.class)))
-                .thenReturn(1);
         when(repository.incrementGuarded(ArgumentMatchers.anyString(), ArgumentMatchers.anyString(),
                 ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(), ArgumentMatchers.any(Instant.class)))
                 .thenAnswer(invocation -> {
@@ -225,7 +228,8 @@ class JpaQuotaUsageCounterStoreTest {
         when(repository.findUsedUnits(ArgumentMatchers.anyString(), ArgumentMatchers.anyString()))
                 .thenReturn(Optional.of(0L));
 
-        JpaQuotaUsageCounterStore store = new JpaQuotaUsageCounterStore(repository);
+        JpaQuotaUsageCounterStore store = new JpaQuotaUsageCounterStore(repository,
+                Mockito.mock(EntityManager.class), noTransaction());
 
         assertThat(store.tryReserve(TENANT, KEY, 1L, 5L, 0L)).isTrue();
         assertThat(incrementSawPlatformScope.get())
@@ -245,7 +249,9 @@ class JpaQuotaUsageCounterStoreTest {
     private static JpaQuotaUsageCounterStore store(ApplicationContext ctx) {
         TenantQuotaUsageRepository repository = HolonSaasRepositoryFactory.create(
                 TenantQuotaUsageRepository.class, ctx.getBean(EntityManagerFactory.class), ctx);
-        return new JpaQuotaUsageCounterStore(repository);
+        return new JpaQuotaUsageCounterStore(repository,
+                SharedEntityManagerCreator.createSharedEntityManager(ctx.getBean(EntityManagerFactory.class)),
+                ctx.getBean(PlatformTransactionManager.class));
     }
 
     private static void runWithJpa(Consumer<ApplicationContext> assertions) {
@@ -266,6 +272,9 @@ class JpaQuotaUsageCounterStoreTest {
                 .withBean(DataSource.class, () -> typedDataSource)
                 .withPropertyValues(
                         "spring.jpa.hibernate.ddl-auto=create-drop",
+                        // The counters are operator data: the entity maps them into the platform schema,
+                        // so Hibernate has to create that schema along with the table.
+                        "spring.jpa.properties.hibernate.hbm2ddl.create_namespaces=true",
                         "spring.jpa.open-in-view=false",
                         "spring.jpa.properties.jakarta.persistence.validation.mode=none",
                         "spring.jpa.properties.hibernate.integration.beanvalidation=false")
@@ -277,5 +286,18 @@ class JpaQuotaUsageCounterStoreTest {
 
     @EntityScan("com.holonplatform.multitenant.quotas.internal")
     static class EntityScanConfig {
+    }
+
+    /**
+     * Runs the seed insert's callback without a transaction: these tests assert on the store's
+     * routing and failure handling, not on transaction management.
+     */
+    private static TransactionOperations noTransaction() {
+        return new TransactionOperations() {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) {
+                return action.doInTransaction(null);
+            }
+        };
     }
 }

@@ -50,6 +50,9 @@ holon:
       schema-strategy: SCHEMA_PER_TENANT
       dialect: H2
       schema-prefix: "tenant_"
+      # Required with SCHEMA_PER_TENANT: audit, billing and quota are operator data and live once,
+      # for every tenant, in this schema. The framework creates it on first use.
+      platform-schema: platform
       auto-create-schema: true
       migration-locations: classpath:db/tenant-migration
       # Deliberately tiny so that F24's eviction is observable after a few clicks rather than

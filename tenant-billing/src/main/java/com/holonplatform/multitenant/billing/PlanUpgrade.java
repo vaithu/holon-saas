@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing;
 
+import jakarta.persistence.IdClass;
+import com.holonplatform.multitenant.PlatformSchema;
 import com.holonplatform.multitenant.TenantPlan;
 
 import jakarta.persistence.Column;
@@ -30,8 +32,9 @@ import java.util.Objects;
  * after-commit {@code TenantPlanChangedEvent} is what keeps the tenant record - and therefore
  * feature and quota checks - in step. This row only says which change is owed.
  */
+@IdClass(PlanUpgradeId.class)
 @Entity(name = "planupgrade")
-@Table(name = "tenant_billing_plan_upgrade", indexes = {
+@Table(name = "tenant_billing_plan_upgrade", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_upgrade_tenant", columnList = "TENANT_ID"),
         @Index(name = "idx_tenant_billing_upgrade_status", columnList = "TENANT_ID, STATUS")
 })
@@ -42,6 +45,7 @@ public class PlanUpgrade {
     @Column(name = "UPGRADE_ID", nullable = false, length = 100)
     private String upgradeId;
 
+    @Id
     @Column(name = "TENANT_ID", nullable = false, length = 100)
     private String tenantId;
 

@@ -4,11 +4,9 @@
 -- The operator tables: audit, billing and quota rows for EVERY tenant, in the
 -- platform schema, instead of a copy per tenant schema.
 --
--- Applied by PlatformSchemaInitializer only when
--- holon.tenant.data.operator-tables-in-platform is true, and only together with
--- holon.tenant.data.platform-schema. It is deliberately NOT in
--- db/platform-migration: a deployment that keeps the per-tenant layout must not
--- get these tables.
+-- Part of the normal platform migration path: this runs on every start, in
+-- platform scope, next to V1's job_locks and tenant_job_run. The tenant
+-- scripts no longer create these tables at all.
 --
 -- Keys are tenant-scoped on purpose. Invoice numbers come from a per-tenant
 -- sequence ("INV-000042"), so two tenants both have INV-000001; every id derived
@@ -16,14 +14,15 @@
 -- invoice id, refund "RFD-" + invoice id + n). A single-column primary key would
 -- therefore reject the second tenant's rows, and every lookup or update that
 -- filters on the bare id would hit another tenant's row. The primary keys and
--- unique indexes below carry TENANT_ID for exactly that reason.
+-- unique indexes below carry TENANT_ID for exactly that reason, and the JPA
+-- entities declare the matching composite ids.
 --
--- audit_entries keeps its per-tenant identity column and gains tenant_id into
--- the key, so existing rows can be copied with their ids unchanged: nothing that
--- references an audit entry references its id, and the hash chain is built from
--- entry_hash / previous_hash, not from ids.
+-- audit_entries keeps its identity column and gains tenant_id into the key: the
+-- identity is shared by every tenant in this table, so ids stay globally unique,
+-- and nothing references an audit entry by its id - the hash chain is built from
+-- entry_hash / previous_hash.
 --
--- NOT moved here, on purpose:
+-- NOT created here, on purpose:
 --   * tenant_billing_invoice_sequence - the gap-free numbering counter is per
 --     tenant and stays in the tenant schema;
 --   * tenant_audit_log - a framework-reserved table no module maps, and it has

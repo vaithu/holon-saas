@@ -20,19 +20,13 @@ class FrameworkReservedTableNamesTest {
 				.containsAll(FrameworkReservedTableNames.IDENTITY_TABLES)
 				.containsAll(FrameworkReservedTableNames.LIFECYCLE_TABLES)
 				.containsAll(FrameworkReservedTableNames.BILLING_TABLES)
-				.containsAll(FrameworkReservedTableNames.CHECKOUT_TABLES)
-				.containsAll(FrameworkReservedTableNames.REFUND_TABLES)
 				.containsAll(FrameworkReservedTableNames.OPERATIONS_TABLES)
-				.containsAll(FrameworkReservedTableNames.AUDIT_TABLES)
 				.hasSize(FrameworkReservedTableNames.BASELINE.size()
 						+ FrameworkReservedTableNames.MODULE_TABLES.size()
 						+ FrameworkReservedTableNames.IDENTITY_TABLES.size()
 						+ FrameworkReservedTableNames.LIFECYCLE_TABLES.size()
 						+ FrameworkReservedTableNames.BILLING_TABLES.size()
-						+ FrameworkReservedTableNames.CHECKOUT_TABLES.size()
-						+ FrameworkReservedTableNames.REFUND_TABLES.size()
-						+ FrameworkReservedTableNames.OPERATIONS_TABLES.size()
-						+ FrameworkReservedTableNames.AUDIT_TABLES.size());
+						+ FrameworkReservedTableNames.OPERATIONS_TABLES.size());
 	}
 
 	@Test
@@ -46,9 +40,6 @@ class FrameworkReservedTableNamesTest {
 		assertThat(FrameworkReservedTableNames.MODULE_TABLES)
 				.containsExactlyInAnyOrder(
 						"tenant_users",
-						"audit_entries",
-						"tenant_billing_invoice",
-						"tenant_billing_subscription",
 						"user_invitation",
 						"whatsapp_conversation",
 						"whatsapp_message",
@@ -57,6 +48,18 @@ class FrameworkReservedTableNamesTest {
 						"tenant_custom_roles",
 						"tenant_setting_override",
 						"tenant_plan_setting_default");
+	}
+
+	@Test
+	void operatorTables_areNotReservedInATenantSchema() {
+		// Audit, billing and quota live once, for every tenant, in the platform schema. An
+		// application may therefore use these names in a tenant schema without colliding.
+		assertThat(FrameworkReservedTableNames.ALL)
+				.doesNotContain("audit_entries", "tenant_audit_chain_head", "tenant_quota_usage",
+						"tenant_billing_invoice", "tenant_billing_subscription");
+		assertThat(FrameworkPlatformTableNames.OPERATOR_TABLES)
+				.contains("audit_entries", "tenant_audit_chain_head", "tenant_quota_usage",
+						"tenant_billing_invoice", "tenant_billing_subscription");
 	}
 
 	@Test

@@ -16,6 +16,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,29 +33,39 @@ import java.util.Set;
  * {@link TenantSchemaStrategy#SHARED} deployment there is no schema to drop, and in a
  * {@link TenantSchemaStrategy#DATABASE_PER_TENANT} deployment the database belongs to the
  * application. This implementation isolates rows per table according to its
- * {@link TenantTableDescriptor}:
+ * {@link TenantTableDescriptor} and according to where the table lives:
  * <ul>
+ *   <li><strong>operator tables</strong> ({@link TenantTableDescriptor#platformScoped()}) hold
+ *       every tenant's rows in the platform schema, so they are read and deleted through the
+ *       platform connection ({@code registry.getDataSource(null)}) with a
+ *       {@code WHERE <tenantColumn> = ?} predicate — dropping the tenant schema does not touch
+ *       them, which is exactly why they need an erasure path of their own;</li>
  *   <li><strong>{@link TenantSchemaStrategy#SHARED}</strong> — the connection is the shared
  *       platform connection ({@code registry.getDataSource(null)}, mirroring
  *       {@code TenantAwareDataSource}), so only tenant-discriminated tables can be isolated:
- *       reads and deletes carry a {@code WHERE <tenantColumn> = ?} predicate. A schema-scoped
- *       table cannot be isolated here and is never read or deleted unfiltered; it is reported by
- *       {@link #uncoveredTables(String)} and makes {@link #canErase(String)} false so the caller
- *       sees what is in the way instead of silently erasing every tenant's rows.</li>
+ *       reads and deletes carry the same predicate. A schema-scoped table cannot be isolated here
+ *       and is never read or deleted unfiltered; it is reported by {@link #uncoveredTables(String)}
+ *       and makes {@link #canErase(String)} false so the caller sees what is in the way instead of
+ *       silently erasing every tenant's rows;</li>
  *   <li><strong>{@link TenantSchemaStrategy#SCHEMA_PER_TENANT} /
  *       {@link TenantSchemaStrategy#DATABASE_PER_TENANT}</strong> — the connection returned by
  *       {@code registry.getDataSource(tenantId)} is already scoped to one tenant's schema or
- *       database, so every existing table is covered and is read or deleted with no predicate.</li>
+ *       database, so every existing tenant-schema table is covered and is read or deleted with no
+ *       predicate. Under {@code DATABASE_PER_TENANT} the operator tables live in the tenant's own
+ *       database, so they are treated exactly like any other table there.</li>
  * </ul>
  *
  * <p>Tables declared by a registry that do not physically exist are skipped silently and are
  * not reported as uncovered: a deployment only creates the tables of the modules it uses, and a
  * missing table holds no rows to erase or export.
  *
- * <p>All tables are inspected on one connection per operation, and {@link #erase(String)} runs
- * every delete inside one transaction so a failure rolls the whole erasure back and propagates —
- * callers treat an exception as a failed disposition step and can safely retry, because erasing
- * an already-erased tenant deletes zero rows and still succeeds.
+ * <h2>Two connections, two transactions</h2>
+ * <p>When a deployment has both tenant-schema and platform tables, erasure and export run over
+ * two connections — the tenant's and the platform's — and there is no distributed transaction
+ * between them. Each connection's statements therefore commit on their own, tenant schema first.
+ * A failure after the first commit leaves the second location untouched; erasing is idempotent
+ * (erasing an already-erased tenant deletes zero rows and still succeeds), so a retry finishes the
+ * job. Callers treat an exception as a failed disposition step and must be prepared to retry.
  */
 public class SqlTenantTableDataAccess implements TenantTableDataAccess {
 
@@ -119,8 +130,8 @@ public class SqlTenantTableDataAccess implements TenantTableDataAccess {
 	@Override
 	public boolean canErase(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
-		try (Connection connection = dataSourceFor(tenantId).getConnection()) {
-			Inspection inspection = inspect(connection);
+		try (Locations locations = openLocations(tenantId)) {
+			Inspection inspection = inspect(locations);
 			// Fail closed on both counts. An existing table that cannot be isolated must not be
 			// ignored, and an implementation that found no table at all must not claim it can
 			// erase this tenant's data: a participant that would erase nothing is not an erasure
@@ -136,8 +147,8 @@ public class SqlTenantTableDataAccess implements TenantTableDataAccess {
 	@Override
 	public List<String> uncoveredTables(String tenantId) {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
-		try (Connection connection = dataSourceFor(tenantId).getConnection()) {
-			return inspect(connection).uncovered();
+		try (Locations locations = openLocations(tenantId)) {
+			return inspect(locations).uncovered();
 		} catch (SQLException e) {
 			// Fail closed: without a successful inspection we cannot claim any table is
 			// covered, so report every declared table as uncovered rather than claiming the
@@ -151,42 +162,12 @@ public class SqlTenantTableDataAccess implements TenantTableDataAccess {
 	@Override
 	public int erase(String tenantId) throws Exception {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
-		try (Connection connection = dataSourceFor(tenantId).getConnection()) {
-			Inspection inspection = inspect(connection);
-			boolean previousAutoCommit = connection.getAutoCommit();
-			connection.setAutoCommit(false);
-			try {
-				int deleted = 0;
-				for (TenantTableDescriptor table : inspection.covered()) {
-					// Identifiers are interpolated only from validated descriptors (see
-					// TenantTableDescriptor's [A-Za-z0-9_]{1,64} pattern); the tenant value is
-					// always bound as a parameter, never concatenated.
-					String sql = isShared()
-							? "DELETE FROM " + table.tableName() + " WHERE " + table.tenantColumn() + " = ?"
-							: "DELETE FROM " + table.tableName();
-					try (PreparedStatement statement = connection.prepareStatement(sql)) {
-						if (isShared()) {
-							statement.setString(1, tenantId);
-						}
-						deleted += statement.executeUpdate();
-					}
-				}
-				connection.commit();
-				return deleted;
-			} catch (Exception e) {
-				try {
-					connection.rollback();
-				} catch (SQLException rollbackFailure) {
-					e.addSuppressed(rollbackFailure);
-				}
-				throw e;
-			} finally {
-				try {
-					connection.setAutoCommit(previousAutoCommit);
-				} catch (SQLException restoreFailure) {
-					log.debug("Could not restore auto-commit for tenant '{}'", tenantId, restoreFailure);
-				}
+		try (Locations locations = openLocations(tenantId)) {
+			int deleted = 0;
+			for (Covered group : inspect(locations).covered()) {
+				deleted += deleteAll(group, tenantId);
 			}
+			return deleted;
 		}
 	}
 
@@ -194,78 +175,202 @@ public class SqlTenantTableDataAccess implements TenantTableDataAccess {
 	public Map<String, List<Map<String, Object>>> readDatasets(String tenantId) throws Exception {
 		Objects.requireNonNull(tenantId, "tenantId must not be null");
 		Map<String, List<Map<String, Object>>> datasets = new LinkedHashMap<>();
-		try (Connection connection = dataSourceFor(tenantId).getConnection()) {
-			Inspection inspection = inspect(connection);
-			for (TenantTableDescriptor table : inspection.covered()) {
-				List<Map<String, Object>> rows = new ArrayList<>();
-				String sql = isShared()
-						? "SELECT * FROM " + table.tableName() + " WHERE " + table.tenantColumn() + " = ?"
-						: "SELECT * FROM " + table.tableName();
-				try (PreparedStatement statement = connection.prepareStatement(sql)) {
-					if (isShared()) {
-						statement.setString(1, tenantId);
-					}
-					try (ResultSet resultSet = statement.executeQuery()) {
-						ResultSetMetaData meta = resultSet.getMetaData();
-						int columnCount = meta.getColumnCount();
-						while (resultSet.next()) {
-							Map<String, Object> row = new LinkedHashMap<>();
-							for (int i = 1; i <= columnCount; i++) {
-								String name = meta.getColumnLabel(i);
-								if (name == null || name.isBlank()) {
-									name = meta.getColumnName(i);
-								}
-								row.put(name, resultSet.getObject(i));
-							}
-							rows.add(row);
-						}
-					}
+		try (Locations locations = openLocations(tenantId)) {
+			for (Covered group : inspect(locations).covered()) {
+				for (TenantTableDescriptor table : group.tables()) {
+					datasets.put(table.tableName(), read(group, table, tenantId));
 				}
-				datasets.put(table.tableName(), rows);
 			}
 		}
 		return datasets;
 	}
 
 	// -------------------------------------------------------------------------
-	// Internals
+	// Statements
 	// -------------------------------------------------------------------------
+
+	private int deleteAll(Covered group, String tenantId) throws Exception {
+		Connection connection = group.connection();
+		boolean previousAutoCommit = connection.getAutoCommit();
+		connection.setAutoCommit(false);
+		try {
+			int deleted = 0;
+			for (TenantTableDescriptor table : group.tables()) {
+				// Identifiers are interpolated only from validated descriptors (see
+				// TenantTableDescriptor's [A-Za-z0-9_]{1,64} pattern); the tenant value is
+				// always bound as a parameter, never concatenated.
+				String sql = group.predicate()
+						? "DELETE FROM " + table.tableName() + " WHERE " + table.tenantColumn() + " = ?"
+						: "DELETE FROM " + table.tableName();
+				try (PreparedStatement statement = connection.prepareStatement(sql)) {
+					if (group.predicate()) {
+						statement.setString(1, tenantId);
+					}
+					deleted += statement.executeUpdate();
+				}
+			}
+			connection.commit();
+			return deleted;
+		} catch (Exception e) {
+			try {
+				connection.rollback();
+			} catch (SQLException rollbackFailure) {
+				e.addSuppressed(rollbackFailure);
+			}
+			throw e;
+		} finally {
+			try {
+				connection.setAutoCommit(previousAutoCommit);
+			} catch (SQLException restoreFailure) {
+				log.debug("Could not restore auto-commit while erasing tenant '{}'", tenantId, restoreFailure);
+			}
+		}
+	}
+
+	private List<Map<String, Object>> read(Covered group, TenantTableDescriptor table, String tenantId)
+			throws SQLException {
+		List<Map<String, Object>> rows = new ArrayList<>();
+		String sql = group.predicate()
+				? "SELECT * FROM " + table.tableName() + " WHERE " + table.tenantColumn() + " = ?"
+				: "SELECT * FROM " + table.tableName();
+		try (PreparedStatement statement = group.connection().prepareStatement(sql)) {
+			if (group.predicate()) {
+				statement.setString(1, tenantId);
+			}
+			try (ResultSet resultSet = statement.executeQuery()) {
+				ResultSetMetaData meta = resultSet.getMetaData();
+				int columnCount = meta.getColumnCount();
+				while (resultSet.next()) {
+					Map<String, Object> row = new LinkedHashMap<>();
+					for (int i = 1; i <= columnCount; i++) {
+						String name = meta.getColumnLabel(i);
+						if (name == null || name.isBlank()) {
+							name = meta.getColumnName(i);
+						}
+						row.put(name, resultSet.getObject(i));
+					}
+					rows.add(row);
+				}
+			}
+		}
+		return rows;
+	}
+
+	// -------------------------------------------------------------------------
+	// Locations
+	// -------------------------------------------------------------------------
+
+	/** Whether the operator tables live in the platform schema in this deployment. */
+	private boolean platformLocation() {
+		return strategy == TenantSchemaStrategy.SCHEMA_PER_TENANT;
+	}
 
 	private boolean isShared() {
 		return strategy == TenantSchemaStrategy.SHARED;
 	}
 
 	/**
-	 * Under {@code SHARED} every tenant shares the platform connection, mirroring
-	 * {@code TenantAwareDataSource}; every other strategy asks for the tenant-scoped
-	 * connection, which is already pointed at that tenant's schema or database.
+	 * The connections an operation runs over. {@code tenant} is null under {@code SHARED}, where
+	 * the shared connection is the only one; {@code platform} is null when this deployment has no
+	 * operator tables in the platform schema.
 	 */
-	private DataSource dataSourceFor(String tenantId) {
-		return isShared() ? registry.getDataSource(null) : registry.getDataSource(tenantId);
+	private static final class Locations implements AutoCloseable {
+
+		private final Connection tenant;
+		private final Connection platform;
+
+		Locations(Connection tenant, Connection platform) {
+			this.tenant = tenant;
+			this.platform = platform;
+		}
+
+		Connection tenant() {
+			return tenant;
+		}
+
+		Connection platform() {
+			return platform;
+		}
+
+		@Override
+		public void close() {
+			closeQuietly(tenant);
+			if (platform != tenant) {
+				closeQuietly(platform);
+			}
+		}
+
+		private void closeQuietly(Connection connection) {
+			if (connection == null) {
+				return;
+			}
+			try {
+				connection.close();
+			} catch (SQLException e) {
+				log.debug("Could not close a connection used for tenant data access", e);
+			}
+		}
+	}
+
+	private Locations openLocations(String tenantId) throws SQLException {
+		if (isShared()) {
+			return new Locations(null, registry.getDataSource(null).getConnection());
+		}
+		Connection tenant = registry.getDataSource(tenantId).getConnection();
+		Connection platform = null;
+		if (platformLocation() && tables.stream().anyMatch(TenantTableDescriptor::platformScoped)) {
+			platform = registry.getDataSource(null).getConnection();
+		}
+		return new Locations(tenant, platform);
 	}
 
 	/**
-	 * Determines, on the given connection, which declared tables exist and can be isolated for
-	 * the tenant. Returning both lists in one pass keeps existence and coverage consistent
+	 * Determines which declared tables exist and can be isolated for the tenant, on the connection
+	 * each one lives on. Returning both lists in one pass keeps existence and coverage consistent
 	 * within an operation.
 	 */
-	private Inspection inspect(Connection connection) throws SQLException {
-		Set<String> existing = existingTables(connection);
-		List<TenantTableDescriptor> covered = new ArrayList<>();
+	private Inspection inspect(Locations locations) throws SQLException {
+		// At most two connections exist, so both are scanned up front rather than lazily: a
+		// checked SQLException from the metadata scan then propagates as itself.
+		Set<String> existingTenant = locations.tenant() != null
+				? existingTables(locations.tenant())
+				: Set.of();
+		Set<String> existingPlatform = locations.platform() != null
+				? existingTables(locations.platform())
+				: Set.of();
+		List<TenantTableDescriptor> tenantTables = new ArrayList<>();
+		List<TenantTableDescriptor> platformTables = new ArrayList<>();
 		List<String> uncovered = new ArrayList<>();
+
 		for (TenantTableDescriptor table : tables) {
+			boolean platform = locations.platform() != null
+					&& (isShared() || (platformLocation() && table.platformScoped()));
+			Connection connection = platform ? locations.platform() : locations.tenant();
+			if (connection == null) {
+				// No connection for this location in this deployment; nothing to inspect.
+				continue;
+			}
+			Set<String> existing = platform ? existingPlatform : existingTenant;
 			if (!existing.contains(table.tableName().toLowerCase(Locale.ROOT))) {
 				// A missing table belongs to a module this deployment does not use; skip it
 				// silently instead of reporting it as uncovered.
 				continue;
 			}
-			if (isShared() && !table.tenantDiscriminated()) {
-				// Schema-scoped table in a shared schema: no predicate can isolate one tenant,
-				// so it is neither read nor erased.
+			if (platform && !table.tenantDiscriminated()) {
+				// Schema-scoped table on a connection that sees every tenant: no predicate can
+				// isolate one tenant, so it is neither read nor erased.
 				uncovered.add(table.tableName());
-			} else {
-				covered.add(table);
+				continue;
 			}
+			(platform ? platformTables : tenantTables).add(table);
+		}
+
+		List<Covered> covered = new ArrayList<>();
+		if (!tenantTables.isEmpty()) {
+			covered.add(new Covered(locations.tenant(), false, List.copyOf(tenantTables)));
+		}
+		if (!platformTables.isEmpty()) {
+			covered.add(new Covered(locations.platform(), true, List.copyOf(platformTables)));
 		}
 		return new Inspection(List.copyOf(covered), List.copyOf(uncovered));
 	}
@@ -306,6 +411,10 @@ public class SqlTenantTableDataAccess implements TenantTableDataAccess {
 		return existing;
 	}
 
-	private record Inspection(List<TenantTableDescriptor> covered, List<String> uncovered) {
+	/** One connection's share of the work: its tables, and whether they need a tenant predicate. */
+	private record Covered(Connection connection, boolean predicate, List<TenantTableDescriptor> tables) {
+	}
+
+	private record Inspection(List<Covered> covered, List<String> uncovered) {
 	}
 }

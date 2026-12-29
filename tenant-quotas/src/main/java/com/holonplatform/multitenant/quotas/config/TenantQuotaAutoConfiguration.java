@@ -36,6 +36,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.orm.jpa.SharedEntityManagerCreator;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.Clock;
 import java.util.List;
@@ -195,10 +197,15 @@ public class TenantQuotaAutoConfiguration {
     @ConditionalOnMissingBean(QuotaUsageCounterStore.class)
     @ConditionalOnBean(EntityManagerFactory.class)
     public JpaQuotaUsageCounterStore quotaUsageCounterStore(EntityManagerFactory entityManagerFactory,
-                                                            BeanFactory beanFactory) {
+                                                            BeanFactory beanFactory,
+                                                            PlatformTransactionManager transactionManager) {
         TenantQuotaUsageRepository repository = HolonSaasRepositoryFactory.create(
                 TenantQuotaUsageRepository.class, entityManagerFactory, beanFactory);
-        return new JpaQuotaUsageCounterStore(repository);
+        // A shared entity manager, so the seed insert joins whichever transaction the template
+        // opens rather than binding to one persistence context.
+        return new JpaQuotaUsageCounterStore(repository,
+                SharedEntityManagerCreator.createSharedEntityManager(entityManagerFactory),
+                transactionManager);
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing;
 
+import jakarta.persistence.IdClass;
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -19,8 +21,9 @@ import java.util.Objects;
  * such as {@link #markPaid(Instant)} return a new instance rather than modifying the current
  * one); persistence-related mutation is handled internally by JPA/Hibernate via field access.
  */
+@IdClass(InvoiceId.class)
 @Entity(name = "invoice")
-@Table(name = "tenant_billing_invoice", indexes = {
+@Table(name = "tenant_billing_invoice", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_invoice_tenant", columnList = "TENANT_ID"),
         @Index(name = "idx_tenant_billing_invoice_issued", columnList = "ISSUED_AT")
 })
@@ -32,6 +35,7 @@ public class Invoice {
     private String invoiceId;
 
     /** tenant this invoice belongs to (never null) */
+    @Id
     @Column(name = "TENANT_ID", nullable = false, length = 100)
     private String tenantId;
 

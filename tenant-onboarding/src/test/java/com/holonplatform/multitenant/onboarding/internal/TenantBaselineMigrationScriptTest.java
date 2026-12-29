@@ -97,8 +97,6 @@ class TenantBaselineMigrationScriptTest {
 
 			String[] tables = {
 					"tenant_users",
-					"audit_entries",
-					"tenant_billing_invoice", "tenant_billing_subscription",
 					"user_invitation",
 					"whatsapp_conversation", "whatsapp_message",
 					"tenant_permissions",
@@ -117,9 +115,6 @@ class TenantBaselineMigrationScriptTest {
 				// name attribute, where Spring Boot's default naming strategy (camelCase ->
 				// snake_case) must be guessed correctly rather than copied verbatim from the
 				// Java field name — the exact class of mistake this test is designed to catch.
-				assertThatCode(() -> statement.execute(
-						"SELECT tenant_id, created_at FROM audit_entries"))
-						.doesNotThrowAnyException();
 				assertThatCode(() -> statement.execute(
 						"SELECT tenant_id, created_at FROM tenant_permissions"))
 						.doesNotThrowAnyException();

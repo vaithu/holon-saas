@@ -39,7 +39,10 @@ public class PaymentRefundDatastoreHelper {
     public Optional<PaymentRefund> findById(String refundId) {
         Objects.requireNonNull(refundId, "refundId must not be null");
         try (Stream<PaymentRefund> results = helper.findTop(1,
-                QueryFilter.eq(PaymentRefundProperties.REFUND_ID, refundId))) {
+                QueryFilter.eq(PaymentRefundProperties.REFUND_ID, refundId)
+                        // Refund ids are derived from the invoice id, which repeats across tenants.
+                        .and(QueryFilter.eq(PaymentRefundProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("read a refund"))))) {
             return results.findFirst();
         }
     }
@@ -107,6 +110,9 @@ public class PaymentRefundDatastoreHelper {
         Objects.requireNonNull(processedAt, "processedAt must not be null");
         return helper.bulkUpdate(
                         QueryFilter.eq(PaymentRefundProperties.REFUND_ID, refund.refundId())
+                                // The row was read for this tenant; the predicate keeps the
+                                // compare-and-set from touching a same-id refund of another tenant.
+                                .and(QueryFilter.eq(PaymentRefundProperties.TENANT_ID, refund.tenantId()))
                                 .and(QueryFilter.eq(PaymentRefundProperties.STATUS, PaymentRefundStatus.REQUESTED)))
                 // Typed properties: the by-name overload binds a String, which Hibernate rejects
                 // against the @Enumerated status field.

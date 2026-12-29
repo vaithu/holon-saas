@@ -4,7 +4,9 @@ import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
 import com.holonplatform.multitenant.lifecycle.TenantTableDescriptor;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -52,6 +54,31 @@ class FrameworkTenantTablesSyncTest {
 		Set<String> union = new LinkedHashSet<>(declared);
 		union.addAll(excluded);
 		assertThat(union).isEqualTo(scriptTables.keySet());
+	}
+
+	@Test
+	void platformTables_matchThePlatformOperatorScript() throws Exception {
+		// The platform script ships inside the tenant-core JAR, so it is read as a stream: a
+		// classpath URL inside a JAR has no file-system Path.
+		URL script = FrameworkTenantTablesSyncTest.class.getClassLoader()
+				.getResource("db/platform-migration/V2__platform_operator_tables.sql");
+		assertThat(script).as("classpath resource db/platform-migration/V2__platform_operator_tables.sql")
+				.isNotNull();
+		Map<String, Set<String>> scriptTables = tableColumnsIn(script);
+
+		Set<String> declared = FrameworkTenantTables.PLATFORM.stream()
+				.map(TenantTableDescriptor::tableName)
+				.collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+
+		assertThat(declared).isEqualTo(scriptTables.keySet());
+		for (TenantTableDescriptor descriptor : FrameworkTenantTables.PLATFORM) {
+			assertThat(descriptor.tenantColumn())
+					.as("operator table '%s' must declare a tenant column", descriptor.tableName())
+					.isNotNull();
+			assertThat(scriptTables.get(descriptor.tableName()))
+					.as("operator table '%s' must exist in the platform script", descriptor.tableName())
+					.contains(descriptor.tenantColumn().toLowerCase(Locale.ROOT));
+		}
 	}
 
 	@Test
@@ -119,9 +146,23 @@ class FrameworkTenantTablesSyncTest {
 	 * each column definition on its own line.
 	 */
 	private static Map<String, Set<String>> tableColumnsIn(Path script) throws IOException {
+		try (Stream<String> lines = Files.lines(script, StandardCharsets.UTF_8)) {
+			return tableColumnsIn(lines);
+		}
+	}
+
+	/** The same parse over a classpath resource, which may live inside a JAR. */
+	private static Map<String, Set<String>> tableColumnsIn(URL script) throws IOException {
+		try (BufferedReader reader = new BufferedReader(
+				new InputStreamReader(script.openStream(), StandardCharsets.UTF_8))) {
+			return tableColumnsIn(reader.lines());
+		}
+	}
+
+	private static Map<String, Set<String>> tableColumnsIn(Stream<String> scriptLines) {
 		Map<String, Set<String>> tables = new LinkedHashMap<>();
 		Set<String> columns = null;
-		for (String raw : Files.readAllLines(script, StandardCharsets.UTF_8)) {
+		for (String raw : (Iterable<String>) scriptLines::iterator) {
 			String line = raw.trim();
 			if (line.isEmpty() || line.startsWith("--")) {
 				continue;

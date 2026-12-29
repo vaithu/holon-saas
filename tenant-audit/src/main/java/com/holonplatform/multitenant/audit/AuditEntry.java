@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.audit;
 
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.*;
 import java.time.Instant;
 import java.util.Objects;
@@ -54,14 +55,15 @@ import java.util.Objects;
  *
  * <h2>Indexes</h2>
  * <p>The declared indexes are created by Hibernate when the schema is generated from the
- * entities. Tenant schemas in this framework are normally created from the bundled Flyway
- * scripts instead (see {@code V1.1__tenant_framework_module_tables.sql} in
- * {@code tenant-onboarding}); those scripts own the DDL for {@code audit_entries} and must
- * declare the same index list, including
+ * entities. This framework normally creates the table from its bundled platform migration instead
+ * (see {@code V2__platform_operator_tables.sql} in {@code tenant-core}, on
+ * {@code classpath:db/platform-migration}): audit rows are operator data, held once for every
+ * tenant in the platform schema rather than once per tenant schema. That script owns the DDL for
+ * {@code audit_entries} and must declare the same index list, including
  * {@code CREATE INDEX IF NOT EXISTS idx_tenant_severity ON audit_entries (tenant_id, severity)}.
  */
 @Entity(name = "auditentry")
-@Table(name = "audit_entries", indexes = {
+@Table(name = "audit_entries", schema = PlatformSchema.MARKER, indexes = {
     @Index(name = "idx_tenant_created", columnList = "tenant_id, created_at"),
     @Index(name = "idx_tenant_action", columnList = "tenant_id, action"),
     @Index(name = "idx_tenant_severity", columnList = "tenant_id, severity")
@@ -74,7 +76,7 @@ public class AuditEntry {
 
     /**
      * Named explicitly, like every other multi-word column on this entity and on the other
-     * framework entities (see {@code TenantUser}). The bundled {@code V1.1} migration creates
+     * framework entities (see {@code TenantUser}). The bundled platform migration creates
      * {@code tenant_id} / {@code created_at}, and the {@code @Table} indexes below name them that
      * way too — an implicit name only matches the migration when the persistence provider happens
      * to apply a camelCase-to-underscore physical naming strategy, which the Holon JPA

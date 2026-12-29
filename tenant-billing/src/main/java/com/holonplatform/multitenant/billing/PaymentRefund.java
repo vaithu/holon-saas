@@ -1,5 +1,7 @@
 package com.holonplatform.multitenant.billing;
 
+import jakarta.persistence.IdClass;
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -39,8 +41,9 @@ import java.util.Objects;
 // The entity name is the one Holon's bean datastore derives from the class (the simple name,
 // lower-cased). A custom name is not honoured on that path: every BeanDatastoreHelper query on
 // this entity then fails at runtime with "Could not resolve root entity".
+@IdClass(PaymentRefundId.class)
 @Entity(name = "paymentrefund")
-@Table(name = "tenant_billing_payment_refund", indexes = {
+@Table(name = "tenant_billing_payment_refund", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_refund_tenant", columnList = "TENANT_ID"),
         @Index(name = "idx_tenant_billing_refund_invoice", columnList = "INVOICE_ID")
 }, uniqueConstraints = {
@@ -60,6 +63,7 @@ public class PaymentRefund {
     @Column(name = "REFUND_ID", nullable = false, length = 160)
     private String refundId;
 
+    @Id
     @Column(name = "TENANT_ID", nullable = false, length = 100)
     private String tenantId;
 

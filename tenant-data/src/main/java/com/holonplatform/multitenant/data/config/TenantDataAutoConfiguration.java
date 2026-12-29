@@ -11,12 +11,14 @@ import com.holonplatform.multitenant.data.datasource.TenantAwareDataSource;
 import com.holonplatform.multitenant.data.lifecycle.SqlTenantTableDataAccess;
 import com.holonplatform.multitenant.data.migration.PlatformSchemaInitializer;
 import com.holonplatform.multitenant.data.migration.TenantSchemaInitializer;
+import com.holonplatform.multitenant.data.platform.PlatformSchemaNamingStrategyCustomizer;
 import com.holonplatform.multitenant.lifecycle.FrameworkTenantTables;
 import com.holonplatform.multitenant.lifecycle.TenantTableDataAccess;
 import com.holonplatform.multitenant.lifecycle.TenantTableRegistry;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.flywaydb.core.Flyway;
+import org.hibernate.boot.model.naming.PhysicalNamingStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -27,6 +29,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.hibernate.autoconfigure.HibernatePropertiesCustomizer;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceProperties;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
@@ -341,25 +344,14 @@ public class TenantDataAutoConfiguration {
 
 		TenantSchemaInitializer initializer = new TenantSchemaInitializer(
 				registry, schemaNameResolver);
-		initializer.setMigrationLocations(properties.getMigrationLocations());
-		if (properties.isOperatorTablesInPlatform()) {
-			// Said out loud, because the failure it warns about is a "table not found" at the first
-			// tenant-bound billing or audit call rather than at startup: the data has already moved
-			// by then.
-			log.warn("holon.tenant.data.operator-tables-in-platform is enabled, so audit, billing and "
-					+ "quota tables live in the '{}' schema and are dropped from every tenant schema. The "
-					+ "modules that own them still address these tables without a schema, so a tenant-bound "
-					+ "call into audit, billing or quota will not find them until those modules address "
-					+ "'{}.<table>'. Platform-scope calls, such as the operator console, read the platform "
-					+ "schema and are unaffected.", properties.getPlatformSchema(), properties.getPlatformSchema());
-			// The move script runs after the tenant's own scripts (V1.10) and needs the platform
-			// schema name; both are only added when the operator tables actually live there.
+		// The operator tables (audit, billing, quota) are not part of the tenant scripts any more:
+		// SCHEMA_PER_TENANT and SHARED get them from the platform migration, and only
+		// DATABASE_PER_TENANT — where every tenant owns a database — still creates them per tenant.
+		if (properties.getSchemaStrategy() == TenantSchemaStrategy.DATABASE_PER_TENANT) {
 			initializer.setMigrationLocations(withLocation(properties.getMigrationLocations(),
-					TenantSchemaInitializer.OPERATOR_TABLES_MOVE_LOCATION));
-			// Quoted per dialect: the move script prefixes it to a table name, and an unquoted
-			// reference would fold to a different case than the schema Flyway created.
-			initializer.setPlaceholders(Map.of(TenantSchemaInitializer.PLATFORM_SCHEMA_PLACEHOLDER,
-					properties.getDialect().quoteSchemaName(properties.getPlatformSchema())));
+					TenantSchemaInitializer.OPERATOR_TABLES_LOCATION));
+		} else {
+			initializer.setMigrationLocations(properties.getMigrationLocations());
 		}
 		initializer.setEventPublisher(eventPublisher);
 		initializer.setDialect(properties.getDialect());
@@ -420,10 +412,7 @@ public class TenantDataAutoConfiguration {
 			log.warn("Ignoring {} blank entry/entries in holon.tenant.data.platform-migration.locations",
 					Integer.valueOf((configured == null ? 0 : configured.length) - locations.length));
 		}
-		if (properties.isOperatorTablesInPlatform()) {
-			locations = Arrays.copyOf(locations, locations.length + 1);
-			locations[locations.length - 1] = PlatformSchemaInitializer.OPERATOR_TABLES_LOCATION;
-		}
+
 		if (locations.length > 0) {
 			initializer.setMigrationLocations(locations);
 		} else if (platform.isEnabled()) {
@@ -477,6 +466,35 @@ public class TenantDataAutoConfiguration {
 		String[] all = Arrays.copyOf(base, base.length + 1);
 		all[base.length] = extra;
 		return all;
+	}
+
+	// -------------------------------------------------------------------------
+	// Operator-table routing — only when Hibernate is on the classpath
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Routes the framework's operator tables (audit, billing, quota) into the platform schema.
+	 *
+	 * <p>Isolated in its own nested {@code @Configuration} class, gated by
+	 * {@code @ConditionalOnClass} at the class level, so the Hibernate and Spring Boot ORM types
+	 * are never resolved when JPA is not on the application's classpath — the same pattern the
+	 * metrics configuration below uses for Micrometer.
+	 */
+	@Configuration(proxyBeanMethods = false)
+	@ConditionalOnClass({ PhysicalNamingStrategy.class, HibernatePropertiesCustomizer.class })
+	static class PlatformSchemaNamingConfiguration {
+
+		@Bean
+		@ConditionalOnMissingBean(PlatformSchemaNamingStrategyCustomizer.class)
+		PlatformSchemaNamingStrategyCustomizer platformSchemaNamingStrategyCustomizer(
+				TenantDataProperties properties) {
+			// Under DATABASE_PER_TENANT every tenant database keeps its own operator tables, so the
+			// marker must be stripped even when a platform schema happens to be configured.
+			String platformSchema = properties.getSchemaStrategy() == TenantSchemaStrategy.DATABASE_PER_TENANT
+					? null
+					: properties.getPlatformSchema();
+			return new PlatformSchemaNamingStrategyCustomizer(platformSchema);
+		}
 	}
 
 	// -------------------------------------------------------------------------

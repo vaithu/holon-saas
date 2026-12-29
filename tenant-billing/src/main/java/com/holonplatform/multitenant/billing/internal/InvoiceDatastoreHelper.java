@@ -88,6 +88,11 @@ public class InvoiceDatastoreHelper {
         Objects.requireNonNull(paidAt, "paidAt must not be null");
         return helper.bulkUpdate(
                         QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId)
+                                // Invoice ids repeat across tenants (per-tenant numbering), and the
+                                // platform table holds them all: without the tenant predicate this
+                                // update could settle another tenant's invoice.
+                                .and(QueryFilter.eq(InvoiceProperties.TENANT_ID,
+                                        BillingTenantScope.requireCurrentTenantId("settle an invoice")))
                                 .and(QueryFilter.neq(InvoiceProperties.STATUS, InvoiceStatus.PAID)))
                 // Typed properties: the by-name overload binds a String, which Hibernate rejects
                 // against the @Enumerated status field.
@@ -111,6 +116,8 @@ public class InvoiceDatastoreHelper {
         Objects.requireNonNull(invoiceId, "invoiceId must not be null");
         return helper.bulkUpdate(
                         QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId)
+                                .and(QueryFilter.eq(InvoiceProperties.TENANT_ID,
+                                        BillingTenantScope.requireCurrentTenantId("mark an invoice past due")))
                                 .and(QueryFilter.eq(InvoiceProperties.STATUS, InvoiceStatus.OPEN)))
                 .set(InvoiceProperties.STATUS, InvoiceStatus.PAST_DUE)
                 .execute()
@@ -138,8 +145,10 @@ public class InvoiceDatastoreHelper {
     }
 
     public Optional<Invoice> findById(String invoiceId) {
-        try (Stream<Invoice> results =
-                     helper.findTop(1, QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId))) {
+        try (Stream<Invoice> results = helper.findTop(1,
+                QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId)
+                        .and(QueryFilter.eq(InvoiceProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("read an invoice"))))) {
             return results.findFirst();
         }
     }
@@ -156,7 +165,10 @@ public class InvoiceDatastoreHelper {
     public Optional<Invoice> findByExternalRef(String externalRef) {
         Objects.requireNonNull(externalRef, "externalRef must not be null");
         try (Stream<Invoice> results = helper.findTop(1,
-                QueryFilter.eq(InvoiceProperties.EXTERNAL_REF, externalRef))) {
+                QueryFilter.eq(InvoiceProperties.EXTERNAL_REF, externalRef)
+                        .and(QueryFilter.eq(InvoiceProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("look an invoice up by its "
+                                        + "external reference"))))) {
             return results.findFirst();
         }
     }
@@ -223,7 +235,9 @@ public class InvoiceDatastoreHelper {
      */
     public long deleteById(String invoiceId) {
         Objects.requireNonNull(invoiceId, "invoiceId must not be null");
-        return helper.bulkDelete(QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId))
+        return helper.bulkDelete(QueryFilter.eq(InvoiceProperties.INVOICE_ID, invoiceId)
+                        .and(QueryFilter.eq(InvoiceProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("delete an invoice"))))
                 .getAffectedCount();
     }
 

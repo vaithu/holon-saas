@@ -44,9 +44,14 @@ class PlatformSchemaInitializerTest {
 
 		int applied = new PlatformSchemaInitializer(dataSource).migrate();
 
-		assertThat(applied).isEqualTo(1);
+		// V1 creates the framework's own platform tables, V2 the operator tables (audit, billing,
+		// quota) that used to be created once per tenant schema.
+		assertThat(applied).isEqualTo(2);
 		assertThat(tableExists(dataSource, "job_locks")).isTrue();
 		assertThat(tableExists(dataSource, "tenant_job_run")).isTrue();
+		assertThat(tableExists(dataSource, "audit_entries")).isTrue();
+		assertThat(tableExists(dataSource, "tenant_quota_usage")).isTrue();
+		assertThat(tableExists(dataSource, "tenant_billing_invoice")).isTrue();
 		assertThat(tableExists(dataSource, PlatformSchemaInitializer.DEFAULT_HISTORY_TABLE)).isTrue();
 	}
 
@@ -55,7 +60,7 @@ class PlatformSchemaInitializerTest {
 		DataSource dataSource = emptyDatabase("twice");
 		PlatformSchemaInitializer initializer = new PlatformSchemaInitializer(dataSource);
 
-		assertThat(initializer.migrate()).isEqualTo(1);
+		assertThat(initializer.migrate()).isEqualTo(2);
 		assertThat(initializer.migrate()).isZero();
 	}
 
@@ -68,8 +73,8 @@ class PlatformSchemaInitializerTest {
 
 		int applied = new PlatformSchemaInitializer(dataSource).migrate();
 
-		// Baselined at 0, so the framework's own script is still applied on top of the existing schema.
-		assertThat(applied).isEqualTo(1);
+		// Baselined at 0, so the framework's own scripts are still applied on top of the existing schema.
+		assertThat(applied).isEqualTo(2);
 		assertThat(tableExists(dataSource, "job_locks")).isTrue();
 		assertThat(tableExists(dataSource, "my_app_table")).isTrue();
 	}
@@ -101,7 +106,7 @@ class PlatformSchemaInitializerTest {
 			return dataSource;
 		});
 
-		assertThat(initializer.migrate()).isEqualTo(1);
+		assertThat(initializer.migrate()).isEqualTo(2);
 		assertThat(initializer.migrate()).isZero();
 		assertThat(asked.get()).isEqualTo(2);
 	}

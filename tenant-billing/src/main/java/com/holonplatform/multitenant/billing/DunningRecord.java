@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.billing;
 
+import com.holonplatform.multitenant.PlatformSchema;
 import com.holonplatform.multitenant.billing.dunning.DunningState;
 
 import jakarta.persistence.Column;
@@ -32,7 +33,7 @@ import java.util.Objects;
 // knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
 // is what keeps it out of a consuming application's way.
 @Entity(name = "dunningrecord")
-@Table(name = "tenant_billing_dunning", indexes = {
+@Table(name = "tenant_billing_dunning", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_dunning_state", columnList = "STATE, NEXT_ACTION_AT")
 })
 public class DunningRecord {

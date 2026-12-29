@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.billing;
 
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -22,7 +23,7 @@ import java.util.Objects;
  * field access.
  */
 @Entity(name = "subscription")
-@Table(name = "tenant_billing_subscription", indexes = {
+@Table(name = "tenant_billing_subscription", schema = PlatformSchema.MARKER, indexes = {
         @Index(name = "idx_tenant_billing_subscription_status", columnList = "STATUS")
 })
 public class Subscription {

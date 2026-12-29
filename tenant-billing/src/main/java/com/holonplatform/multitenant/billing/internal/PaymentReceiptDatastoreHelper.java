@@ -36,7 +36,10 @@ public class PaymentReceiptDatastoreHelper {
     public Optional<PaymentReceipt> findById(String receiptId) {
         Objects.requireNonNull(receiptId, "receiptId must not be null");
         try (Stream<PaymentReceipt> results = helper.findTop(1,
-                QueryFilter.eq(PaymentReceiptProperties.RECEIPT_ID, receiptId))) {
+                QueryFilter.eq(PaymentReceiptProperties.RECEIPT_ID, receiptId)
+                        // Receipt ids are derived from the invoice id, which repeats across tenants.
+                        .and(QueryFilter.eq(PaymentReceiptProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("read a payment receipt"))))) {
             return results.findFirst();
         }
     }

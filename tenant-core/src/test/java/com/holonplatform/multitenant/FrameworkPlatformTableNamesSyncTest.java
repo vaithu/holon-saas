@@ -16,10 +16,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Guards {@link FrameworkPlatformTableNames} against drifting out of sync with the platform
- * migration script that actually creates those tables.
+ * migration scripts that actually create those tables.
  *
  * <p>The tenant-side equivalent lives in {@code tenant-onboarding}, because that is where the
- * tenant scripts are; the platform script ships in {@code tenant-core} itself, so the guard lives
+ * tenant scripts are; the platform scripts ship in {@code tenant-core} itself, so the guard lives
  * here.
  */
 class FrameworkPlatformTableNamesSyncTest {
@@ -28,10 +28,19 @@ class FrameworkPlatformTableNamesSyncTest {
 			"CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)", Pattern.CASE_INSENSITIVE);
 
 	@Test
-	void platformTables_matchActualMigrationScript() throws IOException {
-		Set<String> tablesInScript = tableNamesIn("db/platform-migration/V1__platform_operations.sql");
+	void platformTables_matchActualMigrationScripts() throws IOException {
+		Set<String> tablesInScripts = new LinkedHashSet<>();
+		tablesInScripts.addAll(tableNamesIn("db/platform-migration/V1__platform_operations.sql"));
+		tablesInScripts.addAll(tableNamesIn("db/platform-migration/V2__platform_operator_tables.sql"));
 
-		assertThat(tablesInScript).isEqualTo(FrameworkPlatformTableNames.ALL);
+		assertThat(tablesInScripts).isEqualTo(FrameworkPlatformTableNames.ALL);
+	}
+
+	@Test
+	void operatorTables_matchTheOperatorScript() throws IOException {
+		Set<String> tablesInScript = tableNamesIn("db/platform-migration/V2__platform_operator_tables.sql");
+
+		assertThat(tablesInScript).isEqualTo(FrameworkPlatformTableNames.OPERATOR_TABLES);
 	}
 
 	@Test
@@ -39,7 +48,10 @@ class FrameworkPlatformTableNamesSyncTest {
 		assertThat(FrameworkPlatformTableNames.ALL)
 				.containsAll(FrameworkPlatformTableNames.JOB_LOCKS)
 				.containsAll(FrameworkPlatformTableNames.JOB_RUNS)
-				.hasSize(FrameworkPlatformTableNames.JOB_LOCKS.size() + FrameworkPlatformTableNames.JOB_RUNS.size());
+				.containsAll(FrameworkPlatformTableNames.OPERATOR_TABLES)
+				.hasSize(FrameworkPlatformTableNames.JOB_LOCKS.size()
+						+ FrameworkPlatformTableNames.JOB_RUNS.size()
+						+ FrameworkPlatformTableNames.OPERATOR_TABLES.size());
 	}
 
 	@Test

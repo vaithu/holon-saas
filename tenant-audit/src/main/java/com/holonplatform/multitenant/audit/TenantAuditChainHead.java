@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.audit;
 
+import com.holonplatform.multitenant.PlatformSchema;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -29,13 +30,14 @@ import java.util.Objects;
  * head must collide on the primary key — a {@code merge} would silently turn the loser's create
  * into an UPDATE of the winner's row, overwriting a head another transaction already advanced.
  *
- * <p>The table DDL lives in {@code V1.7__audit_chain_head.sql} in {@code tenant-onboarding}
- * ({@code CREATE TABLE IF NOT EXISTS tenant_audit_chain_head}).
+ * <p>The table DDL lives in {@code V2__platform_operator_tables.sql} in {@code tenant-core}
+ * ({@code CREATE TABLE IF NOT EXISTS tenant_audit_chain_head}): like {@code audit_entries}, the
+ * chain head is operator data and is created once in the platform schema.
  *
  * @since 1.2.0
  */
 @Entity(name = "tenantauditchainhead")
-@Table(name = "tenant_audit_chain_head")
+@Table(name = "tenant_audit_chain_head", schema = PlatformSchema.MARKER)
 public class TenantAuditChainHead implements Persistable<String> {
 
     @Id

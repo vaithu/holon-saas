@@ -1,7 +1,10 @@
 package com.holonplatform.multitenant.data.config;
 
+import com.holonplatform.multitenant.PlatformSchema;
+import com.holonplatform.multitenant.data.TenantSchemaStrategy;
 import org.junit.jupiter.api.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -105,7 +108,9 @@ class TenantDataPropertiesValidationTest {
 				.isInstanceOf(IllegalStateException.class)
 				.hasMessageContaining("holon.tenant.data.platform-schema");
 
+		// Under SHARED the property is not defaulted, so a blank value is still a broken one.
 		TenantDataProperties blank = new TenantDataProperties();
+		blank.setSchemaStrategy(TenantSchemaStrategy.SHARED);
 		blank.setPlatformSchema("  ");
 		assertThatThrownBy(blank::validate)
 				.isInstanceOf(IllegalStateException.class)
@@ -114,5 +119,33 @@ class TenantDataPropertiesValidationTest {
 		TenantDataProperties named = new TenantDataProperties();
 		named.setPlatformSchema("platform");
 		assertThatCode(named::validate).doesNotThrowAnyException();
+	}
+
+	@Test
+	void schemaPerTenantDefaultsThePlatformSchema_butTheOtherStrategiesDoNot() {
+		// Audit, billing and quota hold every tenant's rows once, so a schema-per-tenant deployment
+		// needs a schema of its own for them; the default keeps a deployment that never set the
+		// property working, and the startup warning says where those tables now live.
+		TenantDataProperties schemaPerTenant = new TenantDataProperties();
+		schemaPerTenant.validate();
+		assertThat(schemaPerTenant.getPlatformSchema()).isEqualTo(PlatformSchema.MARKER);
+
+		// An explicit name is never overwritten by the default.
+		TenantDataProperties named = new TenantDataProperties();
+		named.setPlatformSchema("ops");
+		named.validate();
+		assertThat(named.getPlatformSchema()).isEqualTo("ops");
+
+		// SHARED keeps its operator tables in the shared schema and DATABASE_PER_TENANT in each
+		// tenant database, so neither gets a platform schema.
+		TenantDataProperties shared = new TenantDataProperties();
+		shared.setSchemaStrategy(TenantSchemaStrategy.SHARED);
+		shared.validate();
+		assertThat(shared.getPlatformSchema()).isNull();
+
+		TenantDataProperties perDatabase = new TenantDataProperties();
+		perDatabase.setSchemaStrategy(TenantSchemaStrategy.DATABASE_PER_TENANT);
+		perDatabase.validate();
+		assertThat(perDatabase.getPlatformSchema()).isNull();
 	}
 }

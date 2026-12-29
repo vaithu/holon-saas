@@ -1,5 +1,6 @@
 package com.holonplatform.multitenant.billing;
 
+import com.holonplatform.multitenant.PlatformSchema;
 import com.holonplatform.multitenant.billing.payment.PaymentMethodType;
 
 import jakarta.persistence.Column;
@@ -27,7 +28,7 @@ import java.util.Objects;
 // knows the entity under the name declared here. The table keeps its tenant_billing_ prefix, which
 // is what keeps it out of a consuming application's way.
 @Entity(name = "paymentprofile")
-@Table(name = "tenant_billing_payment_profile")
+@Table(name = "tenant_billing_payment_profile", schema = PlatformSchema.MARKER)
 public class PaymentProfile {
 
     @Id

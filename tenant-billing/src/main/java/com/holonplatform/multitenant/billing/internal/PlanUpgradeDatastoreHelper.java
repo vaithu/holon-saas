@@ -40,7 +40,10 @@ public class PlanUpgradeDatastoreHelper {
     public Optional<PlanUpgrade> findById(String upgradeId) {
         Objects.requireNonNull(upgradeId, "upgradeId must not be null");
         try (Stream<PlanUpgrade> results = helper.findTop(1,
-                QueryFilter.eq(PlanUpgradeProperties.UPGRADE_ID, upgradeId))) {
+                QueryFilter.eq(PlanUpgradeProperties.UPGRADE_ID, upgradeId)
+                        // The upgrade id is the invoice id, which repeats across tenants.
+                        .and(QueryFilter.eq(PlanUpgradeProperties.TENANT_ID,
+                                BillingTenantScope.requireCurrentTenantId("read a plan upgrade"))))) {
             return results.findFirst();
         }
     }
@@ -81,6 +84,9 @@ public class PlanUpgradeDatastoreHelper {
         Objects.requireNonNull(when, "when must not be null");
         return helper.bulkUpdate(
                         QueryFilter.eq(PlanUpgradeProperties.UPGRADE_ID, upgrade.upgradeId())
+                                // The row was read for this tenant; the predicate keeps the
+                                // compare-and-set from applying a same-id upgrade of another tenant.
+                                .and(QueryFilter.eq(PlanUpgradeProperties.TENANT_ID, upgrade.tenantId()))
                                 .and(QueryFilter.eq(PlanUpgradeProperties.STATUS, PlanUpgradeStatus.PENDING)))
                 // Typed properties: the by-name overload binds a String, which Hibernate rejects
                 // against the @Enumerated status field.
